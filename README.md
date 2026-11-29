@@ -21,6 +21,7 @@ Categories follow `<category>/<skill>/SKILL.md`; the installers discover them au
 - [build-vps](Tools/build-vps/): set up VPS access, proxy nodes, and Clash Verge subscriptions with bandwidth usage and automatic rules.
 - [cloud189-download](Tools/Downloader/cloud189-download/): download Tianyi Cloud folders with resumable ranges and MD5 verification.
 - [data-collection](Tools/data-collection/): deploy a Docker service that reserves GPU memory for one host user.
+- [doublecmd-setup](Tools/Linux/doublecmd-setup/): configure Double Commander as the default Linux file manager with D-Bus `FileManager1` takeover, single-instance tabs, full-filename columns, hidden files, and move-on-drag.
 - [get-wandb-data-from-chrome-cookie](Tools/Downloader/get-wandb-data-from-chrome-cookie/): download W&B run data.
 - [linux-vnc-remote-control](Tools/linux-vnc-remote-control/): configure SSH and multi-monitor X11 desktop sharing on Debian/Ubuntu with TigerVNC, noVNC, and optional ZeroTier setup guidance.
 - [server-space-sniffer](Tools/Linux/server-space-sniffer/): use `~/.local/bin/dust` to measure Linux user-directory and Docker storage usage, with container, image, log, and volume details.

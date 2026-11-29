@@ -21,6 +21,7 @@
 - [build-vps](Tools/build-vps/)：配置 VPS 访问、代理节点及 Clash Verge 订阅，支持流量用量和自动更新规则。
 - [cloud189-download](Tools/Downloader/cloud189-download/)：下载天翼云盘文件夹，支持断点续传和 MD5 校验。
 - [data-collection](Tools/data-collection/)：部署为指定用户预留 GPU 显存的 Docker 服务。
+- [doublecmd-setup](Tools/Linux/doublecmd-setup/)：将 Double Commander 配置为 Linux 默认文件管理器，接管 D-Bus `FileManager1` 并统一单实例标签页、完整文件名列宽、隐藏文件显示与拖拽剪切。
 - [get-wandb-data-from-chrome-cookie](Tools/Downloader/get-wandb-data-from-chrome-cookie/)：下载 W&B 运行数据。
 - [linux-vnc-remote-control](Tools/linux-vnc-remote-control/)：为 Debian/Ubuntu 配置 SSH 和 X11 多屏桌面共享，支持 TigerVNC、noVNC 及可选 ZeroTier 配置引导。
 - [server-space-sniffer](Tools/Linux/server-space-sniffer/)：使用 `~/.local/bin/dust` 统计 Linux 用户目录与 Docker 存储占用，生成容器、镜像、日志和卷明细。
