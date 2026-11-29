@@ -8,7 +8,6 @@ const ZH = {
   "All devices": "全部设备",
   "Device filter": "设备筛选",
   "OVERVIEW": "总览",
-  "LIVE SYNC": "实时同步",
   "Mon": "周一",
   "Wed": "周三",
   "Fri": "周五",

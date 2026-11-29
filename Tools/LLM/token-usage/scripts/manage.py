@@ -117,7 +117,14 @@ def server(args):
         identifier = user['id']
         if not re.fullmatch(r'[a-z0-9-]{1,40}', identifier):
             raise ValueError('Invalid existing user ID')
-        env = f'TOKEN_MONITOR_HUB_URL={public_url}\nTOKEN_MONITOR_SECRET={user["token"]}\nTOKEN_MONITOR_PROJECTS_ENABLED=0\nTOKEN_MONITOR_SYNC_SESSION_TITLES=0\n'
+        env = (
+            f'TOKEN_MONITOR_HUB_URL={public_url}\n'
+            f'TOKEN_MONITOR_SECRET={user["token"]}\n'
+            'TOKEN_MONITOR_PROJECTS_ENABLED=0\n'
+            'TOKEN_MONITOR_SYNC_SESSION_TITLES=0\n'
+            'TOKEN_MONITOR_INTERVAL_MS=3600000\n'
+            'TOKEN_MONITOR_WATCH=0\n'
+        )
         write(root / f'config/{identifier}-agent.env', env, 0o600)
     deployment = {'publicUrl': public_url, 'timeZone': args.timezone, 'port': args.port}
     write(root / 'config/deployment.json', json.dumps(deployment, indent=2) + '\n')
@@ -194,6 +201,8 @@ def client(args):
         device = args.device or re.sub(r'[^a-z0-9_-]+', '-', platform.node().lower()).strip('-')
         if not device or '\n' in device or '\r' in device:
             raise ValueError('Use a nonblank device ID without newlines')
+        env.setdefault('TOKEN_MONITOR_INTERVAL_MS', '3600000')
+        env.setdefault('TOKEN_MONITOR_WATCH', '0')
         env.update(TOKEN_MONITOR_DEVICE_ID=device, TOKEN_MONITOR_PROJECTS_ENABLED='0',
                    TOKEN_MONITOR_SYNC_SESSION_TITLES='0', TOKEN_MONITOR_LIMITS_ENABLED='0',
                    TOKEN_MONITOR_HISTORY_ENABLED='1', TOKEN_MONITOR_SESSION_USAGE_ARCHIVE_ENABLED='1')

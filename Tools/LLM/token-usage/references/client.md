@@ -22,7 +22,7 @@ npm run preview
 
 `preview` 不上传，`once` 上传一次，`start` 监视文件变化并持续上传。首次启动检查固定的 Tokscale 原生二进制并按需下载、校验；Hub 本身不需要这一步。
 
-配置完成后默认继续安装并启用后台服务，不询问是否自动上传或上传频率。未指定频率时，已有安装保留 `.env` 中的设置，新安装使用上游默认 5 分钟周期并监听文件变化。用户指定频率时设置 `.env` 中的 `TOKEN_MONITOR_INTERVAL_MS`（毫秒）并重启服务；用户明确要求手动上传时才只使用 `npm run once`，不启用后台服务。
+配置完成后默认继续安装并启用后台服务，不询问是否自动上传或上传频率。未指定频率时，已有安装保留 `.env` 中的设置，新安装默认使用 1 小时周期（`TOKEN_MONITOR_INTERVAL_MS=3600000`）并关闭实时文件监听（`TOKEN_MONITOR_WATCH=0`），通过本地历史与会话归档保留两次上传之间的完整记录，避免实时文件监听高频重传 ~1 MB 快照耗尽服务端每日上传预算与网卡流量。用户指定频率时设置 `.env` 中的 `TOKEN_MONITOR_INTERVAL_MS`（毫秒）并重启服务；用户明确要求手动上传时才只使用 `npm run once`，不启用后台服务。
 
 安装从官方 GitHub 提交解析 `token-monitor` 依赖，并固定其兼容的 Tokscale 基础版本。`--omit=dev` 不安装 Electron。生成的 `package-lock.json` 留在客户端目录，不放入 skill。
 
@@ -50,9 +50,13 @@ systemctl --user start token-usage-agent
 
 如果需要退出登录后继续运行，检查 `loginctl show-user "$USER" -p Linger`，按本次任务需要启用该用户的 linger。服务使用 `Restart=always`，因为官方 agent 在 SIGTERM/SIGHUP 后正常退出，`on-failure` 不会重新启动它。
 
-macOS/Windows 使用相同 npm 客户端与 `.env`，持续运行交给 launchd 或 Task Scheduler；生成的 systemd 单元只用于 Linux。Node.js 路径变化后重新生成单元或调整 `ExecStart` 和 `PATH`。
+macOS/Windows 使用相同 npm 客户端与 `.env`，持续运行交给 launchd 或 Task Scheduler；生成的 systemd 单元只用于 Linux。Windows/macOS 后台配置二选一，严禁混用或无间隔循环：
+- **单常驻进程**：运行单个不带 `--once` 的 `node run.cjs`（依赖内置 `intervalMs` 定时上传）；若配置守护重启，重启退避延迟必须 `>= 60` 秒。
+- **系统定时单次任务**：由 Task Scheduler / launchd **每 1 小时触发一次** `node run.cjs --once`（Task Scheduler 设为「如果任务已在运行则请勿启动新实例」），脚本内部严禁包裹 `while` 循环或报错后 0 延迟重试。
 
-安装完成前确认后台服务正在运行、已设置自启动，并通过成功上传日志及 Hub 中的设备记录验证；不要只给用户留下待执行命令。
+Node.js 路径变化后重新生成单元或调整 `ExecStart` 和 `PATH`。
+
+安装完成前确认后台服务正在运行、已设置自启动，启动日志含 `intervalMs=3600000 watch=false projects=off history=on sessionArchive=on limits=off`（未出现每几秒重复请求），并通过成功上传日志及 Hub 中的设备记录验证；不要只给用户留下待执行命令。
 
 ## 从桌面客户端迁移
 
@@ -69,6 +73,7 @@ macOS/Windows 使用相同 npm 客户端与 `.env`，持续运行交给 launchd 
 | 现象 | 检查 |
 | --- | --- |
 | 401 | 对应用户的 Hub 密钥与 URL，不使用供应商 API key |
+| 429 `daily_upload_limit` | 服务端每日上传请求体预算已满；先排查是否有客户端漏关 `TOKEN_MONITOR_WATCH=0` 或外部脚本每几秒死循环调用 `--once`，止血后可在服务端通过 `DAILY_UPLOAD_LIMIT_BYTES` 临时放宽当日余量或等待零点重置 |
 | 设备互相覆盖 | 同一用户下的设备 ID 必须唯一 |
 | 总量翻倍 | 双采集器、WSL 重叠、复制日志或重复的账号级导出 |
 | 缺少某工具 | 默认数据目录、当前系统用户、`TOKEN_MONITOR_CLIENTS` 与自定义扫描路径 |

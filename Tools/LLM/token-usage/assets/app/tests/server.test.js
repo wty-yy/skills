@@ -53,6 +53,12 @@ test('daily upload budget is shared by every user and rejects before ingesting',
   assert.equal(traffic.users[1].totalBytes, 0);
   assert.equal((await request('/api/health')).status, 200);
   assert.equal((await request('/api/public/stats')).status, 200);
+
+  process.env.DAILY_UPLOAD_LIMIT_BYTES = String(bytes);
+  t.after(() => { delete process.env.DAILY_UPLOAD_LIMIT_BYTES; });
+  const envBudget = await fixture(t);
+  assert.equal((await envBudget.request('/api/ingest', users[0], record)).status, 200);
+  assert.equal((await envBudget.request('/api/ingest', users[1], record)).status, 429);
 });
 
 test('upload budget survives restart and resets at Shanghai midnight', async (t) => {

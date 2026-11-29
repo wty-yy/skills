@@ -56,7 +56,8 @@ function readConfig(filename) {
 }
 
 async function createApp(options = {}) {
-  const dailyUploadLimitBytes = options.dailyUploadLimitBytes ?? 5_000_000_000;
+  const dailyUploadLimitBytes = options.dailyUploadLimitBytes
+    ?? (process.env.DAILY_UPLOAD_LIMIT_BYTES ? Number(process.env.DAILY_UPLOAD_LIMIT_BYTES) : 5_000_000_000);
   if (!Number.isSafeInteger(dailyUploadLimitBytes) || dailyUploadLimitBytes <= 0) throw new Error('Daily upload limit must be a positive integer');
   const dataDir = options.dataDir || path.join(ROOT, 'data');
   fs.mkdirSync(dataDir, { recursive: true, mode: 0o700 });
