@@ -2,9 +2,48 @@ mixed-port: 7890
 allow-lan: false
 mode: rule
 log-level: info
+ipv6: false
 
 proxies:
-  - name: VPS-VMess-WS
+  - name: VPS-VMess-WS-cf-opt
+    type: vmess
+    server: "cloudflare.182682.xyz"
+    port: 8443
+    uuid: "<VMESS_UUID>"
+    alterId: 0
+    cipher: auto
+    udp: true
+    network: ws
+    tls: true
+    servername: "<NODE_DOMAIN>"
+    skip-cert-verify: false
+    client-fingerprint: chrome
+    alpn: [http/1.1]
+    ip-version: ipv4
+    ws-opts:
+      path: "/<WS_PATH>"
+      headers:
+        Host: "<NODE_DOMAIN>"
+  - name: VPS-VMess-WS-cf-backup
+    type: vmess
+    server: "cf.090227.xyz"
+    port: 8443
+    uuid: "<VMESS_UUID>"
+    alterId: 0
+    cipher: auto
+    udp: true
+    network: ws
+    tls: true
+    servername: "<NODE_DOMAIN>"
+    skip-cert-verify: false
+    client-fingerprint: chrome
+    alpn: [http/1.1]
+    ip-version: ipv4
+    ws-opts:
+      path: "/<WS_PATH>"
+      headers:
+        Host: "<NODE_DOMAIN>"
+  - name: VPS-VMess-WS-origin
     type: vmess
     server: "<NODE_DOMAIN>"
     port: 8443
@@ -18,11 +57,48 @@ proxies:
     skip-cert-verify: false
     client-fingerprint: chrome
     alpn: [http/1.1]
+    ip-version: ipv4
     ws-opts:
       path: "/<WS_PATH>"
       headers:
         Host: "<NODE_DOMAIN>"
-  - name: VPS-VLESS-XHTTP
+  - name: VPS-VLESS-XHTTP-cf-opt
+    type: vless
+    server: "cloudflare.182682.xyz"
+    port: 2053
+    uuid: "<XHTTP_UUID>"
+    udp: true
+    packet-encoding: xudp
+    network: xhttp
+    tls: true
+    servername: "<NODE_DOMAIN>"
+    skip-cert-verify: false
+    client-fingerprint: chrome
+    alpn: [h2]
+    ip-version: ipv4
+    xhttp-opts:
+      host: "<NODE_DOMAIN>"
+      path: "/<XHTTP_PATH>"
+      mode: packet-up
+  - name: VPS-VLESS-XHTTP-cf-backup
+    type: vless
+    server: "cf.090227.xyz"
+    port: 2053
+    uuid: "<XHTTP_UUID>"
+    udp: true
+    packet-encoding: xudp
+    network: xhttp
+    tls: true
+    servername: "<NODE_DOMAIN>"
+    skip-cert-verify: false
+    client-fingerprint: chrome
+    alpn: [h2]
+    ip-version: ipv4
+    xhttp-opts:
+      host: "<NODE_DOMAIN>"
+      path: "/<XHTTP_PATH>"
+      mode: packet-up
+  - name: VPS-VLESS-XHTTP-origin
     type: vless
     server: "<NODE_DOMAIN>"
     port: 2053
@@ -35,6 +111,7 @@ proxies:
     skip-cert-verify: false
     client-fingerprint: chrome
     alpn: [h2]
+    ip-version: ipv4
     xhttp-opts:
       host: "<NODE_DOMAIN>"
       path: "/<XHTTP_PATH>"
@@ -44,6 +121,22 @@ proxy-groups:
   - name: PROXY
     type: select
     proxies: [VPS-VLESS-XHTTP, VPS-VMess-WS, DIRECT]
+  - name: VPS-VMess-WS
+    type: fallback
+    hidden: true
+    lazy: true
+    url: https://www.gstatic.com/generate_204
+    interval: 300
+    timeout: 5000
+    proxies: [VPS-VMess-WS-cf-opt, VPS-VMess-WS-cf-backup, VPS-VMess-WS-origin]
+  - name: VPS-VLESS-XHTTP
+    type: fallback
+    hidden: true
+    lazy: true
+    url: https://www.gstatic.com/generate_204
+    interval: 300
+    timeout: 5000
+    proxies: [VPS-VLESS-XHTTP-cf-opt, VPS-VLESS-XHTTP-cf-backup, VPS-VLESS-XHTTP-origin]
 
 # Merge clash-rules.yaml when regional split routing is requested.
 rules:

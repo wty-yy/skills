@@ -53,6 +53,59 @@ Cloudflare terminates outer TLS. Ordinary VLESS without extra Encryption has a
 different trust boundary from VMess's protocol-level payload encryption. Explain
 that tradeoff; neither newer transport nor CDN routing guarantees higher speed.
 
+## Cloudflare edge optimization and BBR
+
+Enable TCP BBR with `fq` pacing on the VPS so long-RTT origin transfers do not
+collapse under `cubic + pfifo_fast`:
+
+```bash
+cat <<'EOF' > /etc/sysctl.d/99-bbr.conf
+net.core.default_qdisc = fq
+net.ipv4.tcp_congestion_control = bbr
+EOF
+modprobe tcp_bbr || true
+sysctl --system
+tc qdisc replace dev <PRIMARY_IFACE> root fq
+```
+
+Setting `net.core.default_qdisc = fq` alone does not replace `pfifo_fast` on an
+already-up interface until reboot, so apply `tc qdisc replace` immediately and
+verify with `sysctl net.core.default_qdisc net.ipv4.tcp_congestion_control`,
+`lsmod | grep bbr`, and `tc qdisc show dev <PRIMARY_IFACE>`.
+
+For Cloudflare-proxied nodes accessed from Chinese broadband networks (such as
+China Unicom/Telecom/Mobile), default Cloudflare `AAAA` records frequently suffer
+high packet loss or stalls—and Mihomo/Clash Verge can still dial `AAAA` records
+even when top-level `ipv6: false` is set unless `ip-version: ipv4` is configured
+per proxy. Default `A` records can also land on congested Anycast blocks.
+
+Because `VMess + WS + TLS` and `VLESS + XHTTP + TLS` separate the dial `server`
+from TLS `servername` (SNI) and transport `Host`/`host`, wrap each logical node
+(or per-user entry) in a hidden Mihomo `fallback` group (`hidden: true`,
+`lazy: true`, `url: https://www.gstatic.com/generate_204`, `interval: 300`,
+`timeout: 5000`) whose underlying proxies all set `ip-version: ipv4` and keep
+`servername` and `Host`/`host` fixed to `<NODE_DOMAIN>`:
+
+1. Primary (`<NODE>-cf-opt`): `server: cloudflare.182682.xyz` (carrier-aware
+   GeoDNS Cloudflare Anycast IPv4)
+2. Secondary (`<NODE>-cf-backup`): `server: cf.090227.xyz` (backup carrier-aware
+   GeoDNS Cloudflare Anycast IPv4)
+3. Origin fallback (`<NODE>-origin`): `server: <NODE_DOMAIN>` (owned domain
+   forced to IPv4, independent of third-party DNS)
+
+Keep only the logical node/user names in the top-level `PROXY` `select` group so
+each user still sees one clean entry with automatic carrier adaptation and
+failover. Client-side `ip-version: ipv4` only restricts the client-to-Cloudflare
+edge dial and does not interfere with server-side dedicated IPv6 egress routing.
+
+Before deploying or refreshing a third-party optimized domain, query its `A`
+records directly over the user's ISP (bypassing active proxies) and confirm that
+returned IPs are genuine Cloudflare Anycast edges answering `/cdn-cgi/trace` on
+every configured non-443 HTTPS port (`8443`, `2053`, `2083`, etc.) with
+`SNI=<NODE_DOMAIN>`. Reject reverse-proxy domains that only open port `443`. If
+a third-party domain becomes unreachable, replace it or rely on the
+`<NODE_DOMAIN>` fallback tier.
+
 ## Dedicated IPv6 exits with IPv4 fallback
 
 When requested, create one managed node per assigned IPv6 address. Honor the

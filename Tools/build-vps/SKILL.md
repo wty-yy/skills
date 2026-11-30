@@ -114,6 +114,11 @@ If the user requests review first, stop before creating listeners. Otherwise,
 continue within the authorized scope using the node reference and
 [assets/clash-nodes.yaml.template](assets/clash-nodes.yaml.template).
 Honor the requested protocol, node names, count, and default selection. For
+Cloudflare-proxied nodes, default to enabling VPS TCP `BBR + fq` and wrapping
+each logical node/user in a hidden IPv4-locked (`ip-version: ipv4`) 3-tier
+`fallback` group (`cloudflare.182682.xyz` -> `cf.090227.xyz` -> `<NODE_DOMAIN>`)
+while keeping a single visible entry per node/user in `PROXY`, per
+[references/domain-and-nodes.md](references/domain-and-nodes.md). For
 multiple dedicated IPv6 exits, configure every allocated address using the IPv6
 reference, then follow the node reference's IPv6 routing and IPv4 fallback plan.
 
@@ -156,10 +161,15 @@ the downloaded filename or imported profile name.
 
 - Fresh SSH key login succeeds, password login is rejected, and the alias uses
   the intended server and identity.
+- TCP `BBR + fq` is persisted and active on the VPS network interface (not still
+  `pfifo_fast`).
 - Panel and subscription services run and autostart. Renewal reload commands
   cover every service consuming the certificates.
 - The downloaded profile passes `mihomo -t`. Select and test each retained node
   in an isolated local core, confirming the actual outbound server address.
+  For Cloudflare-optimized fallback profiles, verify optimized domains resolve
+  to IPv4 Cloudflare Anycast edges supporting every configured HTTPS port and
+  that `ip-version: ipv4` prevents unintended IPv6 edge dialing.
   Isolate diagnostic DNS when the system resolver returns another core's Fake-IP
   addresses. Do not change the user's active proxy/TUN settings just to test.
 - Verify GET/HEAD, filename/title, usage headers, wrong-token rejection, and
