@@ -81,10 +81,11 @@ per proxy. Default `A` records can also land on congested Anycast blocks.
 
 Because `VMess + WS + TLS` and `VLESS + XHTTP + TLS` separate the dial `server`
 from TLS `servername` (SNI) and transport `Host`/`host`, wrap each logical node
-(or per-user entry) in a hidden Mihomo `fallback` group (`hidden: true`,
+(or per-user entry) in a hidden Mihomo `url-test` group (`hidden: true`,
 `lazy: true`, `url: https://www.gstatic.com/generate_204`, `interval: 300`,
-`timeout: 5000`) whose underlying proxies all set `ip-version: ipv4` and keep
-`servername` and `Host`/`host` fixed to `<NODE_DOMAIN>`:
+`timeout: 5000`, `tolerance: 150`) whose underlying proxies all set
+`ip-version: ipv4` and keep `servername` and `Host`/`host` fixed to
+`<NODE_DOMAIN>`:
 
 1. Primary (`<NODE>-cf-opt`): `server: cloudflare.182682.xyz` (carrier-aware
    GeoDNS Cloudflare Anycast IPv4)
@@ -92,6 +93,15 @@ from TLS `servername` (SNI) and transport `Host`/`host`, wrap each logical node
    GeoDNS Cloudflare Anycast IPv4)
 3. Origin fallback (`<NODE>-origin`): `server: <NODE_DOMAIN>` (owned domain
    forced to IPv4, independent of third-party DNS)
+
+Prefer `url-test` with `tolerance: 150` over `fallback` here: `fallback` only
+checks reachability within `timeout` and stays pinned to the first tier even if
+a particular ISP (such as CERNET/campus networks) receives a detoured high-RTT
+Anycast IP from a multi-A optimized domain. `url-test` automatically selects the
+lowest-latency reachable tier while `tolerance: 150` suppresses flapping when
+latencies are similar (it is a switch-hysteresis delta, not an absolute ceiling,
+so slow networks still select the fastest reachable tier and fall back to the
+first entry if all probes time out).
 
 Keep only the logical node/user names in the top-level `PROXY` `select` group so
 each user still sees one clean entry with automatic carrier adaptation and

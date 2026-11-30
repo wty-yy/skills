@@ -116,9 +116,9 @@ continue within the authorized scope using the node reference and
 Honor the requested protocol, node names, count, and default selection. For
 Cloudflare-proxied nodes, default to enabling VPS TCP `BBR + fq` and wrapping
 each logical node/user in a hidden IPv4-locked (`ip-version: ipv4`) 3-tier
-`fallback` group (`cloudflare.182682.xyz` -> `cf.090227.xyz` -> `<NODE_DOMAIN>`)
-while keeping a single visible entry per node/user in `PROXY`, per
-[references/domain-and-nodes.md](references/domain-and-nodes.md). For
+`url-test` group (`tolerance: 150`; `cloudflare.182682.xyz`, `cf.090227.xyz`,
+`<NODE_DOMAIN>`) while keeping a single visible entry per node/user in `PROXY`,
+per [references/domain-and-nodes.md](references/domain-and-nodes.md). For
 multiple dedicated IPv6 exits, configure every allocated address using the IPv6
 reference, then follow the node reference's IPv6 routing and IPv4 fallback plan.
 
@@ -167,7 +167,7 @@ the downloaded filename or imported profile name.
   cover every service consuming the certificates.
 - The downloaded profile passes `mihomo -t`. Select and test each retained node
   in an isolated local core, confirming the actual outbound server address.
-  For Cloudflare-optimized fallback profiles, verify optimized domains resolve
+  For Cloudflare-optimized `url-test` profiles, verify optimized domains resolve
   to IPv4 Cloudflare Anycast edges supporting every configured HTTPS port and
   that `ip-version: ipv4` prevents unintended IPv6 edge dialing.
   Isolate diagnostic DNS when the system resolver returns another core's Fake-IP

@@ -122,20 +122,22 @@ proxy-groups:
     type: select
     proxies: [VPS-VLESS-XHTTP, VPS-VMess-WS, DIRECT]
   - name: VPS-VMess-WS
-    type: fallback
+    type: url-test
     hidden: true
     lazy: true
     url: https://www.gstatic.com/generate_204
     interval: 300
     timeout: 5000
+    tolerance: 150
     proxies: [VPS-VMess-WS-cf-opt, VPS-VMess-WS-cf-backup, VPS-VMess-WS-origin]
   - name: VPS-VLESS-XHTTP
-    type: fallback
+    type: url-test
     hidden: true
     lazy: true
     url: https://www.gstatic.com/generate_204
     interval: 300
     timeout: 5000
+    tolerance: 150
     proxies: [VPS-VLESS-XHTTP-cf-opt, VPS-VLESS-XHTTP-cf-backup, VPS-VLESS-XHTTP-origin]
 
 # Merge clash-rules.yaml when regional split routing is requested.
