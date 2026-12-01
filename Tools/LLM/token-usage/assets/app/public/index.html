@@ -1,73 +1,314 @@
 <!DOCTYPE html>
-
 <html lang="zh-CN">
 <head>
-<meta charset="utf-8"/>
-<meta content="width=device-width, initial-scale=1" name="viewport"/>
-<meta content="#0d1019" name="theme-color"/>
-<meta content="跨设备 AI Token 用量、贡献记录、模型分析与设备状态。" name="description"/>
-<title>Token Usage</title>
-<link href="/favicon.svg" rel="icon" type="image/svg+xml"/>
-<link as="font" crossorigin="" href="/figtree.woff2" rel="preload" type="font/woff2"/>
-<link href="/style.css" rel="stylesheet"/>
-<script defer="" src="/app.js"></script>
+  <meta charset="utf-8"/>
+  <meta name="viewport" content="width=device-width, initial-scale=1"/>
+  <meta name="theme-color" content="#0b0d10"/>
+  <meta name="description" content="跨设备 AI Token 用量、贡献记录、模型分析与设备状态。"/>
+  <title>Token Usage</title>
+  <link rel="icon" type="image/svg+xml" href="/favicon.svg"/>
+  <link rel="preload" as="font" crossorigin="" type="font/woff2" href="/figtree.woff2"/>
+  <link rel="stylesheet" href="/style.css"/>
+  <script defer="" src="/app.js"></script>
 </head>
 <body>
-<nav aria-label="选择用户" class="top-nav"><div id="user-tabs"><button class="active" data-i18n="OVERVIEW" data-user="all">OVERVIEW</button></div></nav>
-<main>
-<section aria-label="用量资料" class="profile-card">
-<div class="profile-top">
-<div class="profile-avatar" id="profile-avatar">T</div>
-<div class="profile-info"><h1 id="profile-name">Token Usage</h1><div class="handle" data-i18n="All users · AI usage tracker" id="profile-handle">All users · AI usage tracker</div><div class="profile-meta"><span class="meta-badge" data-i18n="MULTI-DEVICE">MULTI-DEVICE</span><span id="profile-meta">等待同步</span><span id="updated-at"></span></div></div>
-<div class="profile-actions"><button class="primary-button" id="refresh">↻ <span data-i18n="Refresh">Refresh</span></button><button class="quiet-button" id="share">↗ <span data-i18n="Share">Share</span></button><button class="quiet-button" id="language-toggle">中文</button><button class="quiet-button" id="theme-toggle">☀</button></div>
-</div>
-<dl class="profile-stats">
-<div><dt data-i18n="All-time tokens">All-time tokens</dt><dd id="summary-tokens">—</dd></div>
-<div><dt data-i18n="All-time cost">All-time cost</dt><dd id="summary-cost">—</dd></div>
-<div><dt><span data-i18n="Active days">Active days</span><small data-i18n="(1y)">(1y)</small></dt><dd id="summary-days">—</dd></div>
-<div><dt data-i18n="Devices">Devices</dt><dd id="summary-devices">—</dd></div>
-<div class="profile-upload"><dt data-i18n="Reported data" data-i18n-title="Measured as report request body bytes received by the server; excludes HTTP/TLS overhead." title="Measured as report request body bytes received by the server; excludes HTTP/TLS overhead.">Reported data</dt><dd id="summary-upload"><span class="device-upload-line"><span data-i18n="Today">Today</span><strong id="summary-upload-today">—</strong></span><span class="device-upload-line"><span data-i18n="This month">This month</span><strong id="summary-upload-month">—</strong></span></dd></div>
-<div class="device-picker"><dt><label data-i18n="Device filter" for="device-select">Device filter</label></dt><dd><select aria-label="Device filter" id="device-select"><option data-i18n="All devices" value="all">All devices</option></select></dd></div>
-</dl>
-</section>
-<div class="view-toolbar">
-<div aria-label="数据视图" class="segmented section-tabs" role="tablist"><button aria-selected="true" class="active" data-i18n="Usage" data-tab="usage" id="tab-usage" role="tab">Usage</button><button aria-selected="false" data-i18n="Models" data-tab="models" id="tab-models" role="tab">Models</button></div>
-<div aria-label="用量时间范围" class="segmented range-tabs" role="group"><button data-i18n="Lifetime" data-period="lifetime">Lifetime</button><button class="active" data-i18n="30d" data-period="30d">30d</button><button data-i18n="7d" data-period="7d">7d</button><button data-i18n="This month" data-period="month">This month</button><button data-i18n="Last month" data-period="last-month">Last month</button></div>
-</div>
-<div aria-live="polite" class="notice" hidden="" id="notice" role="status"></div>
-<div aria-labelledby="tab-usage" id="usage-view" role="tabpanel">
-<div class="usage-grid">
-<div class="left-column">
-<section class="panel contributions">
-<div class="panel-heading"><div><div class="heading-inline"><h2 data-i18n="Contributions">Contributions</h2><select aria-label="Contribution date range" id="heat-year"><option data-i18n="Recent year" value="recent">Recent year</option></select></div><p data-i18n="Daily contribution density across the latest 12 months.">Daily contribution density across the latest 12 months.</p></div><div class="contribution-controls"><div class="segmented tiny"><button class="active" data-view="2d">2D</button><button data-view="3d">3D</button></div><div class="active-meta"><strong id="heat-active">0 active days</strong><span id="heat-range"></span></div></div></div>
-<div class="heat-scroll"><div class="heat-months" id="heat-months"></div><div class="heat-layout"><div class="week-labels"><span data-i18n="Mon">Mon</span><span data-i18n="Wed">Wed</span><span data-i18n="Fri">Fri</span></div><div aria-label="Daily token contributions" class="heatmap" id="heatmap" role="grid"></div></div><svg aria-label="3D token contributions" hidden="" id="heat-3d" role="img" viewbox="0 0 660 170"></svg></div>
-<div class="heat-footer"><label><span data-i18n="Color">Color</span><span class="palette-preview" id="palette-preview"></span><select aria-label="Contribution graph color" id="heat-color"><option data-i18n="Blue" value="Blue">Blue</option><option data-i18n="Green" value="Green">Green</option><option data-i18n="Teal" value="Teal">Teal</option><option data-i18n="Purple" value="Purple">Purple</option><option data-i18n="Pink" value="Pink">Pink</option><option data-i18n="Orange" value="Orange">Orange</option><option data-i18n="Monochrome" value="Monochrome">Monochrome</option></select></label><div class="intensity"><span data-i18n="Low">Low</span><span id="heat-scale"></span><span data-i18n="High">High</span></div></div>
-</section>
-<section class="panel day-panel">
-<div class="day-heading"><span class="eyebrow" data-i18n="DAY BREAKDOWN">DAY BREAKDOWN</span><h3 id="day-title">—</h3></div>
-<dl class="day-stats"><div><dt data-i18n="Total tokens">Total tokens</dt><dd id="day-tokens">0</dd></div><div><dt data-i18n="Cost">Cost</dt><dd id="day-cost">$0.00</dd></div><div><dt data-i18n="Messages">Messages</dt><dd id="day-messages">—</dd></div><div><dt data-i18n="Cache hit">Cache hit</dt><dd id="day-cache-hit">—</dd></div></dl>
-<div class="day-section"><h4 data-i18n="Token categories">Token categories</h4><div class="token-categories" id="day-categories"></div></div>
-<div class="day-section" hidden id="day-users-section"><h4 data-i18n="User usage">User usage</h4><div class="day-breakdown" id="day-users"></div></div>
-<div class="day-section"><h4 data-i18n="Clients and models">Clients and models</h4><div class="day-breakdown" id="day-breakdown"></div></div>
-</section>
-</div>
-<div class="right-column">
-<section class="panel chart-panel">
-<div class="panel-heading"><div><h2 data-i18n="Usage over time">Usage over time</h2><p id="chart-description">Model activity for the latest 12 months, grouped by provider.</p></div><div class="range-total"><span data-i18n="Range total tokens" id="range-total-label">Range total tokens</span><strong id="range-total">—</strong></div></div>
-<div class="chart-controls"><div class="segmented tiny"><button class="active" data-i18n="Tokens" data-metric="tokens">Tokens</button><button data-i18n="Cost" data-metric="cost">Cost</button></div><label class="display-label"><span data-i18n="Display">Display</span><select aria-label="Usage display" id="chart-display"><option data-i18n="30d average" value="average">30d average</option><option data-i18n="Daily" selected value="daily">Daily</option></select></label><label class="newest-first"><input id="newest-first" type="checkbox"/><span data-i18n="Newest first">Newest first</span></label><label class="provider-label"><span data-i18n="Provider">Provider</span><select aria-label="Usage provider" id="chart-provider"><option data-i18n="All" value="all">All</option></select></label></div>
-<div class="chart-container"><svg aria-label="Interactive usage chart" id="usage-chart" role="img" viewbox="0 0 750 260"></svg><div class="chart-tooltip" hidden="" id="chart-tooltip"></div><div class="chart-empty" data-i18n="Waiting for device usage" hidden="" id="chart-empty">Waiting for device usage</div></div>
-<div class="chart-dates"><span id="chart-start"></span><span id="chart-end"></span></div>
-<div class="chart-legend" id="chart-legend"></div>
-</section>
-<section class="panel details-panel"><div class="details-heading"><h2 data-i18n="Usage details">Usage details</h2><span data-i18n="Scope is shown for each fact.">Scope is shown for each fact.</span></div><dl class="usage-details"><div><dt><span data-i18n="Favorite model">Favorite model</span><small data-i18n="(1y)">(1y)</small></dt><dd id="favorite-model">—</dd></div><div><dt><span data-i18n="Tools">Tools</span><small data-i18n="(latest)">(latest)</small></dt><dd id="tools-count">0</dd></div><div><dt><span data-i18n="Models">Models</span><small data-i18n="(latest)">(latest)</small></dt><dd id="models-count">0</dd></div></dl><div class="providers-row"><span><span data-i18n="Providers">Providers</span><br/><small data-i18n="(latest)">(latest)</small></span><div class="tool-tags" id="tool-tags"></div></div></section>
-<section class="panel mix-panel"><div class="panel-heading"><div><h2 data-i18n="Token mix">Token mix</h2><p data-i18n="Distribution across input, output and cache tokens.">Distribution across input, output and cache tokens.</p></div></div><div class="mix-content"><div class="mix-donut" id="mix-donut"><div><strong id="mix-total">0</strong><span>TOKENS</span></div></div><dl class="mix-legend" id="mix-legend"></dl></div></section>
-</div>
-</div>
-</div>
-<section aria-labelledby="tab-models" hidden="" id="models-view" role="tabpanel"><div class="table-scroll"><table class="models-table"><thead><tr><th data-sort="model"><button data-sort="model" type="button"><span data-i18n="Model">Model</span><span aria-hidden="true" class="sort-indicator">↕</span></button></th><th data-sort="tokens"><button data-sort="tokens" type="button"><span data-i18n="Tokens">Tokens</span><span aria-hidden="true" class="sort-indicator">↕</span></button></th><th data-sort="cost"><button data-sort="cost" type="button"><span data-i18n="Cost">Cost</span><span aria-hidden="true" class="sort-indicator">↕</span></button></th><th data-sort="cache"><button data-sort="cache" type="button"><span data-i18n="Cache hit">Cache hit</span><span aria-hidden="true" class="sort-indicator">↕</span></button></th><th data-sort="share"><button data-sort="share" type="button"><span data-i18n="Share (cost)">Share (cost)</span><span aria-hidden="true" class="sort-indicator">↕</span></button></th></tr></thead><tbody id="models-list"></tbody></table></div><div class="empty-state" data-i18n="No model usage for this range." hidden="" id="models-empty">No model usage for this range.</div></section>
-<section class="panel devices-panel"><div class="details-heading"><h2 data-i18n="Devices · all-time">Devices · all-time</h2><span id="devices-total"></span></div><div class="table-scroll"><table class="devices-table"><thead><tr><th data-i18n="Device">Device</th><th data-i18n="User">User</th><th data-i18n="Status">Status</th><th data-i18n="Tokens">Tokens</th><th data-i18n="Cost">Cost</th><th data-i18n="Active days">Active days</th><th data-i18n="Reported data" data-i18n-title="Measured as report request body bytes received by the server; excludes HTTP/TLS overhead." title="Measured as report request body bytes received by the server; excludes HTTP/TLS overhead.">Reported data</th></tr></thead><tbody id="devices-list"></tbody></table></div><div class="empty-state" data-i18n="Waiting for first sync" hidden="" id="devices-empty">Waiting for first sync</div></section>
-<footer><span>Token Usage</span><div><span data-i18n="Public · read only">Public · read only</span><span data-i18n="Cost is estimated">Cost is estimated</span><span id="display-timezone">Asia/Shanghai</span><span data-i18n="Auto-refresh 10min">Auto-refresh 10min</span></div></footer>
-</main>
+  <nav aria-label="选择用户" class="top-nav">
+    <div id="user-tabs"><button class="active" data-i18n="OVERVIEW" data-user="all">OVERVIEW</button></div>
+  </nav>
+  <main>
+    <section aria-label="用量资料" class="profile-card">
+      <div class="profile-top">
+        <div class="profile-avatar" id="profile-avatar">T</div>
+        <div class="profile-info">
+          <div class="profile-heading">
+            <h1 id="profile-name">Token Usage</h1>
+            <span class="meta-badge" data-i18n="MULTI-DEVICE">MULTI-DEVICE</span>
+          </div>
+          <div class="handle" data-i18n="All users · AI usage tracker" id="profile-handle">All users · AI usage tracker</div>
+          <div class="profile-meta">
+            <span id="profile-meta">等待同步</span>
+            <span id="updated-at"></span>
+          </div>
+        </div>
+        <div class="profile-actions">
+          <button class="primary-button" id="refresh" type="button"><svg aria-hidden="true" class="btn-icon" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><path d="M13.5 8a5.5 5.5 0 1 1-1.4-3.7"/><path d="M13.5 2.5v2.8h-2.8"/></svg><span data-i18n="Refresh">Refresh</span></button>
+          <button class="secondary-button" id="share" type="button"><svg aria-hidden="true" class="btn-icon" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><path d="M6.5 9.5 13 3"/><path d="M9 3h4v4"/><path d="M12.5 9.5v3a1 1 0 0 1-1 1h-8a1 1 0 0 1-1-1v-8a1 1 0 0 1 1-1h3"/></svg><span data-i18n="Share">Share</span></button>
+          <button class="ghost-button" id="language-toggle" type="button">中文</button>
+          <button class="ghost-button" id="theme-toggle" type="button"><svg aria-hidden="true" class="btn-icon" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><circle cx="8" cy="8" r="3"/><path d="M8 1.5v1.3M8 13.2v1.3M1.5 8h1.3M13.2 8h1.3M3.4 3.4l.9.9M11.7 11.7l.9.9M12.6 3.4l-.9.9M4.3 11.7l-.9.9"/></svg></button>
+        </div>
+      </div>
+      <dl class="profile-stats">
+        <div>
+          <dt data-i18n="All-time tokens">All-time tokens</dt>
+          <dd id="summary-tokens">—</dd>
+        </div>
+        <div>
+          <dt data-i18n="All-time cost">All-time cost</dt>
+          <dd id="summary-cost">—</dd>
+        </div>
+        <div>
+          <dt><span data-i18n="Active days">Active days</span><small data-i18n="(1y)">(1y)</small></dt>
+          <dd id="summary-days">—</dd>
+        </div>
+        <div>
+          <dt data-i18n="Devices">Devices</dt>
+          <dd id="summary-devices">—</dd>
+        </div>
+        <div class="profile-upload">
+          <dt data-i18n="Reported data" data-i18n-title="Measured as report request body bytes received by the server; excludes HTTP/TLS overhead." title="Measured as report request body bytes received by the server; excludes HTTP/TLS overhead.">Reported data</dt>
+          <dd id="summary-upload">
+            <span class="device-upload-line"><span data-i18n="Today">Today</span><strong id="summary-upload-today">—</strong></span>
+            <span class="device-upload-line"><span data-i18n="This month">This month</span><strong id="summary-upload-month">—</strong></span>
+          </dd>
+        </div>
+        <div class="device-picker">
+          <dt><label data-i18n="Device filter" for="device-select">Device filter</label></dt>
+          <dd><select aria-label="Device filter" id="device-select"><option data-i18n="All devices" value="all">All devices</option></select></dd>
+        </div>
+      </dl>
+    </section>
+
+    <div class="view-toolbar">
+      <div aria-label="数据视图" class="segmented section-tabs" role="tablist">
+        <button aria-selected="true" class="active" data-i18n="Usage" data-tab="usage" id="tab-usage" role="tab" type="button">Usage</button>
+        <button aria-selected="false" data-i18n="Models" data-tab="models" id="tab-models" role="tab" type="button">Models</button>
+      </div>
+      <div aria-label="用量时间范围" class="segmented range-tabs" role="group">
+        <button data-i18n="Lifetime" data-period="lifetime" type="button">Lifetime</button>
+        <button class="active" data-i18n="30d" data-period="30d" type="button">30d</button>
+        <button data-i18n="7d" data-period="7d" type="button">7d</button>
+        <button data-i18n="This month" data-period="month" type="button">This month</button>
+        <button data-i18n="Last month" data-period="last-month" type="button">Last month</button>
+      </div>
+    </div>
+
+    <div aria-live="polite" class="notice" hidden="" id="notice" role="status"></div>
+
+    <div aria-labelledby="tab-usage" id="usage-view" role="tabpanel">
+      <div class="usage-grid">
+        <div class="left-column">
+          <section class="panel contributions">
+            <div class="panel-heading">
+              <div class="panel-heading-copy">
+                <div class="heading-inline">
+                  <h2 data-i18n="Contributions">Contributions</h2>
+                  <select aria-label="Contribution date range" id="heat-year"><option data-i18n="Recent year" value="recent">Recent year</option></select>
+                </div>
+                <p data-i18n="Daily contribution density across the latest 12 months.">Daily contribution density across the latest 12 months.</p>
+              </div>
+              <div class="contribution-controls">
+                <div class="segmented tiny">
+                  <button class="active" data-view="2d" type="button">2D</button>
+                  <button data-view="3d" type="button">3D</button>
+                </div>
+                <div class="active-meta">
+                  <strong id="heat-active">0 active days</strong>
+                  <span id="heat-range"></span>
+                </div>
+              </div>
+            </div>
+            <div class="heat-scroll">
+              <div class="heat-months" id="heat-months"></div>
+              <div class="heat-layout">
+                <div class="week-labels"><span data-i18n="Mon">Mon</span><span data-i18n="Wed">Wed</span><span data-i18n="Fri">Fri</span></div>
+                <div aria-label="Daily token contributions" class="heatmap" id="heatmap" role="grid"></div>
+              </div>
+              <svg aria-label="3D token contributions" hidden="" id="heat-3d" role="img" viewBox="0 0 680 260"></svg>
+            </div>
+            <div class="heat-3d-bar" hidden="" id="heat-3d-bar">
+              <span class="heat-3d-hint" data-i18n="Drag to rotate · Scroll to zoom · Double-click to reset">Drag to rotate · Scroll to zoom · Double-click to reset</span>
+              <div class="heat-3d-actions">
+                <button aria-label="Zoom out" class="ghost-button heat-3d-btn" data-i18n-title="Zoom out" id="heat-3d-zoom-out" title="Zoom out" type="button">−</button>
+                <button aria-label="Zoom in" class="ghost-button heat-3d-btn" data-i18n-title="Zoom in" id="heat-3d-zoom-in" title="Zoom in" type="button">+</button>
+                <button class="ghost-button heat-3d-reset" data-i18n="Reset view" id="heat-3d-reset" type="button">Reset view</button>
+              </div>
+            </div>
+            <div class="heat-footer">
+              <label class="heat-color-control">
+                <span data-i18n="Color">Color</span>
+                <span class="palette-preview" id="palette-preview"></span>
+                <select aria-label="Contribution graph color" id="heat-color">
+                  <option data-i18n="Blue" value="Blue">Blue</option>
+                  <option data-i18n="Green" value="Green">Green</option>
+                  <option data-i18n="Teal" value="Teal">Teal</option>
+                  <option data-i18n="Purple" value="Purple">Purple</option>
+                  <option data-i18n="Pink" value="Pink">Pink</option>
+                  <option data-i18n="Orange" value="Orange">Orange</option>
+                  <option data-i18n="Monochrome" value="Monochrome">Monochrome</option>
+                </select>
+              </label>
+              <div class="intensity">
+                <span data-i18n="Low">Low</span>
+                <span id="heat-scale"></span>
+                <span data-i18n="High">High</span>
+              </div>
+            </div>
+          </section>
+
+          <section class="panel day-panel">
+            <div class="day-heading">
+              <h3 id="day-title">—</h3>
+              <span class="eyebrow" data-i18n="DAY BREAKDOWN">DAY BREAKDOWN</span>
+            </div>
+            <dl class="day-stats">
+              <div><dt data-i18n="Total tokens">Total tokens</dt><dd id="day-tokens">0</dd></div>
+              <div><dt data-i18n="Cost">Cost</dt><dd id="day-cost">$0.00</dd></div>
+              <div><dt data-i18n="Messages">Messages</dt><dd id="day-messages">—</dd></div>
+              <div><dt data-i18n="Cache hit">Cache hit</dt><dd id="day-cache-hit">—</dd></div>
+            </dl>
+            <div class="day-section">
+              <h4 data-i18n="Token categories">Token categories</h4>
+              <div class="token-categories" id="day-categories"></div>
+            </div>
+            <div class="day-section" hidden="" id="day-users-section">
+              <h4 data-i18n="User usage">User usage</h4>
+              <div class="day-breakdown" id="day-users"></div>
+            </div>
+            <div class="day-section">
+              <h4 data-i18n="Clients and models">Clients and models</h4>
+              <div class="day-breakdown" id="day-breakdown"></div>
+            </div>
+          </section>
+        </div>
+
+        <div class="right-column">
+          <section class="panel chart-panel">
+            <div class="panel-heading">
+              <div class="panel-heading-copy">
+                <h2 data-i18n="Usage over time">Usage over time</h2>
+                <p id="chart-description">Model activity for the latest 12 months, grouped by provider.</p>
+              </div>
+              <div class="range-total">
+                <span data-i18n="Range total tokens" id="range-total-label">Range total tokens</span>
+                <strong id="range-total">—</strong>
+              </div>
+            </div>
+            <div class="chart-controls">
+              <div class="segmented tiny">
+                <button class="active" data-i18n="Tokens" data-metric="tokens" type="button">Tokens</button>
+                <button data-i18n="Cost" data-metric="cost" type="button">Cost</button>
+              </div>
+              <label class="display-label">
+                <span data-i18n="Display">Display</span>
+                <select aria-label="Usage display" id="chart-display">
+                  <option data-i18n="30d average" value="average">30d average</option>
+                  <option data-i18n="Daily" selected="" value="daily">Daily</option>
+                </select>
+              </label>
+              <label class="group-label" id="chart-group-wrap">
+                <span data-i18n="Group">Group</span>
+                <select aria-label="Usage grouping" id="chart-group">
+                  <option data-i18n="Model" selected="" value="model">Model</option>
+                  <option data-i18n="Device" value="device">Device</option>
+                  <option data-i18n="Tool" value="client">Tool</option>
+                </select>
+              </label>
+              <label class="provider-label">
+                <span data-i18n="Provider">Provider</span>
+                <select aria-label="Usage provider" id="chart-provider"><option data-i18n="All" value="all">All</option></select>
+              </label>
+              <label class="newest-first">
+                <input id="newest-first" type="checkbox"/>
+                <span data-i18n="Newest first">Newest first</span>
+              </label>
+            </div>
+            <div class="chart-container">
+              <svg aria-label="Interactive usage chart" id="usage-chart" role="img" viewBox="0 0 750 260"></svg>
+              <div class="chart-tooltip" hidden="" id="chart-tooltip"></div>
+              <div class="chart-empty" data-i18n="Waiting for device usage" hidden="" id="chart-empty">Waiting for device usage</div>
+            </div>
+            <div class="chart-dates"><span id="chart-start"></span><span id="chart-end"></span></div>
+            <div class="chart-legend" id="chart-legend"></div>
+          </section>
+
+          <section class="panel details-panel">
+            <div class="details-heading">
+              <h2 data-i18n="Usage details">Usage details</h2>
+              <span data-i18n="Scope is shown for each fact.">Scope is shown for each fact.</span>
+            </div>
+            <dl class="usage-details">
+              <div><dt><span data-i18n="Favorite model">Favorite model</span><small data-i18n="(1y)">(1y)</small></dt><dd id="favorite-model">—</dd></div>
+              <div><dt><span data-i18n="Tools">Tools</span><small data-i18n="(latest)">(latest)</small></dt><dd id="tools-count">0</dd></div>
+              <div><dt><span data-i18n="Models">Models</span><small data-i18n="(latest)">(latest)</small></dt><dd id="models-count">0</dd></div>
+            </dl>
+            <div class="providers-row">
+              <div class="providers-label">
+                <span data-i18n="Providers">Providers</span>
+                <small data-i18n="(latest)">(latest)</small>
+              </div>
+              <div class="tool-tags" id="tool-tags"></div>
+            </div>
+          </section>
+
+          <section class="panel mix-panel">
+            <div class="panel-heading">
+              <div class="panel-heading-copy">
+                <h2 data-i18n="Token mix">Token mix</h2>
+                <p data-i18n="Distribution across input, output and cache tokens.">Distribution across input, output and cache tokens.</p>
+              </div>
+            </div>
+            <div class="mix-content">
+              <div class="mix-donut" id="mix-donut">
+                <div><strong id="mix-total">0</strong><span>TOKENS</span></div>
+              </div>
+              <dl class="mix-legend" id="mix-legend"></dl>
+            </div>
+          </section>
+        </div>
+      </div>
+    </div>
+
+    <section aria-labelledby="tab-models" class="panel models-panel" hidden="" id="models-view" role="tabpanel">
+      <div class="table-scroll">
+        <table class="models-table">
+          <thead>
+            <tr>
+              <th data-sort="model"><button data-sort="model" type="button"><span data-i18n="Model">Model</span><span aria-hidden="true" class="sort-indicator">↕</span></button></th>
+              <th data-sort="tokens"><button data-sort="tokens" type="button"><span data-i18n="Tokens">Tokens</span><span aria-hidden="true" class="sort-indicator">↕</span></button></th>
+              <th data-sort="cost"><button data-sort="cost" type="button"><span data-i18n="Cost">Cost</span><span aria-hidden="true" class="sort-indicator">↕</span></button></th>
+              <th data-sort="cache"><button data-sort="cache" type="button"><span data-i18n="Cache hit">Cache hit</span><span aria-hidden="true" class="sort-indicator">↕</span></button></th>
+              <th data-sort="share"><button data-sort="share" type="button"><span data-i18n="Share (cost)">Share (cost)</span><span aria-hidden="true" class="sort-indicator">↕</span></button></th>
+            </tr>
+          </thead>
+          <tbody id="models-list"></tbody>
+        </table>
+      </div>
+      <div class="empty-state" data-i18n="No model usage for this range." hidden="" id="models-empty">No model usage for this range.</div>
+    </section>
+
+    <section class="panel devices-panel">
+      <div class="details-heading">
+        <h2 data-i18n="Devices · all-time">Devices · all-time</h2>
+        <span id="devices-total"></span>
+      </div>
+      <div class="table-scroll">
+        <table class="devices-table">
+          <thead>
+            <tr>
+              <th data-i18n="Device">Device</th>
+              <th data-i18n="User">User</th>
+              <th data-i18n="Status">Status</th>
+              <th data-i18n="Tokens">Tokens</th>
+              <th data-i18n="Cost">Cost</th>
+              <th data-i18n="Active days">Active days</th>
+              <th data-i18n="Reported data" data-i18n-title="Measured as report request body bytes received by the server; excludes HTTP/TLS overhead." title="Measured as report request body bytes received by the server; excludes HTTP/TLS overhead.">Reported data</th>
+            </tr>
+          </thead>
+          <tbody id="devices-list"></tbody>
+        </table>
+      </div>
+      <div class="empty-state" data-i18n="Waiting for first sync" hidden="" id="devices-empty">Waiting for first sync</div>
+    </section>
+
+    <footer>
+      <span>Token Usage</span>
+      <div>
+        <span data-i18n="Public · read only">Public · read only</span>
+        <span data-i18n="Cost is estimated">Cost is estimated</span>
+        <span id="display-timezone">Asia/Shanghai</span>
+        <span data-i18n="Auto-refresh 10min">Auto-refresh 10min</span>
+      </div>
+    </footer>
+  </main>
 </body>
 </html>
-

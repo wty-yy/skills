@@ -113,7 +113,16 @@ const ZH = {
   "Page URL": "当前页面地址",
   "Light theme": "切换浅色主题",
   "Dark theme": "切换深色主题",
-  "Switch language": "切换语言"
+  "Switch language": "切换语言",
+  "Drag to rotate · Scroll to zoom · Double-click to reset": "拖拽旋转 · 滚轮缩放 · 双击复位",
+  "Zoom in": "放大",
+  "Zoom out": "缩小",
+  "Reset view": "复位视角",
+  "Group": "分组",
+  "Tool": "工具",
+  "Usage grouping": "趋势分组",
+  "Device activity for the selected range.": "按设备查看所选范围内的使用趋势。",
+  "Tool activity for the selected range.": "按工具查看所选范围内的使用趋势。"
 };
 const t = (value) => state.lang === 'zh' ? ZH[value] || value : value;
 
@@ -129,15 +138,178 @@ const bytes = (value) => {
 };
 const LABELS = { codex: 'Codex CLI', claude: 'Claude Code', opencode: 'OpenCode', cursor: 'Cursor', openclaw: 'OpenClaw', copilot: 'Copilot', gemini: 'Gemini CLI', grok: 'Grok Build', commandcode: 'Command Code' };
 const PALETTES = {
-  Blue: ['#202633', '#1d3d70', '#255cb0', '#277fe8', '#62a4ff'], Green: ['#202b29', '#14452c', '#206b3e', '#2ba558', '#53d47c'],
-  Teal: ['#202b30', '#14494d', '#1d7a7d', '#27afb1', '#62d6d0'], Purple: ['#282332', '#48346c', '#6b48a0', '#9165d1', '#b995ed'],
-  Pink: ['#2c232d', '#603348', '#9c4668', '#d6698e', '#f19fba'], Orange: ['#2e2924', '#65411f', '#a66522', '#dc933b', '#f6c171'],
-  Monochrome: ['#222731', '#454c59', '#707887', '#9da5b4', '#d3d9e3']
+  Blue: ['#1a1f28', '#17345e', '#1f539e', '#2f7df0', '#69a8ff'],
+  Green: ['#1a1f28', '#133d27', '#1c663b', '#279e54', '#52d681'],
+  Teal: ['#1a1f28', '#133e42', '#1a6f73', '#23a6a8', '#5cd6d1'],
+  Purple: ['#1a1f28', '#3c2b5c', '#5e4096', '#865fd1', '#b492f0'],
+  Pink: ['#1a1f28', '#52293c', '#8b3b5d', '#cc5e87', '#ee97b6'],
+  Orange: ['#1a1f28', '#573619', '#94571c', '#d48631', '#f3ba69'],
+  Monochrome: ['#1a1f28', '#39404d', '#626b7b', '#939dac', '#cfd6e2']
 };
+const LIGHT_PALETTES = {
+  Blue: ['#ebedf2', '#cfe2ff', '#8ab8fc', '#3b82f6', '#1d4ed8'],
+  Green: ['#ebedf2', '#ccefd9', '#7ad99f', '#22a559', '#15713b'],
+  Teal: ['#ebedf2', '#cbeeed', '#74d1cf', '#1f9ea1', '#11696e'],
+  Purple: ['#ebedf2', '#e2d7fa', '#b79cf4', '#7e56d9', '#522fa8'],
+  Pink: ['#ebedf2', '#f9d5e2', '#ec9ab8', '#d24d7f', '#9a2856'],
+  Orange: ['#ebedf2', '#fde2c4', '#f4b572', '#d97724', '#9a4a10'],
+  Monochrome: ['#ebedf2', '#cfd5df', '#9aa3b2', '#5f6b7c', '#242c38']
+};
+const ICON_SUN = '<svg aria-hidden="true" class="btn-icon" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><circle cx="8" cy="8" r="3"/><path d="M8 1.5v1.3M8 13.2v1.3M1.5 8h1.3M13.2 8h1.3M3.4 3.4l.9.9M11.7 11.7l.9.9M12.6 3.4l-.9.9M4.3 11.7l-.9.9"/></svg>';
+const ICON_MOON = '<svg aria-hidden="true" class="btn-icon" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><path d="M13.2 10.2A5.5 5.5 0 0 1 5.8 2.8a5.5 5.5 0 1 0 7.4 7.4Z"/></svg>';
+const ICON_SHARE = '<svg aria-hidden="true" class="btn-icon" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><path d="M6.5 9.5 13 3"/><path d="M9 3h4v4"/><path d="M12.5 9.5v3a1 1 0 0 1-1 1h-8a1 1 0 0 1-1-1v-8a1 1 0 0 1 1-1h3"/></svg>';
+const ICON_CHECK = '<svg aria-hidden="true" class="btn-icon" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M3.2 8.5 6.4 11.6 12.8 4.8"/></svg>';
+const USER_COLORS = ['#3b82f6', '#a855f7', '#14b8a6', '#f59e0b', '#ec4899', '#22c55e', '#f97316', '#06b6d4', '#8b5cf6', '#eab308'];
+const reducedMotion = () => Boolean(window.matchMedia?.('(prefers-reduced-motion: reduce)').matches);
+const numAnims = new Map();
+const HEAT3D_DEFAULT = { yaw: 22, pitch: 30, dist: 800, tx: 0, ty: 0 };
+const HEAT3D_MIN_DIST = 240, HEAT3D_MAX_DIST = 1280;
+const HEAT3D_MIN_PITCH = 10, HEAT3D_MAX_PITCH = 82;
+const heat3dCam = { ...HEAT3D_DEFAULT };
+const heat3dPointers = new Map();
+let heat3dRaf = 0;
+let heat3dDrawRaf = 0;
+let heat3dMotionRaf = 0;
+let heat3dScene = null;
+let heat3dDrag = null;
+let heat3dPinch = null;
+let lastHeat3dTap = null;
+let suppressHeat3dClick = false;
+let suppressHeat3dDblclick = false;
+let suppressHeat3dMenu = false;
+let hasEntered = false;
+let lastChartKey = '';
+let lastDonutKey = '';
+let lastHeat3dKey = '';
+let lastHeatScrollKey = '';
+let heatScrollWasOverflow = false;
+let lastTab = 'usage';
+let themeTransitionTimer = 0;
+
+function animateNumber(id, target, format, { key = '', duration = 380 } = {}) {
+  const el = $(id);
+  if (!el) return;
+  const prev = numAnims.get(id);
+  if (prev?.raf) cancelAnimationFrame(prev.raf);
+  if (target === null || !Number.isFinite(target)) {
+    numAnims.delete(id);
+    el.textContent = '—';
+    return;
+  }
+  if (reducedMotion() || (prev && prev.target === target && prev.key === key && !prev.raf) || (!prev && target === 0)) {
+    numAnims.set(id, { raf: 0, current: target, target, key });
+    el.textContent = format(target);
+    return;
+  }
+  const from = prev && prev.key === key ? prev.current : 0;
+  if (from === target) {
+    numAnims.set(id, { raf: 0, current: target, target, key });
+    el.textContent = format(target);
+    return;
+  }
+  const start = performance.now();
+  const entry = { raf: 0, current: from, target, key };
+  const step = (now) => {
+    const p = Math.min(1, (now - start) / duration);
+    const eased = 1 - Math.pow(1 - p, 3);
+    entry.current = p >= 1 ? target : from + (target - from) * eased;
+    el.textContent = format(entry.current);
+    if (p < 1) entry.raf = requestAnimationFrame(step);
+    else entry.raf = 0;
+  };
+  numAnims.set(id, entry);
+  entry.raf = requestAnimationFrame(step);
+}
+
+function scrollActiveTabIntoView(container, active, immediate = false) {
+  if (!container || !active || container.scrollWidth <= container.clientWidth + 1) return;
+  const pad = 16;
+  const left = active.offsetLeft;
+  const right = left + active.offsetWidth;
+  let nextScroll = container.scrollLeft;
+  if (left - pad < container.scrollLeft) nextScroll = Math.max(0, left - pad);
+  else if (right + pad > container.scrollLeft + container.clientWidth) nextScroll = Math.min(container.scrollWidth - container.clientWidth, right + pad - container.clientWidth);
+  if (nextScroll !== container.scrollLeft) {
+    if (immediate || reducedMotion() || !container.scrollTo) container.scrollLeft = nextScroll;
+    else container.scrollTo({ left: nextScroll, behavior: 'smooth' });
+  }
+}
+
+function scrollHeatToEnd() {
+  const scroller = $('heatmap')?.closest('.heat-scroll');
+  if (!scroller || state.heatView !== '2d') return;
+  const overflow = scroller.scrollWidth > scroller.clientWidth + 1;
+  heatScrollWasOverflow = overflow;
+  if (overflow) scroller.scrollLeft = scroller.scrollWidth;
+}
+
+function syncIndicator(container, selector, indicatorClass, immediate = false) {
+  if (!container) return;
+  const active = container.querySelector(selector);
+  let indicator = container.querySelector('.' + indicatorClass);
+  if (!active || active.offsetWidth === 0) {
+    container.classList.remove('has-indicator');
+    if (indicator) indicator.style.opacity = '0';
+    return;
+  }
+  const created = !indicator;
+  if (!indicator) {
+    indicator = document.createElement('span');
+    indicator.className = indicatorClass;
+    indicator.setAttribute('aria-hidden', 'true');
+    container.prepend(indicator);
+  }
+  const snap = immediate || created || reducedMotion() || !container.classList.contains('has-indicator');
+  if (snap) indicator.classList.add('no-transition');
+  indicator.style.width = active.offsetWidth + 'px';
+  indicator.style.height = active.offsetHeight + 'px';
+  indicator.style.transform = `translate3d(${active.offsetLeft}px, ${active.offsetTop}px, 0)`;
+  indicator.style.opacity = '1';
+  container.classList.add('has-indicator');
+  if (snap) {
+    void indicator.offsetWidth;
+    indicator.classList.remove('no-transition');
+  }
+  if (container.id === 'user-tabs') scrollActiveTabIntoView(container, active, snap);
+}
+
+function syncAllIndicators(immediate = false) {
+  syncIndicator($('user-tabs'), 'button.active', 'nav-indicator', immediate);
+  document.querySelectorAll('.segmented').forEach((seg) => syncIndicator(seg, 'button.active', 'seg-indicator', immediate));
+}
+
+function triggerInitialEntrance() {
+  if (hasEntered) return;
+  hasEntered = true;
+  if (reducedMotion()) return;
+  const targets = [
+    document.querySelector('.profile-card'),
+    document.querySelector('.view-toolbar'),
+    ...document.querySelectorAll('.left-column > .panel'),
+    ...document.querySelectorAll('.right-column > .panel'),
+    document.querySelector('.devices-panel')
+  ].filter(Boolean);
+  targets.forEach((el, idx) => {
+    el.style.setProperty('--enter-delay', (idx * 35) + 'ms');
+    el.classList.add('anim-enter');
+    el.addEventListener('animationend', () => {
+      el.classList.remove('anim-enter');
+      el.style.removeProperty('--enter-delay');
+    }, { once: true });
+  });
+}
+
+function triggerViewReveal(el) {
+  if (!el || reducedMotion()) return;
+  el.classList.remove('view-enter');
+  void el.offsetWidth;
+  el.classList.add('view-enter');
+  el.addEventListener('animationend', () => el.classList.remove('view-enter'), { once: true });
+}
 const query = new URLSearchParams(location.search);
 const savedLanguage = localStorage.getItem('token-usage-language');
 const language = ['zh', 'en'].includes(savedLanguage) ? savedLanguage : /^zh/i.test(navigator.languages?.[0] || navigator.language) ? 'zh' : 'en';
-const state = { lang: language, theme: localStorage.getItem('token-usage-theme') === 'light' ? 'light' : 'dark', user: query.get('user') || 'all', device: query.get('device') || 'all', modelSort: 'tokens', modelOrder: 'desc', tab: 'usage', period: '30d', data: null, day: '', year: 'recent', heatView: '2d', color: 'Blue', metric: 'tokens', average: false, newest: false, provider: 'all', showAllLegend: false, fetching: false, chartRows: [], chartPlot: { left: 42, width: 1 } };
+const state = { lang: language, theme: localStorage.getItem('token-usage-theme') === 'light' ? 'light' : 'dark', user: query.get('user') || 'all', device: query.get('device') || 'all', modelSort: 'tokens', modelOrder: 'desc', tab: 'usage', period: '30d', data: null, day: '', year: 'recent', heatView: '2d', color: 'Blue', metric: 'tokens', average: false, newest: false, provider: 'all', chartGroup: 'model', showAllLegend: false, fetching: false, chartRows: [], chartPlot: { left: 50, width: 1 } };
 const timezone = () => state.data?.timeZone || 'Asia/Shanghai';
 const today = () => new Intl.DateTimeFormat('sv-SE', { timeZone: timezone(), year: 'numeric', month: '2-digit', day: '2-digit' }).format(new Date());
 const shift = (day, delta) => new Date(Date.parse(day + 'T12:00:00Z') + delta * 86400000).toISOString().slice(0, 10);
@@ -155,13 +327,32 @@ const sorted = (map) => Object.entries(map || {}).filter(([, value]) => value > 
 
 function color(name) {
   const hash = Array.from(name).reduce((sum, letter) => (sum * 31 + letter.charCodeAt(0)) >>> 0, 0);
-  const hue = /gpt|codex|openai/.test(name) ? 158 : /claude/.test(name) ? 19 : /deepseek/.test(name) ? 188 : /gemini/.test(name) ? 266 : 205 + hash % 70;
-  return `hsl(${hue} ${48 + hash % 22}% ${45 + hash % 18}%)`;
+  const jitter = ((hash >> 3) % 29) - 14;
+  const baseHue = /gpt|codex|openai/.test(name) ? 158 : /claude/.test(name) ? 19 : /deepseek/.test(name) ? 192 : /gemini/.test(name) ? 264 : 205 + hash % 70;
+  const hue = (baseHue + jitter + 360) % 360;
+  const sat = 54 + ((hash >> 5) % 20);
+  const light = 46 + (hash % 18);
+  return `hsl(${hue} ${sat}% ${light}%)`;
 }
 
-const userColor = (id) => ['#3694ff', '#b287f4', '#38b7bb', '#ebaa64', '#e786ad'][state.data.users.findIndex((user) => user.id === id) % 5];
-const chartLabel = (label) => state.user === 'all' ? state.data.users.find((user) => user.id === label)?.name || label : LABELS[label] || t(label);
-const chartColor = (label) => state.user === 'all' ? userColor(label) : color(label);
+const userColor = (id) => {
+  const index = state.data.users.findIndex((user) => user.id === id);
+  return USER_COLORS[(index < 0 ? 0 : index) % USER_COLORS.length];
+};
+const deviceColor = (id) => {
+  const index = availableDevices().findIndex((device) => device.id === id);
+  return USER_COLORS[(index < 0 ? 0 : index) % USER_COLORS.length];
+};
+const chartLabel = (label) => {
+  if (state.user === 'all') return state.data.users.find((user) => user.id === label)?.name || label;
+  if (state.chartGroup === 'device') return availableDevices().find((device) => device.id === label)?.name || label;
+  return LABELS[label] || t(label);
+};
+const chartColor = (label) => {
+  if (state.user === 'all') return userColor(label);
+  if (state.chartGroup === 'device') return deviceColor(label);
+  return color(label);
+};
 
 function mergeRows(selectedUsers = users()) {
   const result = new Map();
@@ -226,7 +417,21 @@ function relative(value) {
 
 function renderProfile() {
   const selected = users(), all = periodSummary('lifetime'), people = state.user === 'all';
-  $('user-tabs').innerHTML = [{ id: 'all', name: 'OVERVIEW' }, ...state.data.users].map((user) => `<button data-user="${esc(user.id)}" class="${state.user === user.id ? 'active' : ''}" aria-pressed="${state.user === user.id}">${esc(user.id === 'all' ? t(user.name) : user.name)}</button>`).join('');
+  const tabItems = [{ id: 'all', name: 'OVERVIEW' }, ...state.data.users];
+  const tabsEl = $('user-tabs');
+  const existingButtons = [...tabsEl.querySelectorAll('button[data-user]')];
+  const sameUsers = existingButtons.length === tabItems.length && existingButtons.every((btn, i) => btn.dataset.user === tabItems[i].id);
+  if (sameUsers) {
+    existingButtons.forEach((btn, i) => {
+      const active = state.user === tabItems[i].id;
+      btn.classList.toggle('active', active);
+      btn.setAttribute('aria-pressed', active);
+      btn.textContent = tabItems[i].id === 'all' ? t(tabItems[i].name) : tabItems[i].name;
+    });
+  } else {
+    tabsEl.innerHTML = tabItems.map((user) => `<button data-user="${esc(user.id)}" class="${state.user === user.id ? 'active' : ''}" aria-pressed="${state.user === user.id}">${esc(user.id === 'all' ? t(user.name) : user.name)}</button>`).join('');
+  }
+  syncIndicator(tabsEl, 'button.active', 'nav-indicator', !sameUsers);
   $('profile-name').textContent = people ? 'Token Usage' : selected[0].name;
   $('profile-avatar').textContent = people ? 'T' : Array.from(selected[0].name)[0].toUpperCase();
   $('profile-handle').textContent = people ? t('All users · AI usage tracker') : '@' + selected[0].name;
@@ -234,10 +439,11 @@ function renderProfile() {
   $('profile-meta').textContent = `${selected.length} ${t(selected.length === 1 ? 'user' : 'users')} · ${devices.length} ${t(devices.length === 1 ? 'device' : 'devices')}`;
   const last = devices.map((device) => device.updatedAt).filter(Boolean).sort().at(-1);
   $('updated-at').textContent = last ? t('Updated') + ' ' + new Date(last).toLocaleString(state.lang === 'zh' ? 'zh-CN' : 'en-US', { timeZone: timezone(), hour12: state.lang !== 'zh' }) : t('Waiting for first sync');
-  $('summary-tokens').textContent = compact(all.totalTokens); $('summary-tokens').title = exact(all.totalTokens);
-  $('summary-cost').textContent = all.unpricedTokens && !all.costUsd ? '—' : money(all.costUsd);
-  $('summary-days').textContent = [...mergeRows()].filter(([date, row]) => date >= shift(today(), -364) && date <= today() && row.tokens > 0).length;
-  $('summary-devices').textContent = devices.length; $('display-timezone').textContent = timezone();
+  animateNumber('summary-tokens', all.totalTokens, compact, { key: 'tokens' }); $('summary-tokens').title = exact(all.totalTokens);
+  animateNumber('summary-cost', all.unpricedTokens && !all.costUsd ? null : all.costUsd, money, { key: 'cost' });
+  const activeDays1y = [...mergeRows()].filter(([date, row]) => date >= shift(today(), -364) && date <= today() && row.tokens > 0).length;
+  animateNumber('summary-days', activeDays1y, (v) => String(Math.round(v)), { key: 'days' });
+  animateNumber('summary-devices', devices.length, (v) => String(Math.round(v)), { key: 'devices' }); $('display-timezone').textContent = timezone();
   renderUploadSummary();
   $('device-select').innerHTML = `<option value="all">${t('All devices')}</option>` + availableDevices().map((device) => `<option value="${esc(device.id)}">${esc((state.user === 'all' ? device.owner + ' · ' : '') + device.name)}</option>`).join('');
   $('device-select').value = state.device;
@@ -253,29 +459,337 @@ function heatDays() {
   return { start, end, days: Array.from({ length: count }, (_, index) => shift(monday, index)) };
 }
 
+function shadeHex(hex, factor) {
+  const n = parseInt(hex.slice(1), 16);
+  const r = Math.min(255, Math.max(0, Math.round(((n >> 16) & 255) * factor)));
+  const g = Math.min(255, Math.max(0, Math.round(((n >> 8) & 255) * factor)));
+  const b = Math.min(255, Math.max(0, Math.round((n & 255) * factor)));
+  return `rgb(${r},${g},${b})`;
+}
+
+function normalizeYaw(deg) {
+  return ((deg % 360) + 540) % 360 - 180;
+}
+
+function isHeat3dDefault() {
+  return Math.abs(normalizeYaw(heat3dCam.yaw - HEAT3D_DEFAULT.yaw)) < 0.5
+    && Math.abs(heat3dCam.pitch - HEAT3D_DEFAULT.pitch) < 0.5
+    && Math.abs(heat3dCam.dist - HEAT3D_DEFAULT.dist) < 2
+    && Math.abs(heat3dCam.tx - HEAT3D_DEFAULT.tx) < 1
+    && Math.abs(heat3dCam.ty - HEAT3D_DEFAULT.ty) < 1;
+}
+
+function syncHeat3dControls() {
+  const resetBtn = $('heat-3d-reset');
+  if (resetBtn) resetBtn.disabled = isHeat3dDefault();
+  const zoomInBtn = $('heat-3d-zoom-in');
+  if (zoomInBtn) zoomInBtn.disabled = heat3dCam.dist <= HEAT3D_MIN_DIST + 1;
+  const zoomOutBtn = $('heat-3d-zoom-out');
+  if (zoomOutBtn) zoomOutBtn.disabled = heat3dCam.dist >= HEAT3D_MAX_DIST - 1;
+}
+
+function stopHeat3dMotion() {
+  if (heat3dMotionRaf) { cancelAnimationFrame(heat3dMotionRaf); heat3dMotionRaf = 0; }
+}
+
+function drawHeat3D() {
+  if (!heat3dScene || state.heatView !== '3d') return;
+  const svg = $('heat-3d');
+  const { bars, baseEl, palette, rx, ry, halfSize } = heat3dScene;
+  const vbW = 680, vbH = 260, cxMid = vbW / 2, cyMid = vbH / 2, focal = 720, tz = 22;
+  const yawRad = heat3dCam.yaw * Math.PI / 180;
+  const pitchRad = heat3dCam.pitch * Math.PI / 180;
+  const cosY = Math.cos(yawRad), sinY = Math.sin(yawRad);
+  const cosP = Math.cos(pitchRad), sinP = Math.sin(pitchRad);
+
+  const camX = heat3dCam.tx + heat3dCam.dist * cosP * sinY;
+  const camY = heat3dCam.ty + heat3dCam.dist * cosP * cosY;
+  const camZ = tz + heat3dCam.dist * sinP;
+
+  const rX = cosY, rY = -sinY;
+  const uX = -sinP * sinY, uY = -sinP * cosY, uZ = cosP;
+  const fX = -cosP * sinY, fY = -cosP * cosY, fZ = -sinP;
+
+  // Camera-relative studio key light for smooth 360-degree directional shading
+  const lx = -0.40 * rX + 0.56 * uX - 0.72 * fX;
+  const ly = -0.40 * rY + 0.56 * uY - 0.72 * fY;
+  const lz = 0.56 * uZ - 0.72 * fZ;
+  const light = state.theme === 'light';
+  const shadeForDot = (d) => Math.max(0.58, Math.min(light ? 1.0 : 1.06, (light ? 0.80 : 0.76) + d * (light ? 0.18 : 0.24)));
+  const mTop = shadeForDot(lz);
+  const mPosX = shadeForDot(lx), mNegX = shadeForDot(-lx);
+  const mPosY = shadeForDot(ly), mNegY = shadeForDot(-ly);
+  const shades = palette.map((hex) => [
+    shadeHex(hex, mTop),
+    shadeHex(hex, mPosX),
+    shadeHex(hex, mNegX),
+    shadeHex(hex, mPosY),
+    shadeHex(hex, mNegY)
+  ]);
+
+  const projectPoint = (wx, wy, wz, clampNear = false) => {
+    const dx = wx - camX, dy = wy - camY, dz = wz - camZ;
+    let cz = dx * fX + dy * fY + dz * fZ;
+    if (cz <= 15) {
+      if (!clampNear) return null;
+      cz = 15;
+    }
+    const cxp = dx * rX + dy * rY;
+    const cyp = dx * uX + dy * uY + dz * uZ;
+    const inv = focal / cz;
+    return [cxMid + cxp * inv, cyMid - cyp * inv];
+  };
+
+  // Update ground base plate behind all bars
+  const bx0 = -rx - 8, bx1 = rx + 8, by0 = -ry - 8, by1 = ry + 8;
+  const bp0 = projectPoint(bx0, by0, 0, true);
+  const bp1 = projectPoint(bx1, by0, 0, true);
+  const bp2 = projectPoint(bx1, by1, 0, true);
+  const bp3 = projectPoint(bx0, by1, 0, true);
+  baseEl.setAttribute('points', `${bp0[0].toFixed(1)},${bp0[1].toFixed(1)} ${bp1[0].toFixed(1)},${bp1[1].toFixed(1)} ${bp2[0].toFixed(1)},${bp2[1].toFixed(1)} ${bp3[0].toFixed(1)},${bp3[1].toFixed(1)}`);
+
+  // Exact Euclidean distance-based back-to-front Painter's sort on XY column plane
+  for (const bar of bars) {
+    const dx = camX - bar.wx, dy = camY - bar.wy;
+    bar.distSq = dx * dx + dy * dy;
+  }
+  bars.sort((a, b) => b.distSq - a.distSq);
+
+  let orderChanged = svg.children.length !== bars.length + 1 || svg.children[0] !== baseEl;
+  if (!orderChanged) {
+    for (let i = 0; i < bars.length; i++) {
+      if (svg.children[i + 1] !== bars[i].g) { orderChanged = true; break; }
+    }
+  }
+  if (orderChanged) {
+    const frag = document.createDocumentFragment();
+    frag.appendChild(baseEl);
+    for (const bar of bars) frag.appendChild(bar.g);
+    svg.appendChild(frag);
+  }
+
+  for (const bar of bars) {
+    const x0 = bar.wx - halfSize, x1 = bar.wx + halfSize;
+    const y0 = bar.wy - halfSize, y1 = bar.wy + halfSize;
+    const h = bar.curH;
+
+    const b00 = projectPoint(x0, y0, 0), b10 = projectPoint(x1, y0, 0);
+    const b11 = projectPoint(x1, y1, 0), b01 = projectPoint(x0, y1, 0);
+    const t00 = projectPoint(x0, y0, h), t10 = projectPoint(x1, y0, h);
+    const t11 = projectPoint(x1, y1, h), t01 = projectPoint(x0, y1, h);
+
+    if (!b00 || !b10 || !b11 || !b01 || !t00 || !t10 || !t11 || !t01) {
+      bar.g.style.display = 'none';
+      continue;
+    }
+    if (bar.g.style.display) bar.g.style.display = '';
+
+    const [topFill, posXFill, negXFill, posYFill, negYFill] = shades[bar.level];
+
+    // True per-bar perspective view-vector face culling
+    if (camX > x1) {
+      bar.pX.setAttribute('d', `M${b10[0].toFixed(1)},${b10[1].toFixed(1)}L${b11[0].toFixed(1)},${b11[1].toFixed(1)}L${t11[0].toFixed(1)},${t11[1].toFixed(1)}L${t10[0].toFixed(1)},${t10[1].toFixed(1)}Z`);
+      bar.pX.setAttribute('fill', posXFill);
+    } else if (camX < x0) {
+      bar.pX.setAttribute('d', `M${b01[0].toFixed(1)},${b01[1].toFixed(1)}L${b00[0].toFixed(1)},${b00[1].toFixed(1)}L${t00[0].toFixed(1)},${t00[1].toFixed(1)}L${t01[0].toFixed(1)},${t01[1].toFixed(1)}Z`);
+      bar.pX.setAttribute('fill', negXFill);
+    } else {
+      bar.pX.setAttribute('d', '');
+    }
+
+    if (camY > y1) {
+      bar.pY.setAttribute('d', `M${b01[0].toFixed(1)},${b01[1].toFixed(1)}L${b11[0].toFixed(1)},${b11[1].toFixed(1)}L${t11[0].toFixed(1)},${t11[1].toFixed(1)}L${t01[0].toFixed(1)},${t01[1].toFixed(1)}Z`);
+      bar.pY.setAttribute('fill', posYFill);
+    } else if (camY < y0) {
+      bar.pY.setAttribute('d', `M${b10[0].toFixed(1)},${b10[1].toFixed(1)}L${b00[0].toFixed(1)},${b00[1].toFixed(1)}L${t00[0].toFixed(1)},${t00[1].toFixed(1)}L${t10[0].toFixed(1)},${t10[1].toFixed(1)}Z`);
+      bar.pY.setAttribute('fill', negYFill);
+    } else {
+      bar.pY.setAttribute('d', '');
+    }
+
+    if (camZ > h) {
+      bar.pTop.setAttribute('d', `M${t00[0].toFixed(1)},${t00[1].toFixed(1)}L${t10[0].toFixed(1)},${t10[1].toFixed(1)}L${t11[0].toFixed(1)},${t11[1].toFixed(1)}L${t01[0].toFixed(1)},${t01[1].toFixed(1)}Z`);
+      bar.pTop.setAttribute('fill', topFill);
+    } else {
+      bar.pTop.setAttribute('d', '');
+    }
+  }
+
+  svg.dataset.yaw = heat3dCam.yaw.toFixed(1);
+  svg.dataset.pitch = heat3dCam.pitch.toFixed(1);
+  svg.dataset.dist = Math.round(heat3dCam.dist);
+  syncHeat3dControls();
+}
+
+function requestHeat3dDraw() {
+  if (heat3dDrawRaf) return;
+  heat3dDrawRaf = requestAnimationFrame(() => {
+    heat3dDrawRaf = 0;
+    drawHeat3D();
+  });
+}
+
+function animateHeat3dTo(target, duration = 280) {
+  stopHeat3dMotion();
+  const endYaw = target.yaw ?? heat3dCam.yaw;
+  const endPitch = Math.max(HEAT3D_MIN_PITCH, Math.min(HEAT3D_MAX_PITCH, target.pitch ?? heat3dCam.pitch));
+  const endDist = Math.max(HEAT3D_MIN_DIST, Math.min(HEAT3D_MAX_DIST, target.dist ?? heat3dCam.dist));
+  const endTx = target.tx ?? heat3dCam.tx;
+  const endTy = target.ty ?? heat3dCam.ty;
+  if (reducedMotion()) {
+    heat3dCam.yaw = normalizeYaw(endYaw);
+    heat3dCam.pitch = endPitch;
+    heat3dCam.dist = endDist;
+    heat3dCam.tx = endTx;
+    heat3dCam.ty = endTy;
+    drawHeat3D();
+    return;
+  }
+  const sYaw = heat3dCam.yaw, sPitch = heat3dCam.pitch, sDist = heat3dCam.dist, sTx = heat3dCam.tx, sTy = heat3dCam.ty;
+  const dYaw = normalizeYaw(endYaw - sYaw), dPitch = endPitch - sPitch, dDist = endDist - sDist, dTx = endTx - sTx, dTy = endTy - sTy;
+  const startTime = performance.now();
+  const step = (now) => {
+    const p = Math.min(1, (now - startTime) / duration);
+    const eased = 1 - Math.pow(1 - p, 3);
+    heat3dCam.yaw = p >= 1 ? normalizeYaw(endYaw) : normalizeYaw(sYaw + dYaw * eased);
+    heat3dCam.pitch = p >= 1 ? endPitch : sPitch + dPitch * eased;
+    heat3dCam.dist = p >= 1 ? endDist : sDist + dDist * eased;
+    heat3dCam.tx = p >= 1 ? endTx : sTx + dTx * eased;
+    heat3dCam.ty = p >= 1 ? endTy : sTy + dTy * eased;
+    drawHeat3D();
+    if (p < 1) heat3dMotionRaf = requestAnimationFrame(step);
+    else heat3dMotionRaf = 0;
+  };
+  heat3dMotionRaf = requestAnimationFrame(step);
+}
+
+function resetHeat3dView() {
+  if (isHeat3dDefault()) {
+    stopHeat3dMotion();
+    Object.assign(heat3dCam, HEAT3D_DEFAULT);
+    drawHeat3D();
+    return;
+  }
+  animateHeat3dTo(HEAT3D_DEFAULT, 320);
+}
+
+function zoomHeat3d(factor) {
+  if (!heat3dScene || state.heatView !== '3d') return;
+  const nextDist = Math.max(HEAT3D_MIN_DIST, Math.min(HEAT3D_MAX_DIST, heat3dCam.dist * factor));
+  animateHeat3dTo({ dist: nextDist }, 220);
+}
+
+function selectHeatDayInPlace(nextDay) {
+  const prevDay = state.day;
+  state.day = nextDay;
+  if (prevDay === nextDay) return;
+  const light = state.theme === 'light';
+  const selStroke = light ? '#1d4ed8' : '#dbeafe';
+  const idleStroke = light ? 'rgba(15,23,42,0.12)' : 'rgba(255,255,255,0.06)';
+  if (heat3dScene) {
+    for (const bar of heat3dScene.bars) {
+      if (bar.date === prevDay || bar.date === nextDay) {
+        const active = bar.date === nextDay;
+        bar.pTop.setAttribute('stroke', active ? selStroke : idleStroke);
+        bar.pTop.setAttribute('stroke-width', active ? '1.25' : '0.4');
+      }
+    }
+  }
+  const prevCell = $('heatmap').querySelector(`[data-day="${prevDay}"]`);
+  if (prevCell) { prevCell.classList.remove('selected'); prevCell.setAttribute('tabindex', '-1'); prevCell.setAttribute('aria-pressed', 'false'); }
+  const nextCell = $('heatmap').querySelector(`[data-day="${nextDay}"]`);
+  if (nextCell && !nextCell.disabled) { nextCell.classList.add('selected'); nextCell.setAttribute('tabindex', '0'); nextCell.setAttribute('aria-pressed', 'true'); }
+}
+
 function renderHeat() {
-  const rows = mergeRows(), palette = PALETTES[state.color].slice(), { start, end, days } = heatDays();
-  if (state.theme === 'light') palette[0] = '#e9edf3';
+  if (heat3dRaf) { cancelAnimationFrame(heat3dRaf); heat3dRaf = 0; }
+  if (heat3dDrawRaf) { cancelAnimationFrame(heat3dDrawRaf); heat3dDrawRaf = 0; }
+  if (state.heatView !== '3d') stopHeat3dMotion();
+  const rows = mergeRows(), palette = (state.theme === 'light' ? LIGHT_PALETTES : PALETTES)[state.color].slice(), { start, end, days } = heatDays();
   const years = [...new Set([today().slice(0, 4), ...[...rows.keys()].map((date) => date.slice(0, 4))])].sort().reverse();
   $('heat-year').innerHTML = '<option value="recent">' + t('Recent year') + '</option>' + years.map((year) => `<option>${year}</option>`).join(''); $('heat-year').value = state.year;
   const peak = Math.max(0, ...days.map((date) => rows.get(date)?.tokens || 0));
-  let months = '', previous = ''; const cubes = [];
+  const heat3dKey = `${state.user}|${state.device}|${state.year}|${state.color}|${state.heatView}`;
+  const animate3d = state.heatView === '3d' && heat3dKey !== lastHeat3dKey && !reducedMotion();
+  lastHeat3dKey = heat3dKey;
+  const weeks = days.length / 7;
+  const step = 11, halfSize = 4.5, cx = (weeks - 1) * step / 2, cy = 3 * step;
+  const NS = 'http://www.w3.org/2000/svg';
+  const baseEl = document.createElementNS(NS, 'polygon');
+  baseEl.setAttribute('class', 'heat-3d-base');
+  const bars = [];
+  let months = '', previous = '';
   $('heatmap').innerHTML = days.map((date, index) => {
     const count = rows.get(date)?.tokens || 0, outside = date < start || date > end;
     const level = count > 0 ? Math.min(4, 1 + Math.floor(Math.sqrt(count / (peak || 1)) * 3)) : 0;
     if (index % 7 === 0) { const month = date.slice(0, 7); months += `<span>${month !== previous && (index > 0 || Number(date.slice(8)) <= 7) ? new Date(date + 'T12:00:00Z').toLocaleDateString(state.lang === 'zh' ? 'zh-CN' : 'en-US', { month: 'short', timeZone: 'UTC' }) : ''}</span>`; previous = month; }
     if (!outside) {
-      const week = Math.floor(index / 7), day = index % 7, x = 20 + week * 11 + day * 8, y = 145 + day * 7 - week * .6;
-      const h = count > 0 ? 5 + Math.pow(count / (peak || 1), .65) * 78 : 1;
-      cubes.push({ depth: y, markup: `<g data-day="${date}" role="button" aria-label="${date}: ${exact(count)} tokens"><title>${date}: ${compact(count)} tokens</title><path d="M${x+7.2},${y+5.5-h}l10.2,-1v${h}l-10.2,1z" fill="${palette[level]}" opacity=".6"/><path d="M${x},${y-h}l7.2,5.5v${h}l-7.2,-5.5z" fill="${palette[level]}" opacity=".82"/><path d="M${x},${y-h}l10.2,-1l7.2,5.5l-10.2,1z" fill="${palette[level]}" stroke="${date === state.day ? (state.theme === 'light' ? '#2866b1' : '#d7e5fa') : palette[0]}" stroke-width="${date === state.day ? 1 : .35}"/></g>` });
+      const week = Math.floor(index / 7), day = index % 7;
+      const targetH = count > 0 ? 5 + Math.pow(count / (peak || 1), .65) * 86 : 1.5;
+      const curH = animate3d ? 1.5 : targetH;
+      const isSelected = date === state.day;
+      const stroke = isSelected ? (state.theme === 'light' ? '#1d4ed8' : '#dbeafe') : (state.theme === 'light' ? 'rgba(15,23,42,0.12)' : 'rgba(255,255,255,0.06)');
+      const g = document.createElementNS(NS, 'g');
+      g.setAttribute('data-day', date);
+      g.setAttribute('role', 'button');
+      g.setAttribute('aria-label', `${date}: ${exact(count)} tokens`);
+      const titleEl = document.createElementNS(NS, 'title');
+      titleEl.textContent = `${date}: ${compact(count)} tokens`;
+      const pX = document.createElementNS(NS, 'path');
+      const pY = document.createElementNS(NS, 'path');
+      const pTop = document.createElementNS(NS, 'path');
+      pTop.setAttribute('stroke', stroke);
+      pTop.setAttribute('stroke-width', isSelected ? '1.25' : '0.4');
+      pTop.setAttribute('stroke-linejoin', 'round');
+      g.append(titleEl, pX, pY, pTop);
+      bars.push({ date, g, pX, pY, pTop, wx: week * step - cx, wy: day * step - cy, week, targetH, curH, level, distSq: 0 });
     }
     return `<button class="heat-cell${outside ? ' outside' : ''}${date === state.day ? ' selected' : ''}" style="background:${palette[level]}" data-day="${date}" tabindex="${date === state.day && !outside ? 0 : -1}" aria-pressed="${date === state.day}" aria-label="${date}: ${exact(count)} tokens" title="${date}: ${exact(count)} tokens"${outside ? ' disabled' : ''}></button>`;
   }).join('');
-  const weeks = days.length / 7;
   $('heatmap').style.gridTemplateColumns = `repeat(${weeks},minmax(6px,1fr))`; $('heat-months').style.gridTemplateColumns = `repeat(${weeks},minmax(6px,1fr))`; $('heat-months').innerHTML = months;
-  $('heat-3d').setAttribute('viewBox', '0 0 680 230');
-  $('heat-3d').innerHTML = cubes.sort((a, b) => a.depth - b.depth).map((cube) => cube.markup).join('');
-  $('heatmap').parentElement.hidden = state.heatView === '3d'; $('heat-months').hidden = state.heatView === '3d'; $('heat-3d').toggleAttribute('hidden', state.heatView !== '3d');
+  const svg3d = $('heat-3d');
+  svg3d.setAttribute('viewBox', '0 0 680 260');
+  svg3d.replaceChildren();
+  heat3dScene = { bars, baseEl, palette, rx: cx + halfSize, ry: cy + halfSize, halfSize, weeks };
+  $('heatmap').parentElement.hidden = state.heatView === '3d'; $('heat-months').hidden = state.heatView === '3d'; svg3d.toggleAttribute('hidden', state.heatView !== '3d'); $('heat-3d-bar').toggleAttribute('hidden', state.heatView !== '3d');
+  const heatScrollKey = `${state.user}|${state.device}|${state.year}|${state.heatView}`;
+  if (state.heatView === '2d') {
+    if (heatScrollKey !== lastHeatScrollKey) {
+      lastHeatScrollKey = heatScrollKey;
+      scrollHeatToEnd();
+      requestAnimationFrame(scrollHeatToEnd);
+    } else {
+      const scroller = $('heatmap').closest('.heat-scroll');
+      heatScrollWasOverflow = Boolean(scroller && scroller.scrollWidth > scroller.clientWidth + 1);
+    }
+  } else {
+    lastHeatScrollKey = heatScrollKey;
+    heatScrollWasOverflow = false;
+  }
+  if (state.heatView === '3d') {
+    drawHeat3D();
+    if (animate3d) {
+      const active = bars.filter((bar) => bar.targetH > 1.5);
+      if (active.length) {
+        const startTime = performance.now(), duration = 420;
+        const tick = (now) => {
+          let pending = false;
+          for (const bar of active) {
+            const elapsed = now - startTime - bar.week * 4.5;
+            if (elapsed <= 0) { pending = true; continue; }
+            const p = Math.min(1, elapsed / duration);
+            if (p < 1) pending = true;
+            const eased = 1 - Math.pow(1 - p, 3);
+            bar.curH = p >= 1 ? bar.targetH : 1.5 + (bar.targetH - 1.5) * eased;
+          }
+          drawHeat3D();
+          if (pending) heat3dRaf = requestAnimationFrame(tick);
+          else heat3dRaf = 0;
+        };
+        heat3dRaf = requestAnimationFrame(tick);
+      }
+    }
+  }
   $('heat-active').textContent = days.filter((date) => date >= start && date <= end && rows.get(date)?.tokens > 0).length + ' ' + t('active days');
   $('heat-range').textContent = dateLabel(start) + ' – ' + dateLabel(end);
   $('palette-preview').innerHTML = palette.slice(1).map((value) => `<i style="background:${value}"></i>`).join(''); $('heat-scale').innerHTML = palette.map((value) => `<i style="background:${value}"></i>`).join('');
@@ -299,10 +813,13 @@ function cacheText(tokens, cached, output, unknown = 0, available = true) {
 
 function renderDay() {
   const row = mergeRows().get(state.day) || { tokens: 0, cost: 0, messages: 0, unclassifiedTokens: 0, perClient: {}, perModel: {} };
-  $('day-title').textContent = dateLabel(state.day, true); $('day-tokens').textContent = exact(row.tokens); $('day-cost').textContent = money(row.cost); $('day-messages').textContent = row.messages || !row.tokens ? exact(row.messages) : '—';
+  $('day-title').textContent = dateLabel(state.day, true);
+  animateNumber('day-tokens', row.tokens, (v) => exact(Math.round(v)), { key: 'day-tokens', duration: 280 });
+  animateNumber('day-cost', row.cost, money, { key: 'day-cost', duration: 280 });
+  $('day-messages').textContent = row.messages || !row.tokens ? exact(row.messages) : '—';
   const overall = cacheText(row.tokens, row.cacheReadTokens || 0, row.outputTokens || 0, row.unclassifiedTokens || 0);
   $('day-cache-hit').textContent = overall.label; $('day-cache-hit').title = overall.title;
-  $('day-categories').innerHTML = categories(row, row.tokens).map(([label, value]) => `<div class="category"><span${label === 'Output' ? ` title="${esc(t('Includes reasoning where reported together'))}"` : ''}>${t(label)}</span><strong title="${exact(value)}">${compact(value)}</strong></div>`).join('');
+  $('day-categories').innerHTML = categories(row, row.tokens).map(([label, value, fill]) => `<div class="category"><span class="category-label"${label === 'Output' ? ` title="${esc(t('Includes reasoning where reported together'))}"` : ''}><i class="color-dot" style="background:${fill}"></i>${t(label)}</span><strong title="${exact(value)}">${compact(value)}</strong></div>`).join('');
   $('day-users-section').hidden = state.user !== 'all';
   $('day-users').innerHTML = state.user === 'all' ? users().map((user) => ({ ...user, tokens: row.perUser?.[user.id]?.tokens || 0 })).sort((a, b) => b.tokens - a.tokens).map((user) => `<div class="breakdown-row"><i class="color-dot" style="background:${userColor(user.id)}"></i><span class="row-name">${esc(user.name)}</span><span class="row-value" title="${exact(user.tokens)}">${compact(user.tokens)}</span></div>`).join('') : '';
   const section = (map, heading) => Object.keys(map).length ? `<div class="breakdown-label">${t(heading)}${heading === 'Models' ? `<span>${t('Cache hit')}</span>` : ''}</div>` + Object.entries(map).filter(([, value]) => value.tokens > 0).sort((a, b) => b[1].tokens - a[1].tokens).slice(0, 6).map(([label, value]) => {
@@ -316,12 +833,27 @@ function chartData() {
   const history = mergeRows(), [start, end] = bounds(), dates = [];
   for (let day = start; day <= end; day = shift(day, 1)) dates.push(day);
   const labels = new Map();
+  const deviceMode = state.user !== 'all' && state.chartGroup === 'device';
+  const clientMode = state.user !== 'all' && state.chartGroup === 'client';
+  const selectedDevices = deviceMode ? users().flatMap((user) => user.devices) : [];
+  const deviceMaps = deviceMode ? new Map(selectedDevices.map((device) => [device.id, new Map((device.history?.daily || []).map((entry) => [entry.date, entry]))])) : null;
   const rows = dates.map((date) => {
     const row = history.get(date), values = Object.create(null);
     if (state.user === 'all') {
       for (const user of users()) {
         const entry = row?.perUser[user.id];
         values[user.id] = (state.provider === 'all' ? entry?.[state.metric] : entry?.perClient?.[state.provider]?.[state.metric]) || 0;
+      }
+    } else if (deviceMode) {
+      for (const device of selectedDevices) {
+        const entry = deviceMaps.get(device.id)?.get(date);
+        values[device.id] = (state.provider === 'all' ? entry?.[state.metric] : entry?.perClient?.[state.provider]?.[state.metric]) || 0;
+      }
+    } else if (clientMode) {
+      if (state.provider === 'all') {
+        for (const [label, entry] of Object.entries(row?.perClient || {})) values[label] = entry[state.metric] || 0;
+      } else {
+        values[state.provider] = row?.perClient?.[state.provider]?.[state.metric] || 0;
       }
     } else if (state.provider === 'all') {
       for (const [label, entry] of Object.entries(row?.perModel || {})) values[label] = entry[state.metric] || 0;
@@ -343,37 +875,48 @@ function chartData() {
   return { rows: state.newest ? rows.reverse() : rows, order, rawTotal };
 }
 
-function renderChart() {
+function renderChart({ animate = true } = {}) {
   if ($('usage-view').hidden) return;
+  $('chart-group-wrap').hidden = state.user === 'all';
+  $('chart-group').value = state.chartGroup;
+  $('chart-group').setAttribute('aria-label', t('Usage grouping'));
   const { rows, order, rawTotal } = chartData(); state.chartRows = rows;
   const valueAt = (row, label) => (state.average ? row.average : row.values)[label] || 0;
-  const stackedView = state.user !== 'all';
-  const width = Math.max(220, $('usage-chart').getBoundingClientRect().width), left = 42, right = width - 8, top = 15, bottom = 249;
+  const stackedView = state.user !== 'all' && state.chartGroup === 'model';
+  const width = Math.max(220, $('usage-chart').getBoundingClientRect().width), left = 50, right = width - 8, top = 16, bottom = 246;
   state.chartPlot = { left, width: right - left };
   $('usage-chart').setAttribute('viewBox', `0 0 ${width} 260`);
   const maximum = Math.max(0, ...rows.map((row) => stackedView ? order.reduce((sum, label) => sum + valueAt(row, label), 0) : Math.max(0, ...order.map((label) => valueAt(row, label))))) * 1.04 || 1;
-  let svg = '<title>Usage over time</title>';
-  for (let i = 0; i < 5; i++) { const y = top + (bottom - top) * i / 4, value = maximum * (1 - i / 4); svg += `<line x1="${left}" y1="${y}" x2="${right}" y2="${y}" class="chart-grid"/><text x="${left - 7}" y="${y + 3}" text-anchor="end" class="chart-axis-label">${state.metric === 'tokens' ? compact(value) : money(value)}</text>`; }
+  const chartKey = `${state.user}|${state.device}|${state.period}|${state.metric}|${state.average}|${state.newest}|${state.provider}|${state.chartGroup}`;
+  const shouldAnimate = animate && !reducedMotion() && chartKey !== lastChartKey && rawTotal > 0;
+  lastChartKey = chartKey;
+  let svg = `<title>Usage over time</title><defs><clipPath id="chart-clip"><rect class="chart-clip-rect${shouldAnimate ? ' is-animating' : ''}" x="${left}" y="${top - 6}" width="${Math.max(1, right - left + 4)}" height="${bottom - top + 12}"/></clipPath></defs>`;
+  for (let i = 0; i < 5; i++) { const y = top + (bottom - top) * i / 4, value = maximum * (1 - i / 4); svg += `<line x1="${left}" y1="${y}" x2="${right}" y2="${y}" class="chart-grid"/><text x="${left - 8}" y="${y + 4}" text-anchor="end" class="chart-axis-label">${state.metric === 'tokens' ? compact(value) : money(value)}</text>`; }
   const stacked = rows.map(() => 0), x = (index) => left + index / Math.max(1, rows.length - 1) * (right - left), y = (value) => bottom - value / maximum * (bottom - top);
-  let curves = '';
+  let series = '', curves = '';
   for (const label of order) {
     const lower = stackedView ? stacked.slice() : rows.map(() => 0); rows.forEach((row, index) => { stacked[index] = (stackedView ? stacked[index] : 0) + valueAt(row, label); });
     const upper = stacked.map((value, index) => `${index ? 'L' : 'M'}${x(index).toFixed(1)},${y(value).toFixed(1)}`).join('');
     const lowerPath = lower.map((value, index) => [x(index), y(value)]).reverse().map(([px, py]) => `L${px.toFixed(1)},${py.toFixed(1)}`).join('');
-    svg += `<path d="${upper}${lowerPath}Z" fill="${chartColor(label)}" fill-opacity="${stackedView ? .38 : .16}"/>`;
-    const curve = `<path d="${upper}" fill="none" stroke="${chartColor(label)}" stroke-width="${stackedView ? 1 : 2}" stroke-opacity=".9"/>`;
-    if (stackedView) svg += curve; else curves += curve;
+    series += `<path d="${upper}${lowerPath}Z" fill="${chartColor(label)}" fill-opacity="${stackedView ? .34 : .14}"/>`;
+    const curve = `<path d="${upper}" fill="none" stroke="${chartColor(label)}" stroke-width="${stackedView ? 1.25 : 2}" stroke-opacity=".92"/>`;
+    if (stackedView) series += curve; else curves += curve;
   }
-  svg += curves;
-  svg += `<line id="chart-cursor" y1="${top}" y2="${bottom}" stroke="#c7d9f0" stroke-dasharray="3 3" style="display:none"/>`;
+  svg += `<g clip-path="url(#chart-clip)">${series}${curves}</g>`;
+  svg += `<line id="chart-cursor" class="chart-cursor" y1="${top}" y2="${bottom}" style="display:none"/>`;
   $('usage-chart').innerHTML = svg; $('usage-chart').setAttribute('tabindex', '0'); $('chart-empty').hidden = rawTotal > 0;
-  $('range-total-label').textContent = t(state.metric === 'tokens' ? 'Range total tokens' : 'Range total cost'); $('range-total').textContent = state.metric === 'tokens' ? compact(rawTotal) : money(rawTotal);
+  $('range-total-label').textContent = t(state.metric === 'tokens' ? 'Range total tokens' : 'Range total cost');
+  animateNumber('range-total', rawTotal, (v) => state.metric === 'tokens' ? compact(v) : money(v), { key: state.metric });
   $('chart-start').textContent = dateLabel(rows[0].date); $('chart-end').textContent = dateLabel(rows.at(-1).date);
-  $('chart-description').textContent = state.user === 'all' ? (state.provider === 'all' ? '' : (LABELS[state.provider] || state.provider) + ' · ') + t('User activity for the selected range.') : state.provider === 'all' ? t('Model activity for the selected range, grouped by provider.') : (LABELS[state.provider] || state.provider) + ' ' + t('activity for the selected range.');
+  const providerPrefix = state.provider === 'all' ? '' : (LABELS[state.provider] || state.provider) + ' · ';
+  $('chart-description').textContent = state.user === 'all' ? providerPrefix + t('User activity for the selected range.')
+    : state.chartGroup === 'device' ? providerPrefix + t('Device activity for the selected range.')
+    : state.chartGroup === 'client' ? (state.provider === 'all' ? t('Tool activity for the selected range.') : (LABELS[state.provider] || state.provider) + ' ' + t('activity for the selected range.'))
+    : state.provider === 'all' ? t('Model activity for the selected range, grouped by provider.') : (LABELS[state.provider] || state.provider) + ' ' + t('activity for the selected range.');
   const shown = state.showAllLegend ? order : order.slice(0, 6);
   $('chart-legend').innerHTML = shown.map((label) => `<span><i class="color-dot" style="background:${chartColor(label)}"></i>${esc(chartLabel(label))}</span>`).join('') + (order.length > 6 ? `<button class="legend-more" id="legend-more">${state.showAllLegend ? t('Show less') : '+ ' + (order.length - 6) + ' ' + t('more')}</button>` : '');
   $('chart-provider').innerHTML = '<option value="all">' + t('All') + '</option>' + Object.keys(periodSummary('lifetime').clients).map((label) => `<option value="${esc(label)}">${esc(LABELS[label] || label)}</option>`).join(''); $('chart-provider').value = state.provider;
-  $('chart-tooltip').hidden = true;
+  hideChartTooltip();
 }
 
 function inspectChart(index) {
@@ -381,10 +924,22 @@ function inspectChart(index) {
   const width = $('usage-chart').getBoundingClientRect().width, position = state.chartPlot.left + index / Math.max(1, state.chartRows.length - 1) * state.chartPlot.width;
   const format = (value) => state.metric === 'tokens' ? compact(value) + ' Tokens' : money(value);
   const tooltip = $('chart-tooltip');
-  const entries = Object.entries(row.values).filter(([, value]) => state.user === 'all' || value > 0).sort((a, b) => b[1] - a[1]);
+  const wasHidden = tooltip.hidden;
+  const showAll = state.user === 'all' || state.chartGroup === 'device';
+  const entries = Object.entries(row.values).filter(([, value]) => showAll || value > 0).sort((a, b) => b[1] - a[1]);
   tooltip.innerHTML = `<strong>${dateLabel(row.date)}</strong><div class="chart-tooltip-total"><span>${t('Total')}</span><b>${format(row.total)}</b></div><dl>${entries.map(([label, value]) => `<div><dt><i class="color-dot" style="background:${chartColor(label)}"></i><span>${esc(chartLabel(label))}</span></dt><dd>${format(value)}</dd></div>`).join('')}</dl>`;
+  if (wasHidden) tooltip.classList.add('no-glide');
   tooltip.hidden = false;
-  tooltip.style.left = Math.min(Math.max(12, position + 22), Math.max(12, width + 20 - tooltip.getBoundingClientRect().width)) + 'px';
+  const tipWidth = tooltip.getBoundingClientRect().width;
+  const preferRight = position + 16;
+  const preferLeft = position - tipWidth - 16;
+  const leftPos = preferRight + tipWidth <= width + 12 ? preferRight : Math.max(8, preferLeft);
+  tooltip.style.left = Math.min(Math.max(8, leftPos), Math.max(8, width + 12 - tipWidth)) + 'px';
+  if (wasHidden) {
+    void tooltip.offsetWidth;
+    tooltip.classList.remove('no-glide');
+    tooltip.classList.add('is-visible');
+  }
   const cursor = $('chart-cursor'); cursor.style.display = ''; cursor.setAttribute('x1', position); cursor.setAttribute('x2', position); $('usage-chart').dataset.index = index;
 }
 
@@ -396,7 +951,9 @@ function chartIndex(event) {
 }
 
 function hideChartTooltip() {
-  $('chart-tooltip').hidden = true;
+  const tooltip = $('chart-tooltip');
+  tooltip.classList.remove('is-visible', 'no-glide');
+  tooltip.hidden = true;
   if ($('chart-cursor')) $('chart-cursor').style.display = 'none';
 }
 
@@ -407,8 +964,17 @@ function renderDetails() {
   $('tools-count').textContent = Object.keys(all.clients).length; $('models-count').textContent = Object.keys(all.models).length;
   $('tool-tags').innerHTML = Object.keys(all.clients).map((label) => `<span>${esc(label)}</span>`).join('') || '<span>' + t('No data yet') + '</span>';
   const mix = categories(current, current.totalTokens); let start = 0;
-  $('mix-donut').style.background = current.totalTokens ? `conic-gradient(${mix.map(([, value, fill]) => { const old = start; start += value / current.totalTokens * 100; return `${fill} ${old}% ${start}%`; }).join(',')})` : state.theme === 'light' ? '#e9edf3' : '#222c3d';
-  $('mix-total').textContent = compact(current.totalTokens);
+  const donut = $('mix-donut');
+  donut.style.background = current.totalTokens ? `conic-gradient(${mix.map(([, value, fill]) => { const old = start; start += value / current.totalTokens * 100; return `${fill} ${old}% ${start}%`; }).join(',')})` : state.theme === 'light' ? '#e5e9f0' : '#1b2029';
+  const donutKey = `${state.user}|${state.device}|${state.period}|${current.totalTokens}`;
+  if (donutKey !== lastDonutKey && !reducedMotion() && current.totalTokens > 0) {
+    donut.classList.remove('is-animating');
+    void donut.offsetWidth;
+    donut.classList.add('is-animating');
+    donut.addEventListener('animationend', () => donut.classList.remove('is-animating'), { once: true });
+  }
+  lastDonutKey = donutKey;
+  animateNumber('mix-total', current.totalTokens, compact, { key: 'mix-tokens' });
   $('mix-legend').innerHTML = mix.map(([label, value, fill]) => `<div><dt><i class="color-dot" style="background:${fill}"></i>${t(label)}</dt><dd>${compact(value)}<small>${(current.totalTokens ? value / current.totalTokens * 100 : 0).toFixed(1)}%</small></dd></div>`).join('');
 }
 
@@ -477,8 +1043,12 @@ function renderDevices() {
 }
 
 function renderControls() {
+  const tabChanged = state.tab !== lastTab;
+  lastTab = state.tab;
   for (const [attribute, value] of [['tab', state.tab], ['period', state.period], ['view', state.heatView], ['metric', state.metric]]) document.querySelectorAll('[data-' + attribute + ']').forEach((button) => { const active = button.dataset[attribute] === value; button.classList.toggle('active', active); button.setAttribute(attribute === 'tab' ? 'aria-selected' : 'aria-pressed', active); });
   $('usage-view').hidden = state.tab !== 'usage'; $('models-view').hidden = state.tab !== 'models';
+  if (tabChanged) triggerViewReveal(state.tab === 'usage' ? $('usage-view') : $('models-view'));
+  document.querySelectorAll('.segmented').forEach((seg) => syncIndicator(seg, 'button.active', 'seg-indicator', tabChanged && seg.closest('#usage-view') !== null));
 }
 
 function render() {
@@ -487,21 +1057,23 @@ function render() {
   if (state.device !== 'all' && !availableDevices().some((device) => device.id === state.device)) state.device = 'all';
   if (!state.day) state.day = today();
   translatePage(); renderProfile(); renderControls(); renderHeat(); renderDay(); renderChart(); renderDetails(); renderModels(); renderDevices();
+  triggerInitialEntrance();
 }
 
 async function refresh() {
-  if (state.fetching) return; state.fetching = true; $('refresh').disabled = true;
+  if (state.fetching) return; state.fetching = true; $('refresh').disabled = true; $('refresh').classList.add('is-loading');
   try {
     const response = await fetch('/api/public/stats', { cache: 'no-cache', signal: AbortSignal.timeout(15000) });
     if (!response.ok) throw new Error('HTTP ' + response.status);
     state.data = await response.json(); render(); $('notice').hidden = true;
   } catch { $('notice').textContent = t(state.data ? 'Connection interrupted. Showing the last synced data.' : 'Unable to load usage. Please refresh later.'); $('notice').hidden = false; }
-  finally { state.fetching = false; $('refresh').disabled = false; }
+  finally { state.fetching = false; $('refresh').disabled = false; $('refresh').classList.remove('is-loading'); }
 }
 
 document.addEventListener('click', (event) => {
+  if (suppressHeat3dClick && event.target.closest('#heat-3d')) return;
   const target = event.target.closest('[data-user],[data-tab],[data-period],[data-view],[data-metric],[data-day],[data-sort],#legend-more'); if (!target || target.disabled || !state.data) return;
-  if (target.dataset.user) { state.user = target.dataset.user; state.device = 'all'; state.provider = 'all'; const url = new URL(location.href); url.searchParams.delete('device'); if (state.user === 'all') url.searchParams.delete('user'); else url.searchParams.set('user', state.user); history.replaceState(null, '', url); }
+  if (target.dataset.user) { state.user = target.dataset.user; state.device = 'all'; state.provider = 'all'; state.day = heatDays().end; const url = new URL(location.href); url.searchParams.delete('device'); if (state.user === 'all') url.searchParams.delete('user'); else url.searchParams.set('user', state.user); history.replaceState(null, '', url); }
   if (target.dataset.sort) { state.modelOrder = state.modelSort === target.dataset.sort && state.modelOrder === 'desc' ? 'asc' : 'desc'; state.modelSort = target.dataset.sort; renderModels(); return; }
   if (target.dataset.tab) state.tab = target.dataset.tab;
   if (target.dataset.period) { state.period = target.dataset.period; state.day = bounds()[1]; }
@@ -511,10 +1083,157 @@ document.addEventListener('click', (event) => {
   if (target.id === 'legend-more') state.showAllLegend = !state.showAllLegend;
   render();
 });
+$('heat-3d').addEventListener('pointerdown', (event) => {
+  if ((event.pointerType === 'mouse' && event.button !== 0 && event.button !== 2) || !heat3dScene || state.heatView !== '3d') return;
+  stopHeat3dMotion();
+  const svg = $('heat-3d');
+  heat3dPointers.set(event.pointerId, { x: event.clientX, y: event.clientY });
+  try { svg.setPointerCapture(event.pointerId); } catch {}
+  svg.classList.add('is-dragging');
+  if (heat3dPointers.size === 2) {
+    const [a, b] = [...heat3dPointers.values()];
+    heat3dPinch = { lastDist: Math.hypot(b.x - a.x, b.y - a.y) };
+    heat3dDrag = null;
+    lastHeat3dTap = null;
+    return;
+  }
+  if (heat3dPointers.size === 1) {
+    const isPan = event.shiftKey || (event.pointerType === 'mouse' && event.button === 2);
+    heat3dDrag = {
+      id: event.pointerId,
+      mode: isPan ? 'pan' : 'orbit',
+      button: event.button,
+      startX: event.clientX,
+      startY: event.clientY,
+      lastX: event.clientX,
+      lastY: event.clientY,
+      lastT: performance.now(),
+      vx: 0,
+      vy: 0,
+      moved: false,
+      targetDay: isPan ? '' : (event.target.closest('[data-day]')?.dataset.day || '')
+    };
+  }
+});
+$('heat-3d').addEventListener('pointermove', (event) => {
+  if (heat3dPointers.has(event.pointerId)) {
+    heat3dPointers.set(event.pointerId, { x: event.clientX, y: event.clientY });
+  }
+  if (heat3dPointers.size === 2 && heat3dPinch) {
+    const [a, b] = [...heat3dPointers.values()];
+    const newDist = Math.hypot(b.x - a.x, b.y - a.y);
+    if (newDist > 10 && heat3dPinch.lastDist > 10) {
+      heat3dCam.dist = Math.max(HEAT3D_MIN_DIST, Math.min(HEAT3D_MAX_DIST, heat3dCam.dist * (heat3dPinch.lastDist / newDist)));
+      heat3dPinch.lastDist = newDist;
+      requestHeat3dDraw();
+    }
+    return;
+  }
+  if (!heat3dDrag || event.pointerId !== heat3dDrag.id) return;
+  const dx = event.clientX - heat3dDrag.lastX;
+  const dy = event.clientY - heat3dDrag.lastY;
+  const dist = Math.hypot(event.clientX - heat3dDrag.startX, event.clientY - heat3dDrag.startY);
+  if (!heat3dDrag.moved && dist >= 5) heat3dDrag.moved = true;
+  if (heat3dDrag.moved) {
+    const now = performance.now();
+    const dt = Math.max(8, now - heat3dDrag.lastT);
+    if (heat3dDrag.mode === 'pan') {
+      const yawRad = heat3dCam.yaw * Math.PI / 180;
+      const cosY = Math.cos(yawRad), sinY = Math.sin(yawRad);
+      const panScale = heat3dCam.dist / 700;
+      const maxX = heat3dScene ? heat3dScene.rx : 290;
+      const maxY = heat3dScene ? heat3dScene.ry + 80 : 120;
+      heat3dCam.tx = Math.max(-maxX, Math.min(maxX, heat3dCam.tx - (dx * cosY + dy * sinY) * panScale));
+      heat3dCam.ty = Math.max(-maxY, Math.min(maxY, heat3dCam.ty + (dx * sinY - dy * cosY) * panScale));
+    } else {
+      const dYaw = -dx * 0.42;
+      const dPitch = dy * 0.32;
+      heat3dCam.yaw = normalizeYaw(heat3dCam.yaw + dYaw);
+      heat3dCam.pitch = Math.max(HEAT3D_MIN_PITCH, Math.min(HEAT3D_MAX_PITCH, heat3dCam.pitch + dPitch));
+      heat3dDrag.vx = heat3dDrag.vx * 0.5 + (dYaw / dt) * 16 * 0.5;
+      heat3dDrag.vy = heat3dDrag.vy * 0.5 + (dPitch / dt) * 16 * 0.5;
+    }
+    heat3dDrag.lastT = now;
+    requestHeat3dDraw();
+  }
+  heat3dDrag.lastX = event.clientX;
+  heat3dDrag.lastY = event.clientY;
+});
+function endHeat3dDrag(event, cancelled = false) {
+  const svg = $('heat-3d');
+  heat3dPointers.delete(event.pointerId);
+  try { if (svg.hasPointerCapture?.(event.pointerId)) svg.releasePointerCapture(event.pointerId); } catch {}
+  if (heat3dPointers.size < 2) heat3dPinch = null;
+  if (heat3dPointers.size === 0) svg.classList.remove('is-dragging');
+  if (!heat3dDrag || event.pointerId !== heat3dDrag.id) return;
+  const drag = heat3dDrag;
+  heat3dDrag = null;
+  if (drag.moved) {
+    lastHeat3dTap = null;
+    suppressHeat3dClick = true;
+    setTimeout(() => { suppressHeat3dClick = false; }, 0);
+    if (drag.button === 2) {
+      suppressHeat3dMenu = true;
+      setTimeout(() => { suppressHeat3dMenu = false; }, 50);
+    }
+    if (!cancelled && drag.mode === 'orbit' && !reducedMotion() && (performance.now() - drag.lastT) < 80 && (Math.abs(drag.vx) > 0.25 || Math.abs(drag.vy) > 0.25)) {
+      let vx = Math.max(-8, Math.min(8, drag.vx));
+      let vy = Math.max(-5, Math.min(5, drag.vy));
+      const glide = () => {
+        vx *= 0.90;
+        vy *= 0.90;
+        if (Math.abs(vx) < 0.08 && Math.abs(vy) < 0.08) { heat3dMotionRaf = 0; return; }
+        heat3dCam.yaw = normalizeYaw(heat3dCam.yaw + vx);
+        heat3dCam.pitch = Math.max(HEAT3D_MIN_PITCH, Math.min(HEAT3D_MAX_PITCH, heat3dCam.pitch + vy));
+        drawHeat3D();
+        heat3dMotionRaf = requestAnimationFrame(glide);
+      };
+      heat3dMotionRaf = requestAnimationFrame(glide);
+    }
+  } else if (!cancelled && drag.mode === 'orbit') {
+    const now = performance.now();
+    const isDouble = lastHeat3dTap && (now - lastHeat3dTap.t) < 320 && Math.hypot(event.clientX - lastHeat3dTap.x, event.clientY - lastHeat3dTap.y) < 12;
+    if (isDouble) {
+      lastHeat3dTap = null;
+      suppressHeat3dClick = true;
+      suppressHeat3dDblclick = true;
+      setTimeout(() => { suppressHeat3dClick = false; suppressHeat3dDblclick = false; }, 50);
+      resetHeat3dView();
+      return;
+    }
+    lastHeat3dTap = { t: now, x: event.clientX, y: event.clientY };
+    if (drag.targetDay && state.data) {
+      suppressHeat3dClick = true;
+      setTimeout(() => { suppressHeat3dClick = false; }, 0);
+      selectHeatDayInPlace(drag.targetDay);
+      renderDay();
+    }
+  }
+}
+$('heat-3d').addEventListener('pointerup', (event) => endHeat3dDrag(event, false));
+$('heat-3d').addEventListener('pointercancel', (event) => endHeat3dDrag(event, true));
+$('heat-3d').addEventListener('contextmenu', (event) => { if (suppressHeat3dMenu || heat3dDrag?.button === 2) event.preventDefault(); });
+$('heat-3d').addEventListener('wheel', (event) => {
+  if (!heat3dScene || state.heatView !== '3d') return;
+  event.preventDefault();
+  stopHeat3dMotion();
+  const delta = event.deltaMode === 1 ? event.deltaY * 24 : event.deltaY;
+  heat3dCam.dist = Math.max(HEAT3D_MIN_DIST, Math.min(HEAT3D_MAX_DIST, heat3dCam.dist * Math.exp(delta * 0.0012)));
+  requestHeat3dDraw();
+}, { passive: false });
+$('heat-3d').addEventListener('dblclick', (event) => {
+  event.preventDefault();
+  if (suppressHeat3dDblclick) return;
+  resetHeat3dView();
+});
+$('heat-3d-zoom-in').addEventListener('click', () => zoomHeat3d(0.8));
+$('heat-3d-zoom-out').addEventListener('click', () => zoomHeat3d(1.25));
+$('heat-3d-reset').addEventListener('click', resetHeat3dView);
 $('heat-year').addEventListener('change', (event) => { state.year = event.target.value; renderHeat(); });
 $('device-select').addEventListener('change', (event) => { state.device = event.target.value; state.provider = 'all'; const url = new URL(location.href); if (state.device === 'all') url.searchParams.delete('device'); else url.searchParams.set('device', state.device); history.replaceState(null, '', url); render(); });
 $('heat-color').addEventListener('change', (event) => { state.color = event.target.value; renderHeat(); });
 $('chart-display').addEventListener('change', (event) => { state.average = event.target.value === 'average'; renderChart(); });
+$('chart-group').addEventListener('change', (event) => { state.chartGroup = event.target.value; state.showAllLegend = false; renderChart(); });
 $('chart-provider').addEventListener('change', (event) => { state.provider = event.target.value; renderChart(); });
 $('newest-first').addEventListener('change', (event) => { state.newest = event.target.checked; renderChart(); });
 $('usage-chart').addEventListener('pointermove', (event) => { if (event.pointerType !== 'touch') inspectChart(chartIndex(event)); });
@@ -525,8 +1244,24 @@ $('usage-chart').addEventListener('keydown', (event) => { let index = Number(eve
 document.addEventListener('pointerdown', (event) => { if (!event.target.closest('#usage-chart,#chart-tooltip')) hideChartTooltip(); });
 $('heatmap').addEventListener('keydown', (event) => { const delta = { ArrowLeft: -7, ArrowRight: 7, ArrowUp: -1, ArrowDown: 1 }[event.key]; if (delta === undefined && !['Home', 'End'].includes(event.key)) return; event.preventDefault(); const { start, end } = heatDays(); state.day = event.key === 'Home' ? start : event.key === 'End' ? end : shift(state.day, delta); if (state.day < start) state.day = start; if (state.day > end) state.day = end; renderHeat(); renderDay(); document.querySelector(`[data-day="${state.day}"]`)?.focus(); });
 $('refresh').addEventListener('click', () => { refresh(); refreshUploads(); });
-$('share').addEventListener('click', async () => { try { await navigator.clipboard.writeText(location.href); $('share').innerHTML = t('Copied'); setTimeout(() => { $('share').innerHTML = '↗ <span data-i18n="Share">' + t('Share') + '</span>'; }, 1500); } catch { $('notice').textContent = t('Page URL') + ': ' + location.href; $('notice').hidden = false; } });
-window.addEventListener('resize', () => { if (state.data) renderChart(); });
+let shareResetTimer = 0;
+$('share').addEventListener('click', async () => { try { await navigator.clipboard.writeText(location.href); clearTimeout(shareResetTimer); $('share').innerHTML = ICON_CHECK + '<span>' + esc(t('Copied')) + '</span>'; shareResetTimer = setTimeout(() => { $('share').innerHTML = ICON_SHARE + '<span data-i18n="Share">' + esc(t('Share')) + '</span>'; }, 1500); } catch { $('notice').textContent = t('Page URL') + ': ' + location.href; $('notice').hidden = false; } });
+window.addEventListener('resize', () => {
+  if (!state.data) return;
+  renderChart({ animate: false });
+  syncAllIndicators(true);
+  const scroller = $('heatmap')?.closest('.heat-scroll');
+  const isOverflow = Boolean(scroller && state.heatView === '2d' && scroller.scrollWidth > scroller.clientWidth + 1);
+  if (isOverflow && !heatScrollWasOverflow) scrollHeatToEnd();
+  heatScrollWasOverflow = isOverflow;
+});
+document.fonts?.ready.then(() => {
+  syncAllIndicators(true);
+  const scroller = $('heatmap')?.closest('.heat-scroll');
+  if (scroller && state.heatView === '2d' && scroller.scrollWidth > scroller.clientWidth + 1 && scroller.scrollLeft >= scroller.scrollWidth - scroller.clientWidth - 24) {
+    scrollHeatToEnd();
+  }
+});
 document.addEventListener('visibilitychange', () => { if (!document.hidden) refresh(); });
 setInterval(() => { if (!document.hidden) refresh(); }, 600000);
 refresh();
@@ -535,14 +1270,28 @@ refreshUploads();
 function translatePage() {
   document.documentElement.lang = state.lang === 'zh' ? 'zh-CN' : 'en';
   document.documentElement.dataset.theme = state.theme;
+  document.querySelector('meta[name="theme-color"]')?.setAttribute('content', state.theme === 'light' ? '#f3f5f8' : '#0b0d10');
   document.querySelectorAll('[data-i18n]').forEach((element) => { element.textContent = t(element.dataset.i18n); });
   document.querySelectorAll('[data-i18n-title]').forEach((element) => { element.title = t(element.dataset.i18nTitle); });
   $('language-toggle').textContent = state.lang === 'zh' ? 'EN' : '中文';
   $('language-toggle').title = t('Switch language');
-  $('theme-toggle').textContent = state.theme === 'dark' ? '☀' : '☾';
+  $('theme-toggle').innerHTML = state.theme === 'dark' ? ICON_SUN : ICON_MOON;
   $('theme-toggle').title = t(state.theme === 'dark' ? 'Light theme' : 'Dark theme');
   $('theme-toggle').setAttribute('aria-label', $('theme-toggle').title);
+  $('heat-3d-zoom-in')?.setAttribute('aria-label', t('Zoom in'));
+  $('heat-3d-zoom-out')?.setAttribute('aria-label', t('Zoom out'));
 }
-$('language-toggle').addEventListener('click', () => { state.lang = state.lang === 'zh' ? 'en' : 'zh'; localStorage.setItem('token-usage-language', state.lang); translatePage(); render(); });
-$('theme-toggle').addEventListener('click', () => { state.theme = state.theme === 'dark' ? 'light' : 'dark'; localStorage.setItem('token-usage-theme', state.theme); translatePage(); render(); });
+$('language-toggle').addEventListener('click', () => { state.lang = state.lang === 'zh' ? 'en' : 'zh'; localStorage.setItem('token-usage-language', state.lang); translatePage(); render(); syncAllIndicators(true); });
+$('theme-toggle').addEventListener('click', () => {
+  if (!reducedMotion()) {
+    document.documentElement.classList.add('theme-transitioning');
+    clearTimeout(themeTransitionTimer);
+    themeTransitionTimer = setTimeout(() => document.documentElement.classList.remove('theme-transitioning'), 220);
+  }
+  state.theme = state.theme === 'dark' ? 'light' : 'dark';
+  localStorage.setItem('token-usage-theme', state.theme);
+  translatePage();
+  render();
+});
 translatePage();
+syncAllIndicators(true);
