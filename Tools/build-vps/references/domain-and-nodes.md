@@ -103,6 +103,15 @@ latencies are similar (it is a switch-hysteresis delta, not an absolute ceiling,
 so slow networks still select the fastest reachable tier and fall back to the
 first entry if all probes time out).
 
+Also enable top-level `tcp-concurrent: true` in the generated Clash/Mihomo
+profile. Multi-A optimized domains such as `cloudflare.182682.xyz` rotate
+several IPv4 Anycast addresses per DNS response; without `tcp-concurrent: true`,
+Mihomo dials sequentially and can stall for the 5-second dial timeout (producing
+intermittent TLS `SSL_ERROR_SYSCALL` drops during peak-hour congestion) whenever
+a single degraded or packet-dropping IP lands first in the DNS answer. Racing
+TCP handshakes across all resolved IPv4 addresses lets Mihomo bypass individual
+bad Anycast IPs automatically while `url-test` handles tier-level failover.
+
 Keep only the logical node/user names in the top-level `PROXY` `select` group so
 each user still sees one clean entry with automatic carrier adaptation and
 failover. Client-side `ip-version: ipv4` only restricts the client-to-Cloudflare

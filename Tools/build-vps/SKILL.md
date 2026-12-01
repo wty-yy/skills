@@ -114,11 +114,12 @@ If the user requests review first, stop before creating listeners. Otherwise,
 continue within the authorized scope using the node reference and
 [assets/clash-nodes.yaml.template](assets/clash-nodes.yaml.template).
 Honor the requested protocol, node names, count, and default selection. For
-Cloudflare-proxied nodes, default to enabling VPS TCP `BBR + fq` and wrapping
-each logical node/user in a hidden IPv4-locked (`ip-version: ipv4`) 3-tier
-`url-test` group (`tolerance: 150`; `cloudflare.182682.xyz`, `cf.090227.xyz`,
-`<NODE_DOMAIN>`) while keeping a single visible entry per node/user in `PROXY`,
-per [references/domain-and-nodes.md](references/domain-and-nodes.md). For
+Cloudflare-proxied nodes, default to enabling VPS TCP `BBR + fq`, setting
+top-level `tcp-concurrent: true` in the generated Clash/Mihomo profile, and
+wrapping each logical node/user in a hidden IPv4-locked (`ip-version: ipv4`)
+3-tier `url-test` group (`tolerance: 150`; `cloudflare.182682.xyz`,
+`cf.090227.xyz`, `<NODE_DOMAIN>`) while keeping a single visible entry per
+node/user in `PROXY`, per [references/domain-and-nodes.md](references/domain-and-nodes.md). For
 multiple dedicated IPv6 exits, configure every allocated address using the IPv6
 reference, then follow the node reference's IPv6 routing and IPv4 fallback plan.
 
