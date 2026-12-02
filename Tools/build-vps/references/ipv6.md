@@ -41,8 +41,11 @@ For a Netplan guest:
    do not reboot solely to test persistence without a task-specific reason.
 
 Use the equivalent validation and recovery steps for other network managers.
-Configuring server IPv6 does not itself require changing client DNS, enabling
-IPv6 in a Clash profile, or adding a Cloudflare AAAA record.
+Configuring server IPv6 does not itself require changing client DNS; however,
+the default 5-tier universal profile in [domain-and-nodes.md](domain-and-nodes.md)
+enables top-level `ipv6: true` (for direct IPv6 Reality) and uses a proxied
+pure-`AAAA` Cloudflare origin record for `<NODE_DOMAIN>` once dual-stack
+listeners are verified.
 
 ## Multiple allocated addresses
 

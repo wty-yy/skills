@@ -2,10 +2,42 @@ mixed-port: 7890
 allow-lan: false
 mode: rule
 log-level: info
-ipv6: false
+ipv6: true
 tcp-concurrent: true
 
 proxies:
+  - name: VPS-IPv6-Direct
+    type: vless
+    server: "<SERVER_IPV6>"
+    port: 24443
+    uuid: "<REALITY_UUID>"
+    network: tcp
+    tls: true
+    udp: true
+    flow: xtls-rprx-vision
+    servername: "<REALITY_SNI>"
+    client-fingerprint: chrome
+    reality-opts:
+      public-key: "<REALITY_PUBLIC_KEY>"
+      short-id: "<REALITY_SHORT_ID>"
+      support-x25519mlkem768: true
+    ip-version: ipv6
+  - name: VPS-IPv4-Direct
+    type: vless
+    server: "<SERVER_IPV4>"
+    port: 24443
+    uuid: "<REALITY_UUID>"
+    network: tcp
+    tls: true
+    udp: true
+    flow: xtls-rprx-vision
+    servername: "<REALITY_SNI>"
+    client-fingerprint: chrome
+    reality-opts:
+      public-key: "<REALITY_PUBLIC_KEY>"
+      short-id: "<REALITY_SHORT_ID>"
+      support-x25519mlkem768: true
+    ip-version: ipv4
   - name: VPS-VMess-WS-cf-opt
     type: vmess
     server: "cloudflare.182682.xyz"
@@ -121,7 +153,7 @@ proxies:
 proxy-groups:
   - name: PROXY
     type: select
-    proxies: [VPS-VLESS-XHTTP, VPS-VMess-WS, DIRECT]
+    proxies: [VPS-VMess-WS, VPS-VLESS-XHTTP, DIRECT]
   - name: VPS-VMess-WS
     type: url-test
     hidden: true
@@ -130,7 +162,12 @@ proxy-groups:
     interval: 300
     timeout: 5000
     tolerance: 150
-    proxies: [VPS-VMess-WS-cf-opt, VPS-VMess-WS-cf-backup, VPS-VMess-WS-origin]
+    proxies:
+      - VPS-IPv6-Direct
+      - VPS-IPv4-Direct
+      - VPS-VMess-WS-cf-opt
+      - VPS-VMess-WS-cf-backup
+      - VPS-VMess-WS-origin
   - name: VPS-VLESS-XHTTP
     type: url-test
     hidden: true
@@ -139,7 +176,12 @@ proxy-groups:
     interval: 300
     timeout: 5000
     tolerance: 150
-    proxies: [VPS-VLESS-XHTTP-cf-opt, VPS-VLESS-XHTTP-cf-backup, VPS-VLESS-XHTTP-origin]
+    proxies:
+      - VPS-IPv6-Direct
+      - VPS-IPv4-Direct
+      - VPS-VLESS-XHTTP-cf-opt
+      - VPS-VLESS-XHTTP-cf-backup
+      - VPS-VLESS-XHTTP-origin
 
 # Merge clash-rules.yaml when regional split routing is requested.
 rules:

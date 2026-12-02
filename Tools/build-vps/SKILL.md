@@ -1,6 +1,6 @@
 ---
 name: build-vps
-description: Bootstrap a user-owned VPS with key-only SSH, 3x-ui, optional Cloudflare domain proxying, VMess and VLESS XHTTP nodes, and Clash Verge subscriptions with RackNerd bandwidth usage. Use for this provisioning workflow or its maintenance, not unrelated server administration.
+description: Bootstrap a user-owned VPS with key-only SSH, 3x-ui, optional Cloudflare domain proxying (pure-AAAA IPv6 origin), unified 5-tier VLESS Reality + Cloudflare VMess/VLESS nodes, and Clash Verge subscriptions with RackNerd bandwidth usage. Use for this provisioning workflow or its maintenance, not unrelated server administration.
 ---
 
 # Build VPS
@@ -88,12 +88,17 @@ Implementation details are in the SSH/panel reference.
 ### 4. Bind an optional Cloudflare domain
 
 Ask whether the user owns a domain unless already established. If not, skip
-Cloudflare and leave the domain-dependent node stages pending. Do not silently
-deploy REALITY as a substitute; it is excluded from this workflow's defaults.
+Cloudflare and leave the domain-dependent tiers pending (direct VLESS Reality
+tiers can still be deployed if requested and the client core supports them).
 
-Have the user onboard an owned domain if necessary. Inspect an existing `A`
-record before creating one; reuse a matching server address, automatic TTL, and
-enabled proxy. Obtain the full hostname or URL from the user when not yet known.
+Have the user onboard an owned domain if necessary. Inspect existing DNS records
+before creating or changing them. When the VPS has verified public IPv6 and all
+proxy listeners bind dual-stack (`*:port`), prefer a proxied **pure `AAAA`
+(IPv6-only) origin record** for `<NODE_DOMAIN>` so Cloudflare Asian edges fetch
+the origin over IPv6 while clients still dial Cloudflare IPv4 edges. Keep an `A`
+record on any separate subscription hostname whose HTTPS service listens on
+IPv4-only (`0.0.0.0`). Obtain the full hostname or URL from the user when not
+yet known.
 
 Read [references/domain-and-nodes.md](references/domain-and-nodes.md). Validate
 public DNS, Cloudflare responses, a supported origin port, and a matching origin
@@ -103,25 +108,37 @@ certificate. A saved orange-cloud DNS record alone does not prove connectivity.
 
 | Option | Intended use | Essential parameters |
 | --- | --- | --- |
-| VMess + WS + TLS | Compatibility option | AEAD, `alterId: 0`, separate UUID and WS path |
-| VLESS + XHTTP + TLS | Upgrade candidate | H2, `packet-up` initially, separate UUID and path |
+| VLESS + TCP + Reality | Direct dual-stack tiers (IPv6 + IPv4) | Shared port (e.g. `24443`), `xtls-rprx-vision`, `minClientVer: "1.8.0"`, client `support-x25519mlkem768: true` |
+| VMess + WS + TLS | Default Cloudflare-proxied tiers | AEAD, `alterId: 0`, `alpn: [http/1.1]`, separate UUID and WS path |
+| VLESS + XHTTP + TLS | Optional Cloudflare upgrade candidate | H2, `packet-encoding: xudp`, `packet-up` initially, separate UUID and path |
 
-Both can share an owned hostname through Cloudflare with distinct supported
-HTTPS ports. Neither is universally faster. Check the actual client core version;
-documented protocol support is not an end-to-end test.
+Cloudflare-proxied nodes share `<NODE_DOMAIN>` over distinct supported HTTPS
+ports, while direct Reality listens dual-stack on a single shared non-Cloudflare
+port (`24443`) for all users on the VPS. Check the actual client core version
+(Reality with `support-x25519mlkem768: true` requires Mihomo v1.19+ / recent
+Clash Verge Rev, FlClash, or Shadowrocket); documented protocol support is not
+an end-to-end test.
 
 If the user requests review first, stop before creating listeners. Otherwise,
 continue within the authorized scope using the node reference and
 [assets/clash-nodes.yaml.template](assets/clash-nodes.yaml.template).
-Honor the requested protocol, node names, count, and default selection. For
-Cloudflare-proxied nodes, default to enabling VPS TCP `BBR + fq`, setting
-top-level `tcp-concurrent: true` in the generated Clash/Mihomo profile, and
-wrapping each logical node/user in a hidden IPv4-locked (`ip-version: ipv4`)
-3-tier `url-test` group (`tolerance: 150`; `cloudflare.182682.xyz`,
-`cf.090227.xyz`, `<NODE_DOMAIN>`) while keeping a single visible entry per
-node/user in `PROXY`, per [references/domain-and-nodes.md](references/domain-and-nodes.md). For
-multiple dedicated IPv6 exits, configure every allocated address using the IPv6
-reference, then follow the node reference's IPv6 routing and IPv4 fallback plan.
+Honor the requested protocol, node names, count, and default selection. By
+default, enable VPS TCP `BBR + fq`, set top-level `ipv6: true` and
+`tcp-concurrent: true` in the generated Clash/Mihomo profile, and wrap each
+logical node/user in a hidden **5-tier `url-test` group** (`tolerance: 150`)
+while keeping a single visible entry per node/user in `PROXY`, per
+[references/domain-and-nodes.md](references/domain-and-nodes.md):
+
+1. IPv6 direct (`VLESS-Reality` → `<SERVER_IPV6>:24443`, `ip-version: ipv6`)
+2. IPv4 direct (`VLESS-Reality` → `<SERVER_IPV4>:24443`, `ip-version: ipv4`)
+3. CF primary optimized (`VMess-WS` / `VLESS-XHTTP` → `cloudflare.182682.xyz`, `ip-version: ipv4`)
+4. CF backup optimized (`cf.090227.xyz`, `ip-version: ipv4`)
+5. CF origin domain (`<NODE_DOMAIN>`, `ip-version: ipv4`, pure-`AAAA` origin when IPv6 is enabled)
+
+For multiple dedicated IPv6 exits, configure every allocated address using the
+IPv6 reference, share one `24443` Reality inbound with per-user UUIDs/emails,
+and follow the node reference's per-user IPv6 routing, IPv4 fallback, and
+Google/Gemini geolocation override plan.
 
 ### 6. Deploy nodes, subscription downloads, and official traffic usage
 
@@ -166,11 +183,16 @@ the downloaded filename or imported profile name.
   `pfifo_fast`).
 - Panel and subscription services run and autostart. Renewal reload commands
   cover every service consuming the certificates.
-- The downloaded profile passes `mihomo -t`. Select and test each retained node
-  in an isolated local core, confirming the actual outbound server address.
-  For Cloudflare-optimized `url-test` profiles, verify optimized domains resolve
-  to IPv4 Cloudflare Anycast edges supporting every configured HTTPS port and
-  that `ip-version: ipv4` prevents unintended IPv6 edge dialing.
+- The downloaded profile passes `mihomo -t` with `ipv6: true` and
+  `tcp-concurrent: true`. Select and test each retained tier in an isolated
+  local core, confirming the actual outbound IPv4 and per-user IPv6 addresses.
+  For Reality tiers, verify `flow: xtls-rprx-vision` in active Xray config,
+  `minClientVer: "1.8.0"`, client `support-x25519mlkem768: true`, and dual-stack
+  port reachability (`24443` over both IPv4 and IPv6). For Cloudflare-proxied
+  tiers, verify optimized domains resolve to IPv4 Cloudflare Anycast edges
+  supporting every configured HTTPS port, `ip-version: ipv4` prevents unintended
+  IPv6 edge dialing, and (when pure-`AAAA` origin is configured) origin logs
+  confirm Cloudflare IPv6 upstream connections.
   Isolate diagnostic DNS when the system resolver returns another core's Fake-IP
   addresses. Do not change the user's active proxy/TUN settings just to test.
 - Verify GET/HEAD, filename/title, usage headers, wrong-token rejection, and
