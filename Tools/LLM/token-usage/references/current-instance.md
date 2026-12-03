@@ -8,7 +8,7 @@
 | SSH 别名 / 公网 IPv4 | `racknerd_188` / `192.255.132.188` |
 | 服务端目录 | `/root/token_usage` |
 | 服务端用户配置 | `/root/token_usage/config/users.json` |
-| 用户接入文件 | `/root/token_usage/config/wty-agent.env`、`wt-agent.env`、`yjs-agent.env`、`zms-agent.env`、`xfy-agent.env`、`sxy-agent.env`、`yjw-agent.env` |
+| 用户接入文件 | `/root/token_usage/config/wty-agent.env`、`wt-agent.env`、`yjs-agent.env`、`zms-agent.env`、`xfy-agent.env`、`sxy-agent.env`、`yjw-agent.env`、`zbc-agent.env` |
 | 服务 / 备份定时器 | `token-usage.service` / `token-usage-backup.timer` |
 | HTTPS / HTTP / loopback | `9443` / `80` / `17320` |
 | Cloudflare 条件 | `(http.host eq "token.wty-yy.top" and ssl)` |
@@ -27,7 +27,15 @@
 | 本机 Node.js | `/home/yy/.nvm/versions/node/v22.22.2/bin/node` |
 | 完整实例操作说明 | 本机及服务器的 `deploy/operations.md` |
 
-当前七个 Hub/token 名称及用户 ID 均为 `wty`、`wt`、`yjs`、`zms`、`xfy`、`sxy`、`yjw`。前四位密钥于 2026-10-25 重新生成，`xfy` 于 2026-10-27、`sxy` 于 2026-11-10、`yjw` 于 2026-11-27 新增独立密钥。实际密钥仅从实例配置读取，新增 Hub 时逐个询问名称。本机、`ssh 4090`、`ssh 4090_133`、`ssh hongjun` 的现有采集器均归属 `wty`，设备 ID 和展示名称保留；均已设为每小时上传（`TOKEN_MONITOR_INTERVAL_MS=3600000`、`TOKEN_MONITOR_WATCH=0`）。不要再启动桌面客户端重复上传。
+当前八个 Hub/token 名称及用户 ID 均为 `wty`、`wt`、`yjs`、`zms`、`xfy`、`sxy`、`yjw`、`zbc`。前四位密钥于 2026-10-25 重新生成，`xfy` 于 2026-10-27、`sxy` 于 2026-11-10、`yjw` 于 2026-11-27、`zbc` 于 2026-12-03 新增独立密钥。实际密钥仅从实例配置读取，新增 Hub 时逐个询问名称。本机、`ssh 4090`、`ssh 4090_133`、`ssh hongjun` 的现有采集器均归属 `wty`，设备 ID 和展示名称保留；均已设为每小时上传（`TOKEN_MONITOR_INTERVAL_MS=3600000`、`TOKEN_MONITOR_WATCH=0`）。不要再启动桌面客户端重复上传。
+
+### 新增用户标准接入提示词模板
+
+新增用户并完成配置后，按以下固定模板输出给用户（实际密钥仅从本机或服务器实例的 `config/<用户名>-agent.env` 读取，**不得**写入 skill 或任何文档）：
+
+```text
+[用户名]: 使用https://github.com/wty-yy/skills/tree/master/Tools/LLM/token-usage skill，上传token用量到token.wty-yy.top，密钥为[密钥]，设备名称为[用户填写设备名称]
+```
 
 ```bash
 # 服务器状态
