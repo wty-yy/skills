@@ -25,7 +25,7 @@ cd "$ROOT"
 TZ=Asia/Shanghai runtime/bin/node --test tests/*.test.js
 ```
 
-每个新建 Hub/token 的名称先询问用户，再传入 `--user id=名称`；`yy`、`wt` 仅为当前实例已有名称。已有 ID 的密钥和名称保持不变，新 ID 创建独立数据区。首次创建时未传名称会在交互终端询问；非交互运行会停止并要求提供名称。重命名已有 Hub 直接编辑 `config/users.json` 的 `name` 后重启，不改 ID 或密钥。服务名称默认 `token-usage`，可用 `--service` 自定义。
+每个新建 Hub/token 的名称先询问用户，再传入 `--user id=名称`；`yy`、`wt` 仅为当前实例已有名称。已有 ID 的密钥和名称保持不变，新 ID 创建独立数据区。首次创建时未传名称会在交互终端询问；非交互运行会停止并要求提供名称。重命名已有 Hub 直接编辑 `config/users.json` 的 `name` 后重启，不改 ID 或密钥。服务名称默认 `token-usage`，可用 `--service` 自定义。新增用户/Hub 并验证生效后，**必须**按 [SKILL.md](../SKILL.md) 约定的标准接入提示词模板（`[用户名]: 使用https://github.com/wty-yy/skills/tree/master/Tools/LLM/token-usage skill，上传token用量到<域名>，密钥为[密钥]，设备名称为[用户填写设备名称]`）填入新用户名、实际 Hub 域名和该用户的真实密钥直接展示给用户（保留 `[用户填写设备名称]` 占位符，且不得将真实密钥写入 skill 仓库）。
 
 `--port` 设置 loopback 网关端口，默认 `17320`；`--http-port` 默认 `80`；`--timezone` 默认 `Asia/Shanghai`。所有采集器采用相同日历时区；Hub 不重新划分设备上传的每日桶。
 
