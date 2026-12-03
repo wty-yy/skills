@@ -98,6 +98,8 @@ const ZH = {
   "No client or model detail was recorded for this day.": "当天没有记录工具或模型明细。",
   "Range total cost": "所选范围估算费用",
   "Show less": "收起",
+  "Show all": "全部显示",
+  "All series hidden": "已隐藏全部曲线",
   "more": "更多",
   "No data yet": "暂无数据",
   "No model usage for this range.": "此范围没有模型用量。",
@@ -196,7 +198,7 @@ function animateNumber(id, target, format, { key = '', duration = 380 } = {}) {
     el.textContent = '—';
     return;
   }
-  if (reducedMotion() || (prev && prev.target === target && prev.key === key && !prev.raf) || (!prev && target === 0)) {
+  if (duration <= 0 || reducedMotion() || (prev && prev.target === target && prev.key === key && !prev.raf) || (!prev && target === 0)) {
     numAnims.set(id, { raf: 0, current: target, target, key });
     el.textContent = format(target);
     return;
@@ -309,7 +311,7 @@ function triggerViewReveal(el) {
 const query = new URLSearchParams(location.search);
 const savedLanguage = localStorage.getItem('token-usage-language');
 const language = ['zh', 'en'].includes(savedLanguage) ? savedLanguage : /^zh/i.test(navigator.languages?.[0] || navigator.language) ? 'zh' : 'en';
-const state = { lang: language, theme: localStorage.getItem('token-usage-theme') === 'light' ? 'light' : 'dark', user: query.get('user') || 'all', device: query.get('device') || 'all', modelSort: 'tokens', modelOrder: 'desc', tab: 'usage', period: '30d', data: null, day: '', year: 'recent', heatView: '2d', color: 'Blue', metric: 'tokens', average: false, newest: false, provider: 'all', chartGroup: 'model', showAllLegend: false, fetching: false, chartRows: [], chartPlot: { left: 50, width: 1 } };
+const state = { lang: language, theme: localStorage.getItem('token-usage-theme') === 'light' ? 'light' : 'dark', user: query.get('user') || 'all', device: query.get('device') || 'all', modelSort: 'tokens', modelOrder: 'desc', tab: 'usage', period: '30d', data: null, day: '', year: 'recent', heatView: '2d', color: 'Blue', metric: 'tokens', average: false, newest: false, provider: 'all', chartGroup: 'model', showAllLegend: false, hiddenSeries: new Set(), chartVisibleOrder: [], fetching: false, chartRows: [], chartPlot: { left: 50, width: 1 } };
 const timezone = () => state.data?.timeZone || 'Asia/Shanghai';
 const today = () => new Intl.DateTimeFormat('sv-SE', { timeZone: timezone(), year: 'numeric', month: '2-digit', day: '2-digit' }).format(new Date());
 const shift = (day, delta) => new Date(Date.parse(day + 'T12:00:00Z') + delta * 86400000).toISOString().slice(0, 10);
@@ -880,21 +882,27 @@ function renderChart({ animate = true } = {}) {
   $('chart-group-wrap').hidden = state.user === 'all';
   $('chart-group').value = state.chartGroup;
   $('chart-group').setAttribute('aria-label', t('Usage grouping'));
-  const { rows, order, rawTotal } = chartData(); state.chartRows = rows;
+  const { rows, order, rawTotal } = chartData();
+  state.chartRows = rows;
+  const visibleOrder = order.filter((label) => !state.hiddenSeries.has(label));
+  state.chartVisibleOrder = visibleOrder;
+  const visibleTotal = rows.reduce((sum, row) => sum + visibleOrder.reduce((rowSum, label) => rowSum + (row.values[label] || 0), 0), 0);
   const valueAt = (row, label) => (state.average ? row.average : row.values)[label] || 0;
   const stackedView = state.user !== 'all' && state.chartGroup === 'model';
   const width = Math.max(220, $('usage-chart').getBoundingClientRect().width), left = 50, right = width - 8, top = 16, bottom = 246;
   state.chartPlot = { left, width: right - left };
   $('usage-chart').setAttribute('viewBox', `0 0 ${width} 260`);
-  const maximum = Math.max(0, ...rows.map((row) => stackedView ? order.reduce((sum, label) => sum + valueAt(row, label), 0) : Math.max(0, ...order.map((label) => valueAt(row, label))))) * 1.04 || 1;
+  const maximum = visibleOrder.length
+    ? Math.max(0, ...rows.map((row) => stackedView ? visibleOrder.reduce((sum, label) => sum + valueAt(row, label), 0) : Math.max(0, ...visibleOrder.map((label) => valueAt(row, label))))) * 1.04 || 1
+    : 1;
   const chartKey = `${state.user}|${state.device}|${state.period}|${state.metric}|${state.average}|${state.newest}|${state.provider}|${state.chartGroup}`;
-  const shouldAnimate = animate && !reducedMotion() && chartKey !== lastChartKey && rawTotal > 0;
+  const shouldAnimate = animate && !reducedMotion() && chartKey !== lastChartKey && visibleTotal > 0;
   lastChartKey = chartKey;
   let svg = `<title>Usage over time</title><defs><clipPath id="chart-clip"><rect class="chart-clip-rect${shouldAnimate ? ' is-animating' : ''}" x="${left}" y="${top - 6}" width="${Math.max(1, right - left + 4)}" height="${bottom - top + 12}"/></clipPath></defs>`;
   for (let i = 0; i < 5; i++) { const y = top + (bottom - top) * i / 4, value = maximum * (1 - i / 4); svg += `<line x1="${left}" y1="${y}" x2="${right}" y2="${y}" class="chart-grid"/><text x="${left - 8}" y="${y + 4}" text-anchor="end" class="chart-axis-label">${state.metric === 'tokens' ? compact(value) : money(value)}</text>`; }
   const stacked = rows.map(() => 0), x = (index) => left + index / Math.max(1, rows.length - 1) * (right - left), y = (value) => bottom - value / maximum * (bottom - top);
   let series = '', curves = '';
-  for (const label of order) {
+  for (const label of visibleOrder) {
     const lower = stackedView ? stacked.slice() : rows.map(() => 0); rows.forEach((row, index) => { stacked[index] = (stackedView ? stacked[index] : 0) + valueAt(row, label); });
     const upper = stacked.map((value, index) => `${index ? 'L' : 'M'}${x(index).toFixed(1)},${y(value).toFixed(1)}`).join('');
     const lowerPath = lower.map((value, index) => [x(index), y(value)]).reverse().map(([px, py]) => `L${px.toFixed(1)},${py.toFixed(1)}`).join('');
@@ -904,30 +912,44 @@ function renderChart({ animate = true } = {}) {
   }
   svg += `<g clip-path="url(#chart-clip)">${series}${curves}</g>`;
   svg += `<line id="chart-cursor" class="chart-cursor" y1="${top}" y2="${bottom}" style="display:none"/>`;
-  $('usage-chart').innerHTML = svg; $('usage-chart').setAttribute('tabindex', '0'); $('chart-empty').hidden = rawTotal > 0;
+  $('usage-chart').innerHTML = svg; $('usage-chart').setAttribute('tabindex', '0');
+  const allHidden = order.length > 0 && visibleOrder.length === 0;
+  $('chart-empty').textContent = allHidden ? t('All series hidden') : rawTotal > 0 && visibleTotal === 0 ? t('No data yet') : t('Waiting for device usage');
+  $('chart-empty').hidden = !allHidden && visibleTotal > 0;
   $('range-total-label').textContent = t(state.metric === 'tokens' ? 'Range total tokens' : 'Range total cost');
-  animateNumber('range-total', rawTotal, (v) => state.metric === 'tokens' ? compact(v) : money(v), { key: state.metric });
+  animateNumber('range-total', visibleTotal, (v) => state.metric === 'tokens' ? compact(v) : money(v), { key: state.metric, duration: animate ? 380 : 0 });
+  $('range-total').title = state.metric === 'tokens' ? exact(visibleTotal) : money(visibleTotal);
   $('chart-start').textContent = dateLabel(rows[0].date); $('chart-end').textContent = dateLabel(rows.at(-1).date);
   const providerPrefix = state.provider === 'all' ? '' : (LABELS[state.provider] || state.provider) + ' · ';
   $('chart-description').textContent = state.user === 'all' ? providerPrefix + t('User activity for the selected range.')
     : state.chartGroup === 'device' ? providerPrefix + t('Device activity for the selected range.')
     : state.chartGroup === 'client' ? (state.provider === 'all' ? t('Tool activity for the selected range.') : (LABELS[state.provider] || state.provider) + ' ' + t('activity for the selected range.'))
     : state.provider === 'all' ? t('Model activity for the selected range, grouped by provider.') : (LABELS[state.provider] || state.provider) + ' ' + t('activity for the selected range.');
-  const shown = state.showAllLegend ? order : order.slice(0, 6);
-  $('chart-legend').innerHTML = shown.map((label) => `<span><i class="color-dot" style="background:${chartColor(label)}"></i>${esc(chartLabel(label))}</span>`).join('') + (order.length > 6 ? `<button class="legend-more" id="legend-more">${state.showAllLegend ? t('Show less') : '+ ' + (order.length - 6) + ' ' + t('more')}</button>` : '');
+  const legendLimit = (state.user === 'all' || state.chartGroup !== 'model') ? 12 : 6;
+  const shown = state.showAllLegend ? order : order.slice(0, legendLimit);
+  const hasHidden = order.some((label) => state.hiddenSeries.has(label));
+  $('chart-legend').innerHTML = shown.map((label) => {
+    const hidden = state.hiddenSeries.has(label);
+    return `<button type="button" class="legend-item${hidden ? ' is-hidden' : ''}" data-series="${esc(label)}" aria-pressed="${!hidden}"><i class="color-dot" style="background:${chartColor(label)}"></i><span>${esc(chartLabel(label))}</span></button>`;
+  }).join('')
+    + (order.length > legendLimit ? `<button type="button" class="legend-more" id="legend-more">${state.showAllLegend ? t('Show less') : '+ ' + (order.length - legendLimit) + ' ' + t('more')}</button>` : '')
+    + (hasHidden ? `<button type="button" class="legend-reset" id="legend-reset">${t('Show all')}</button>` : '');
   $('chart-provider').innerHTML = '<option value="all">' + t('All') + '</option>' + Object.keys(periodSummary('lifetime').clients).map((label) => `<option value="${esc(label)}">${esc(LABELS[label] || label)}</option>`).join(''); $('chart-provider').value = state.provider;
   hideChartTooltip();
 }
 
 function inspectChart(index) {
   const row = state.chartRows[index]; if (!row) return;
+  if (!state.chartVisibleOrder.length) { hideChartTooltip(); return; }
   const width = $('usage-chart').getBoundingClientRect().width, position = state.chartPlot.left + index / Math.max(1, state.chartRows.length - 1) * state.chartPlot.width;
   const format = (value) => state.metric === 'tokens' ? compact(value) + ' Tokens' : money(value);
   const tooltip = $('chart-tooltip');
   const wasHidden = tooltip.hidden;
   const showAll = state.user === 'all' || state.chartGroup === 'device';
-  const entries = Object.entries(row.values).filter(([, value]) => showAll || value > 0).sort((a, b) => b[1] - a[1]);
-  tooltip.innerHTML = `<strong>${dateLabel(row.date)}</strong><div class="chart-tooltip-total"><span>${t('Total')}</span><b>${format(row.total)}</b></div><dl>${entries.map(([label, value]) => `<div><dt><i class="color-dot" style="background:${chartColor(label)}"></i><span>${esc(chartLabel(label))}</span></dt><dd>${format(value)}</dd></div>`).join('')}</dl>`;
+  const visibleSet = new Set(state.chartVisibleOrder);
+  const entries = Object.entries(row.values).filter(([label, value]) => visibleSet.has(label) && (showAll || value > 0)).sort((a, b) => b[1] - a[1]);
+  const visibleTotal = Object.entries(row.values).reduce((sum, [label, value]) => visibleSet.has(label) ? sum + value : sum, 0);
+  tooltip.innerHTML = `<strong>${dateLabel(row.date)}</strong><div class="chart-tooltip-total"><span>${t('Total')}</span><b>${format(visibleTotal)}</b></div><dl>${entries.map(([label, value]) => `<div><dt><i class="color-dot" style="background:${chartColor(label)}"></i><span>${esc(chartLabel(label))}</span></dt><dd>${format(value)}</dd></div>`).join('')}</dl>`;
   if (wasHidden) tooltip.classList.add('no-glide');
   tooltip.hidden = false;
   const tipWidth = tooltip.getBoundingClientRect().width;
@@ -1053,7 +1075,7 @@ function renderControls() {
 
 function render() {
   if (!state.data) return;
-  if (state.user !== 'all' && !state.data.users.some((user) => user.id === state.user)) state.user = 'all';
+  if (state.user !== 'all' && !state.data.users.some((user) => user.id === state.user)) { state.user = 'all'; state.hiddenSeries.clear(); }
   if (state.device !== 'all' && !availableDevices().some((device) => device.id === state.device)) state.device = 'all';
   if (!state.day) state.day = today();
   translatePage(); renderProfile(); renderControls(); renderHeat(); renderDay(); renderChart(); renderDetails(); renderModels(); renderDevices();
@@ -1072,15 +1094,37 @@ async function refresh() {
 
 document.addEventListener('click', (event) => {
   if (suppressHeat3dClick && event.target.closest('#heat-3d')) return;
-  const target = event.target.closest('[data-user],[data-tab],[data-period],[data-view],[data-metric],[data-day],[data-sort],#legend-more'); if (!target || target.disabled || !state.data) return;
-  if (target.dataset.user) { state.user = target.dataset.user; state.device = 'all'; state.provider = 'all'; state.day = heatDays().end; const url = new URL(location.href); url.searchParams.delete('device'); if (state.user === 'all') url.searchParams.delete('user'); else url.searchParams.set('user', state.user); history.replaceState(null, '', url); }
+  const target = event.target.closest('[data-user],[data-tab],[data-period],[data-view],[data-metric],[data-day],[data-sort],[data-series],#legend-more,#legend-reset'); if (!target || target.disabled || !state.data) return;
+  if (target.dataset.series !== undefined) {
+    const restoreFocus = target.matches(':focus-visible');
+    const key = target.dataset.series;
+    if (state.hiddenSeries.has(key)) state.hiddenSeries.delete(key);
+    else state.hiddenSeries.add(key);
+    renderChart({ animate: false });
+    if (restoreFocus) [...$('chart-legend').querySelectorAll('button[data-series]')].find((btn) => btn.dataset.series === key)?.focus({ preventScroll: true });
+    return;
+  }
+  if (target.id === 'legend-reset') {
+    const restoreFocus = target.matches(':focus-visible');
+    state.hiddenSeries.clear();
+    renderChart({ animate: false });
+    if (restoreFocus) $('chart-legend').querySelector('button[data-series]')?.focus({ preventScroll: true });
+    return;
+  }
+  if (target.id === 'legend-more') {
+    const restoreFocus = target.matches(':focus-visible');
+    state.showAllLegend = !state.showAllLegend;
+    renderChart({ animate: false });
+    if (restoreFocus) $('legend-more')?.focus({ preventScroll: true });
+    return;
+  }
+  if (target.dataset.user) { state.user = target.dataset.user; state.device = 'all'; state.provider = 'all'; state.showAllLegend = false; state.hiddenSeries.clear(); state.day = heatDays().end; const url = new URL(location.href); url.searchParams.delete('device'); if (state.user === 'all') url.searchParams.delete('user'); else url.searchParams.set('user', state.user); history.replaceState(null, '', url); }
   if (target.dataset.sort) { state.modelOrder = state.modelSort === target.dataset.sort && state.modelOrder === 'desc' ? 'asc' : 'desc'; state.modelSort = target.dataset.sort; renderModels(); return; }
   if (target.dataset.tab) state.tab = target.dataset.tab;
   if (target.dataset.period) { state.period = target.dataset.period; state.day = bounds()[1]; }
   if (target.dataset.view) state.heatView = target.dataset.view;
   if (target.dataset.metric) state.metric = target.dataset.metric;
   if (target.dataset.day) state.day = target.dataset.day;
-  if (target.id === 'legend-more') state.showAllLegend = !state.showAllLegend;
   render();
 });
 $('heat-3d').addEventListener('pointerdown', (event) => {
@@ -1230,11 +1274,11 @@ $('heat-3d-zoom-in').addEventListener('click', () => zoomHeat3d(0.8));
 $('heat-3d-zoom-out').addEventListener('click', () => zoomHeat3d(1.25));
 $('heat-3d-reset').addEventListener('click', resetHeat3dView);
 $('heat-year').addEventListener('change', (event) => { state.year = event.target.value; renderHeat(); });
-$('device-select').addEventListener('change', (event) => { state.device = event.target.value; state.provider = 'all'; const url = new URL(location.href); if (state.device === 'all') url.searchParams.delete('device'); else url.searchParams.set('device', state.device); history.replaceState(null, '', url); render(); });
+$('device-select').addEventListener('change', (event) => { state.device = event.target.value; state.provider = 'all'; state.hiddenSeries.clear(); const url = new URL(location.href); if (state.device === 'all') url.searchParams.delete('device'); else url.searchParams.set('device', state.device); history.replaceState(null, '', url); render(); });
 $('heat-color').addEventListener('change', (event) => { state.color = event.target.value; renderHeat(); });
 $('chart-display').addEventListener('change', (event) => { state.average = event.target.value === 'average'; renderChart(); });
-$('chart-group').addEventListener('change', (event) => { state.chartGroup = event.target.value; state.showAllLegend = false; renderChart(); });
-$('chart-provider').addEventListener('change', (event) => { state.provider = event.target.value; renderChart(); });
+$('chart-group').addEventListener('change', (event) => { state.chartGroup = event.target.value; state.showAllLegend = false; state.hiddenSeries.clear(); renderChart(); });
+$('chart-provider').addEventListener('change', (event) => { state.provider = event.target.value; state.hiddenSeries.clear(); renderChart(); });
 $('newest-first').addEventListener('change', (event) => { state.newest = event.target.checked; renderChart(); });
 $('usage-chart').addEventListener('pointermove', (event) => { if (event.pointerType !== 'touch') inspectChart(chartIndex(event)); });
 $('usage-chart').addEventListener('pointerleave', (event) => { if (event.pointerType !== 'touch') hideChartTooltip(); });

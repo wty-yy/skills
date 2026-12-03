@@ -1417,32 +1417,118 @@ h1 {
 .chart-legend {
   display: flex;
   align-items: center;
-  gap: 8px 14px;
+  gap: 4px 6px;
   flex-wrap: wrap;
-  margin: 12px 16px 14px;
+  margin: 10px 16px 14px;
   color: var(--text-secondary);
   font-size: 11px;
 }
 
-.chart-legend > span {
+.legend-item {
   display: inline-flex;
   align-items: center;
   gap: 6px;
+  min-height: 24px;
+  max-width: 100%;
+  padding: 2px 8px;
+  border: 1px solid transparent;
+  border-radius: 999px;
+  color: var(--text-secondary);
+  font-size: 11px;
+  font-weight: 500;
+  line-height: 1.25;
+  user-select: none;
+  -webkit-user-select: none;
+  transition: background-color var(--transition-fast), border-color var(--transition-fast), color var(--transition-fast), opacity var(--transition-fast), transform var(--transition-fast);
 }
 
-.legend-more {
-  height: 24px;
-  padding: 0 8px;
+.legend-item span {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.legend-item:hover {
+  background: var(--bg-hover-strong);
+  border-color: var(--border-subtle);
+  color: var(--text-primary);
+}
+
+.legend-item:active {
+  transform: scale(0.97);
+}
+
+.legend-item .color-dot {
+  transition: transform 140ms var(--ease-out-expo), filter var(--transition-fast), opacity var(--transition-fast);
+}
+
+.legend-item:not(.is-hidden):hover .color-dot {
+  transform: scale(1.25);
+}
+
+.legend-item.is-hidden {
+  opacity: 0.72;
+  color: var(--text-secondary);
+}
+
+[data-theme="light"] .legend-item.is-hidden {
+  opacity: 0.82;
+}
+
+.legend-item.is-hidden span {
+  text-decoration: line-through;
+  text-decoration-thickness: 1px;
+}
+
+.legend-item.is-hidden .color-dot {
+  filter: grayscale(1);
+  opacity: 0.45;
+}
+
+.legend-item.is-hidden:hover {
+  opacity: 0.94;
+  color: var(--text-primary);
+}
+
+.legend-more,
+.legend-reset {
+  display: inline-flex;
+  align-items: center;
+  min-height: 24px;
+  padding: 2px 8px;
+  border: 1px solid transparent;
   border-radius: var(--radius-control);
   font-size: 11px;
   font-weight: 500;
+  line-height: 1.25;
+  white-space: nowrap;
+  transition: background-color var(--transition-fast), border-color var(--transition-fast), color var(--transition-fast), transform var(--transition-fast);
+}
+
+.legend-more {
   color: var(--text-secondary);
-  transition: background-color var(--transition-fast), color var(--transition-fast);
 }
 
 .legend-more:hover {
-  background: var(--bg-elevated);
+  background: var(--bg-hover-strong);
+  border-color: var(--border-subtle);
   color: var(--text-primary);
+}
+
+.legend-reset {
+  color: var(--accent-text);
+  border-color: var(--border-default);
+}
+
+.legend-reset:hover {
+  background: var(--accent-soft);
+  border-color: var(--accent-border);
+  color: var(--accent-text);
+}
+
+.legend-more:active,
+.legend-reset:active {
+  transform: scale(0.97);
 }
 
 /* Usage details panel */
@@ -2283,7 +2369,7 @@ footer > div {
 
   .chart-legend {
     margin: 10px 14px 12px;
-    gap: 6px 10px;
+    gap: 4px 6px;
   }
 
   .usage-details > div {
