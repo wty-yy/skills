@@ -37,15 +37,89 @@ For a Netplan guest:
    an ICMP timeout alone does not prove HTTPS is unavailable.
 6. Cancel any scheduled rollback after connectivity is verified. If verification
    fails, restore the known configuration and check access instead of repeatedly
-   applying guessed parameters. Record any provider/cloud-init overwrite risk;
-   do not reboot solely to test persistence without a task-specific reason.
+   applying guessed parameters. Do not reboot solely to test persistence without
+   a task-specific reason; lock cloud-init persistence explicitly below.
 
 Use the equivalent validation and recovery steps for other network managers.
 Configuring server IPv6 does not itself require changing client DNS; however,
-the default 5-tier universal profile in [domain-and-nodes.md](domain-and-nodes.md)
-enables top-level `ipv6: true` (for direct IPv6 Reality) and uses a proxied
-pure-`AAAA` Cloudflare origin record for `<NODE_DOMAIN>` once dual-stack
-listeners are verified.
+the default tiered hybrid profile in [domain-and-nodes.md](domain-and-nodes.md)
+enables top-level `ipv6: true` (for direct IPv6 Reality on `:443`) and pairs a
+proxied pure-`AAAA` Cloudflare origin on `<NODE_DOMAIN>` with a separate proxied
+pure-`A` fallback on `v4.<NODE_DOMAIN>` once dual-stack listeners are verified.
+
+## Persistence, boot safety, and NDP/PMTUD resilience
+
+Because pure-`AAAA` makes VPS IPv6 a critical path for both direct IPv6 Reality
+and primary Cloudflare tiers, harden IPv6 against reboot wipes, DAD boot races,
+NDP eviction, and PMTUD blackholes:
+
+1. **Lock cloud-init against reboot overwrites**: After verifying the active
+   static Netplan configuration, prevent cloud-init from regenerating
+   `/etc/netplan/50-cloud-init.yaml` on reboot:
+
+   ```yaml
+   # /etc/cloud/cloud.cfg.d/99-disable-network-config.cfg
+   network: {config: disabled}
+   ```
+
+2. **Gate `accept-ra` on observed route provenance**: Inspect `ip -6 route`
+   first. Set `accept-ra: false` in Netplan (and
+   `net.ipv6.conf.<PRIMARY_IFACE>.accept_ra = 0`) only when the default route is
+   explicitly `proto static` and confirmed reachable without Router
+   Advertisements. If the hypervisor supplies the gateway via `proto ra`, keep
+   `accept-ra: true` so static lockdown does not sever IPv6 routing.
+3. **Eliminate boot-time DAD bind races**: Set `net.ipv6.ip_nonlocal_bind = 1`
+   in `/etc/sysctl.d/99-proxy-tuning.conf` and order `x-ui.service` with
+   `After=network-online.target` / `Wants=network-online.target` (see
+   [ssh-and-panel.md](ssh-and-panel.md)) so Xray `sendThrough` and dual-stack
+   listeners do not fail with `EADDRNOTAVAIL` while addresses are still
+   `tentative`.
+4. **Prevent upstream NDP eviction**: Increase kernel neighbor thresholds in
+   `/etc/sysctl.d/99-proxy-tuning.conf`:
+
+   ```ini
+   net.ipv6.neigh.default.gc_thresh1 = 512
+   net.ipv6.neigh.default.gc_thresh2 = 2048
+   net.ipv6.neigh.default.gc_thresh3 = 4096
+   ```
+
+   On budget KVM providers where upstream switches age out idle NDP entries for
+   low-traffic origin or secondary IPv6 addresses, run a lightweight 60–120s
+   systemd timer that emits one ICMPv6 probe per assigned address
+   (`ping -6 -c 1 -W 2 -I '<ASSIGNED_IPV6>' '<IPV6_GATEWAY_OR_PUBLIC_TARGET>'`)
+   to keep neighbor entries warm. Deploy `ndppd` only when the provider routes a
+   subnet explicitly requiring proxy-NDP.
+5. **Protect ICMPv6 and clamp MSS for `X25519MLKEM768` PMTUD safety**: IPv6 does
+   not permit in-network router fragmentation, and post-quantum Reality
+   `X25519MLKEM768` expands TLS `ClientHello` beyond a single 1280–1500B
+   segment. In `nftables` (see [ssh-and-panel.md](ssh-and-panel.md)), always
+   permit ICMPv6 Types `1, 2, 3, 4, 128, 129, 133, 134, 135, 136` (never block
+   Type 2 Packet Too Big or NDP Types 133–136), enable
+   `net.ipv4.tcp_mtu_probing = 1` and `net.ipv4.tcp_base_mss = 1024`, and load
+   SYN MSS clamping in its own dedicated table (never `flush ruleset`, so
+   `fail2ban`'s `table inet f2b-table` stays intact; clamp IPv6 proxy MSS to
+   `1360` or `1220` only if empirical probes still hit PMTUD blackholes):
+
+   ```nft
+   # /etc/nftables.d/vps-tuning.nft (validate with: nft -c -f)
+   add table inet vps_tuning
+   flush table inet vps_tuning
+
+   table inet vps_tuning {
+       chain output {
+           type filter hook output priority mangle; policy accept;
+           tcp flags syn tcp option maxseg size set rt mtu
+       }
+       chain forward {
+           type filter hook forward priority mangle; policy accept;
+           tcp flags syn tcp option maxseg size set rt mtu
+       }
+   }
+   ```
+6. **Eliminate the pure-`AAAA` single point of failure**: Never mix `A` and
+   `AAAA` on `<NODE_DOMAIN>`; instead pair pure-`AAAA` `<NODE_DOMAIN>` with a
+   separate proxied `A`-only `v4.<NODE_DOMAIN>` fallback tier as documented in
+   [domain-and-nodes.md](domain-and-nodes.md).
 
 ## Multiple allocated addresses
 
@@ -53,6 +127,7 @@ Record every assigned address with its confirmed prefix and gateway. Add only
 the assigned addresses to the guest configuration; several addresses on one
 subnet normally share the provider-confirmed IPv6 default route. Do not add
 duplicate routes or infer that an allocated subnet permits arbitrary addresses.
+Include every allocated address in the periodic NDP keepalive timer above.
 
 After DAD completes, test each address as an explicit source:
 
@@ -70,3 +145,4 @@ alone does not give different nodes different exits.
 Sources:
 - https://netplan.readthedocs.io/en/stable/netplan-try/
 - https://docs.kernel.org/networking/ip-sysctl.html
+- https://wiki.nftables.org/wiki-nftables/index.php/Mangling_packet_headers

@@ -3,6 +3,8 @@
   "listen_host": "",
   "port": 2087,
   "expires_at": null,
+  "update_interval_hours": 1,
+  "usage_refresh_interval": 150,
   "token": "<GENERATE_RANDOM_SUBSCRIPTION_TOKEN>",
   "api_credentials": "/etc/racknerd-subscription/api.json",
   "certificate": "<DOMAIN_CERTIFICATE_PATH>",

@@ -58,16 +58,60 @@ AuthenticationMethods publickey
 PasswordAuthentication no
 KbdInteractiveAuthentication no
 PermitRootLogin prohibit-password
+UseDNS no
+ClientAliveInterval 30
+ClientAliveCountMax 3
+LoginGraceTime 30
+MaxAuthTries 3
+MaxStartups 10:30:60
 ```
 
 Apply the root directive only when root key access is intended. Validate with
 `sshd -t` and `sshd -T -C` for the intended user and peer. Reload the correct
 service. A short scheduled rollback can protect remote-only changes; cancel it
 after fresh login verification. Never leave a success-invalidating rollback armed.
+On scan-heavy VPSes where internet bots exhaust `MaxStartups` slots, rate-limit
+new SSH connections in `nftables` below or isolate a source-IP-allowlisted SSH
+instance.
 
 Finally, test a fresh key connection and a new batch-mode connection with public
 keys disabled and password/keyboard-interactive preferred. Expect rejection with
 only public-key authentication offered; do not submit repeated password guesses.
+
+## Host time sync and `nftables` origin lockdown
+
+1. **Enforce NTP synchronization**: Check `timedatectl status` and confirm
+   `System clock synchronized: yes` (enable `chrony` or `systemd-timesyncd` if
+   inactive). VMess AEAD rejects connections when client/server clock skew
+   exceeds 90 seconds.
+2. **Lock origin ports to Cloudflare CIDRs in a dedicated `nftables` table**:
+   Under the unified Port-443 architecture
+   ([domain-and-nodes.md](domain-and-nodes.md)), VPS `:443` serves direct
+   `VLESS + TCP + Reality`, while Cloudflare Free Origin Rules forward Edge
+   `:443` paths to origin ports (`8443` VMess WS, `2053` VLESS XHTTP, `2087`
+   subscription, and optional `2096` panel).
+   - **NEVER run `nft flush ruleset`** (and do not enable a stock
+     `/etc/nftables.conf` containing `flush ruleset`): manage dedicated tables
+     such as `table inet vps_tuning` (MSS clamping) and `table inet vps_origin`
+     (port/CIDR policy) using `add table` + `flush table` so `fail2ban`'s
+     `table inet f2b-table` and other co-hosted tables remain intact.
+   - Permit `ct state established,related`, loopback, ICMP echo/frag-needed,
+     and required ICMPv6 Types `1, 2, 3, 4, 128, 129, 133, 134, 135, 136`
+     (mandatory for NDP and Packet Too Big PMTUD).
+   - Clamp SYN MSS in `table inet vps_tuning` (`output` and `forward` mangle
+     chains) with `tcp flags syn tcp option maxseg size set rt mtu` to prevent
+     PMTUD blackholes with post-quantum `X25519MLKEM768` handshakes.
+   - Rate-limit new SSH connections on `<SSH_PORT>`, allow global TCP `:443`
+     for direct Reality (and any opt-in Hysteria2 UDP port-hop range), and
+     restrict origin ports `8443`, `2053`, `2087`, and optional `2096` strictly
+     to Cloudflare's published IPv4/IPv6 CIDR sets
+     (`https://www.cloudflare.com/ips-v4` and `ips-v6`), refreshed weekly via a
+     systemd timer. Validate rules with `nft -c -f` before applying.
+   - Keep TCP `:80` closed when using Cloudflare Origin CA or
+     `acme.sh --dns dns_cf` (retiring fragile port-80 HTTP-01).
+   - Origin-port CIDR lockdown eliminates scanner noise and makes wildcard/dual
+     `Host` matching (`<NODE_DOMAIN>` + `v4.<NODE_DOMAIN>`) safe on Xray
+     Cloudflare inbounds.
 
 ## Replace a server address
 
@@ -82,9 +126,11 @@ When the user identifies a new IP as the replacement for an old server:
 3. Check `ssh -G <SSH_ALIAS>` and a fresh login against the new address. Keep
    unrelated host blocks intact; verify the new host key normally.
 4. If the owned hostname and subscription service continue, retain the existing
-   subscription path and token when valid. Update DNS, origin certificates,
-   node definitions, usage API credentials, and the expected server IP together.
-   Never assume per-VPS API credentials remain valid after a migration.
+   subscription path and token when valid. Update dual-origin DNS
+   (`<NODE_DOMAIN>` pure-`AAAA` and `v4.<NODE_DOMAIN>` pure-`A`), origin
+   certificates, node definitions, `nftables` rules, usage API credentials, and
+   the expected server IP together. Never assume per-VPS API credentials remain
+   valid after a migration.
 5. Fetch the original subscription URL and verify that it serves the new nodes,
    filename/title, and matching VPS usage. Record the old deployment as retired
    in task notes and provide current access metadata. Existing clients can
@@ -100,17 +146,91 @@ that snapshot. The observed installer supported `XUI_NONINTERACTIVE=1`,
 `XUI_DB_TYPE=sqlite`, `XUI_SSL_MODE=ip`, and domain mode with
 `XUI_SSL_MODE=domain` plus `XUI_DOMAIN=<NODE_DOMAIN>`. It also supported
 `XUI_PANEL_PORT` and `XUI_SERVER_IP`. Verify these in the downloaded script
-rather than assuming a moving branch has the same interface. If DNS and HTTP-01
-already reach the intended VPS, use domain TLS directly and choose an available
-Cloudflare-supported panel port. Otherwise, use the appropriate initial setup
-and verify TLS before treating it as complete. Confirm the actual incoming
-address before IP certificate issuance: outbound detection can report another
-NAT/routed address.
+rather than assuming a moving branch has the same interface.
+
+Move the 3x-ui management panel off public `:443` so VPS `:443` stays dedicated
+to direct `VLESS + TCP + Reality` ([domain-and-nodes.md](domain-and-nodes.md)):
+- **Preferred**: Bind the panel to `127.0.0.1` (for example `127.0.0.1:2096`)
+  and access it over an SSH local tunnel (`ssh -L`) or Cloudflare Access Zero
+  Trust.
+- **Optional Cloudflare web access**: Bind the panel to origin port `2096`
+  behind a Cloudflare Origin Rule (`443 -> 2096`), locked to Cloudflare CIDRs in
+  `nftables`.
+
+For TLS certificates, prefer a **Cloudflare Origin CA 15-year wildcard**
+certificate (`*.<NODE_DOMAIN>` and `<NODE_DOMAIN>`, zone SSL `Full (strict)`)
+for Cloudflare-only services. When any direct non-Cloudflare TLS listener is
+required (such as optional Hysteria2 or direct panel/subscription access),
+issue a Let's Encrypt wildcard via `acme.sh --dns dns_cf` (scoped
+`Zone:DNS:Edit` token) instead of fragile port-80 HTTP-01. Ensure renewal hooks
+reload every certificate consumer (`systemctl reload racknerd-subscription`,
+`systemctl restart x-ui`, and any direct TLS daemon). Confirm the actual
+incoming address before IP certificate issuance when used only for bootstrap:
+outbound detection can report another NAT/routed address.
 
 Record releases, service units, database, port, base path, certificate paths, and
 renewal commands. Installer logs can contain passwords/tokens: restrict them and
 keep secrets out of general notes. Initial result files may become stale after
 URL changes; maintain current access metadata in the task directory.
+
+### Systemd hardening, child-`xray` watchdog, and SQLite WAL
+
+Do not edit upstream `x-ui.service` or `10-xui-sandbox.conf` directly (`3x-ui`
+`3.10.2+` regenerates `10-xui-sandbox.conf` on install/update). Create a
+layered drop-in at `/etc/systemd/system/x-ui.service.d/20-x-ui-local.conf`:
+
+```ini
+[Unit]
+After=network-online.target
+Wants=network-online.target
+StartLimitIntervalSec=0
+
+[Service]
+LimitNOFILE=1048576
+LimitNPROC=65535
+Restart=always
+RestartSec=3s
+OOMScoreAdjust=-500
+Environment="GOMEMLIMIT=500MiB"
+Environment="GOGC=80"
+```
+
+Calibrate `GOMEMLIMIT` carefully: `x-ui` spawns child `xray-linux-amd64`, which
+**inherits** `GOMEMLIMIT`, giving two Go runtimes that soft limit alongside
+`racknerd-subscription` (`128M`), kernel socket buffers, and OS overhead. Use
+`256MiB` on 512 MB RAM VPSes, `500MiB` on 1 GB RAM, and `1000MiB` on 2 GB RAM.
+On ≤1 GB VPSes, also enable **256–512 MB `zram`** (`zstd`, `vm.swappiness=10`)
+as a zero-SSD-wear OOM airbag. Reload systemd and verify `/proc/<PID>/limits`
+and `/proc/<PID>/oom_score_adj` for both `x-ui` and `xray`.
+
+Because a child `xray` crash can leave the parent `x-ui` process running (so
+systemd `Restart=always` never triggers), add a lightweight **60-second
+watchdog timer** verifying both an active `xray-linux-amd64` child PID (note:
+`x-ui` launches it with a relative `bin/xray-linux-amd64` command line, so
+match `xray-linux-amd64` rather than an absolute path) and listening proxy
+ports (`:443` and configured origin ports), restarting `x-ui` on failure.
+
+For `/etc/x-ui/x-ui.db` (SQLite):
+- Enable persistent WAL mode once:
+  `sqlite3 /etc/x-ui/x-ui.db "PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL;"`
+- Remember that `busy_timeout` is **per-connection** (it does not persist in the
+  database file). Pass `-cmd '.timeout 5000'` (or `PRAGMA busy_timeout=5000;`)
+  on every CLI backup or inspection session.
+- Schedule nightly online backups with integrity verification rather than raw
+  `cp` on a live WAL database. On minimal Ubuntu hosts where the `sqlite3` CLI
+  package is absent, use Python's standard-library `sqlite3` `.backup()` API:
+
+  ```bash
+  # With sqlite3 CLI:
+  sqlite3 -cmd '.timeout 5000' /etc/x-ui/x-ui.db ".backup '/var/backups/x-ui/x-ui.db'"
+  sqlite3 '/var/backups/x-ui/x-ui.db' "PRAGMA integrity_check;"
+
+  # Zero-dependency fallback with Python stdlib sqlite3:
+  python3 -c 'import sqlite3; s=sqlite3.connect("file:/etc/x-ui/x-ui.db?mode=ro",uri=True,timeout=10); d=sqlite3.connect("/var/backups/x-ui/x-ui.db"); s.backup(d); s.close(); assert d.execute("PRAGMA integrity_check;").fetchall()==[("ok",)]; d.close()'
+  ```
+
+- Prefer the 3x-ui HTTP API below over direct SQL edits to avoid lock contention
+  or table drift.
 
 For a session-authenticated API, GET the login page, retain cookies, read the
 CSRF meta token, and POST credentials with matching Origin/Referer. Refresh the

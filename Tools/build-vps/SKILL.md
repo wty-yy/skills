@@ -1,6 +1,6 @@
 ---
 name: build-vps
-description: Bootstrap a user-owned VPS with key-only SSH, 3x-ui, optional Cloudflare domain proxying (pure-AAAA IPv6 origin), unified 5-tier VLESS Reality + Cloudflare VMess/VLESS nodes, and Clash Verge subscriptions with RackNerd bandwidth usage. Use for this provisioning workflow or its maintenance, not unrelated server administration.
+description: Bootstrap a user-owned VPS with key-only SSH, nftables, RAM-tiered BBR kernel tuning, hardened 3x-ui, dual-origin Cloudflare proxying (pure-AAAA + v4 fallback) with Port-443 Origin Rules, unified Port-443 VLESS Reality + CF VMess/XHTTP tiered hybrid Clash/Mihomo profiles (split DNS, sniffer, proxy-only QUIC reject), and hardened dual-stack RackNerd usage subscriptions. Use for this provisioning workflow or its maintenance, not unrelated server administration.
 ---
 
 # Build VPS
@@ -20,7 +20,9 @@ domain availability, and intended Clash Verge/Mihomo version.
 - Use `~/.ssh` for SSH identity files, known hosts, and SSH configuration only.
 - Keep this skill free of deployment-specific addresses, domains, credentials,
   UUIDs, and subscription tokens. Use placeholders such as `<SERVER_IPV4>`,
-  `<NODE_DOMAIN>`, and `<SSH_ALIAS>` in reusable instructions.
+  `<SERVER_IPV6>`, `<NODE_DOMAIN>`, `v4.<NODE_DOMAIN>`, `<SSH_ALIAS>`,
+  `<WS_PATH>`, `<XHTTP_PATH>`, and `<SUBSCRIPTION_TOKEN>` in reusable
+  instructions.
 - Record actual actions, backups, versions, effective settings, and verification
   outside the skill. Distinguish completed work from instructions only.
 - Preserve existing identities, services, and clients. Do not regenerate working
@@ -28,7 +30,7 @@ domain availability, and intended Clash Verge/Mihomo version.
 
 ## Six-stage workflow
 
-### 1. Request IPv6 when applicable
+### 1. Request and harden IPv6 when applicable
 
 Confirm whether the provider is RackNerd unless already known. If IPv6 is already
 allocated, inspect that VPS's Network tab and guest configuration; skip the
@@ -50,21 +52,30 @@ Thank you!
 Let the user submit unless they explicitly request submission on their behalf.
 A ticket request is not an assigned or configured address. Record the provider's
 reply and network parameters before applying network changes. Other providers
-require their own process. For an assigned address that needs guest configuration,
-read [references/ipv6.md](references/ipv6.md); allocation alone does not prove
+require their own process. For assigned addresses, follow
+[references/ipv6.md](references/ipv6.md) for Netplan setup, cloud-init overwrite
+lock, `accept-ra` verification, `net.ipv6.ip_nonlocal_bind=1`, neighbor cache +
+NDP keepalive timer, and ICMPv6/MSS clamping; allocation alone does not prove
 IPv6 connectivity.
 
-### 2. Establish key-only SSH
+### 2. Establish key-only SSH, NTP, and `nftables`
 
 Read [references/ssh-and-panel.md](references/ssh-and-panel.md). Generate the
-requested local identity, deploy only its public key, and configure the host
-alias. Test a fresh key-only connection before disabling passwords. Preserve a
-recovery connection, back up the configuration, inspect effective settings, and
-reload SSH. A reused multiplexed session does not prove that key login works.
-For an IP replacement, follow the migration section in the same reference;
-preserve existing subscription URLs when the hostname and service continue.
+requested local Ed25519 identity, deploy only its public key, and configure the
+host alias. Test a fresh key-only connection before disabling passwords. Preserve
+a recovery connection, back up the configuration, add SSH keepalive/anti-scan
+hardening (`ClientAliveInterval 30`, `UseDNS no`, `MaxStartups 10:30:60`),
+inspect effective settings, and reload SSH. A reused multiplexed session does not
+prove that key login works.
 
-### 3. Install 3x-ui
+Verify NTP sync (`timedatectl` / `chrony`, required by VMess AEAD) and deploy
+`nftables` allowing ICMPv6 NDP/PTB, SYN `rt mtu` MSS clamping, rate-limited SSH,
+global TCP `:443` for direct Reality, and Cloudflare-CIDR-locked origin ports
+(`8443`, `2053`, `2087`, optional `2096`). For an IP replacement, follow the
+migration section in the same reference; preserve existing subscription URLs
+when the hostname and service continue.
+
+### 3. Install and harden 3x-ui
 
 Use the official installer and current upstream documentation. For Debian/Ubuntu:
 
@@ -76,94 +87,135 @@ Inspect this official script before executing the exact downloaded snapshot:
 
 `https://raw.githubusercontent.com/MHSanaei/3x-ui/master/install.sh`
 
-Record its digest and resolved release. Prefer SQLite for a small single-server
-setup, random credentials and paths, trusted HTTPS, and automatic renewal.
-An initial IP certificate is an option when supported; use a matching hostname
-certificate after domain migration. If the owned hostname already points to this
-VPS and HTTP-01 reaches it, install with domain TLS directly. Keep installer logs
-and credentials restricted.
-Verify autostart, HTTPS, and authenticated login with normal session/CSRF handling.
-Implementation details are in the SSH/panel reference.
+Record its digest and resolved release. Prefer SQLite (`journal_mode=WAL`,
+per-connection `busy_timeout`, nightly online `.backup` + `integrity_check`),
+random credentials and paths, and trusted HTTPS. Move the management panel off
+public `:443` to `127.0.0.1` + SSH tunnel / Cloudflare Access Zero Trust (or
+origin `:2096` behind a Cloudflare Origin Rule and `nftables` CF CIDR allowlist)
+so VPS `:443` stays dedicated to direct Reality.
 
-### 4. Bind an optional Cloudflare domain
+Apply the upgrade-safe `/etc/systemd/system/x-ui.service.d/20-x-ui-local.conf`
+(`LimitNOFILE=1048576`, `Restart=always`, `RestartSec=3s`,
+`StartLimitIntervalSec=0`, `OOMScoreAdjust=-500`, RAM-calibrated `GOMEMLIMIT`
+accounting for inherited child `xray` + `zram` on ≤1 GB VPSes) and the 60s
+child-`xray` watchdog in [references/ssh-and-panel.md](references/ssh-and-panel.md).
+Keep installer logs and credentials restricted, and verify autostart, HTTPS, and
+authenticated login with normal session/CSRF handling.
+
+### 4. Bind an optional Cloudflare domain (dual-origin + Port-443 Origin Rules)
 
 Ask whether the user owns a domain unless already established. If not, skip
-Cloudflare and leave the domain-dependent tiers pending (direct VLESS Reality
-tiers can still be deployed if requested and the client core supports them).
+Cloudflare and leave domain-dependent tiers pending (direct VLESS Reality on
+`:443` can still be deployed if requested and the client core supports it).
 
-Have the user onboard an owned domain if necessary. Inspect existing DNS records
-before creating or changing them. When the VPS has verified public IPv6 and all
-proxy listeners bind dual-stack (`*:port`), prefer a proxied **pure `AAAA`
-(IPv6-only) origin record** for `<NODE_DOMAIN>` so Cloudflare Asian edges fetch
-the origin over IPv6 while clients still dial Cloudflare IPv4 edges. Keep an `A`
-record on any separate subscription hostname whose HTTPS service listens on
-IPv4-only (`0.0.0.0`). Obtain the full hostname or URL from the user when not
-yet known.
+Have the user onboard an owned domain if necessary and inspect existing DNS
+records before changing them. When the VPS has verified public IPv6 and all
+listeners bind dual-stack (`*:port` / `::` with `IPV6_V6ONLY=0`):
+
+- Configure `<NODE_DOMAIN>` as a proxied **pure `AAAA`** origin record, and add
+  a separate proxied **pure `A`** record on `v4.<NODE_DOMAIN>` as an anti-SPOF
+  IPv4-origin fallback (never mix `A` and `AAAA` on `<NODE_DOMAIN>`).
+- Use **Cloudflare Free Origin Rules** so every Cloudflare client tier and
+  subscription endpoint dials **Edge `:443`**: `/<WS_PATH>` → `:8443`,
+  `/<XHTTP_PATH>` → `:2053`, `/sub/` → `:2087`, and optional panel → `:2096`.
+- Default to a **Cloudflare Origin CA 15-year wildcard** certificate
+  (`*.<NODE_DOMAIN>` + `<NODE_DOMAIN>`, zone SSL `Full (strict)`) for
+  Cloudflare-only TLS. Use **`acme.sh --dns dns_cf`** + unified reload hook
+  (`systemctl reload racknerd-subscription` + `x-ui` restart) when direct non-CF
+  TLS (such as optional Hysteria2) is needed; retire fragile port-80 HTTP-01.
+- Apply the Cloudflare Free Zone baseline (disable Bot Fight Mode, BIC, Rocket
+  Loader; enable WebSockets, HTTP/2, HTTP/2-to-Origin, TLS 1.3, plus HTTP/3 and
+  gRPC on `:443`).
 
 Read [references/domain-and-nodes.md](references/domain-and-nodes.md). Validate
-public DNS, Cloudflare responses, a supported origin port, and a matching origin
-certificate. A saved orange-cloud DNS record alone does not prove connectivity.
+public DNS, Cloudflare responses, Origin Rules, and origin certificate matching.
+A saved orange-cloud DNS record alone does not prove connectivity.
 
 ### 5. Review the node plan
 
 | Option | Intended use | Essential parameters |
 | --- | --- | --- |
-| VLESS + TCP + Reality | Direct dual-stack tiers (IPv6 + IPv4) | Shared port (e.g. `24443`), `xtls-rprx-vision`, `minClientVer: "1.8.0"`, client `support-x25519mlkem768: true` |
-| VMess + WS + TLS | Default Cloudflare-proxied tiers | AEAD, `alterId: 0`, `alpn: [http/1.1]`, separate UUID and WS path |
-| VLESS + XHTTP + TLS | Optional Cloudflare upgrade candidate | H2, `packet-encoding: xudp`, `packet-up` initially, separate UUID and path |
+| VLESS + TCP + Reality | Direct dual-stack tiers (VPS `:443`; legacy `:24443` migration only) | Shared `:443`, `xtls-rprx-vision`, `minClientVer: "1.8.0"`, client `support-x25519mlkem768: true`, `packet-encoding: xudp`, verified `<20ms` MLKEM768 `dest` |
+| VMess + WS + TLS | Default Cloudflare-proxied tiers (Edge `:443` → origin `:8443`) | AEAD, `alterId: 0`, `alpn: [http/1.1]`, 0-RTT `max-early-data: 2048` (`Sec-WebSocket-Protocol`), server `heartbeatPeriod: 30`, wildcard/dual `Host` |
+| VLESS + XHTTP + TLS | Cloudflare upgrade tier (Edge `:443` → origin `:2053`) | `alpn: [h2]`, `packet-encoding: xudp`, server `mode: "auto"`, client `mode: packet-up`, XMUX `max-connections: "2-4"` (no `max-concurrency`), `x-padding-bytes: "100-1000"`, `sc-min-posts-interval-ms: 30`, wildcard/dual `Host` |
+| Hysteria2 (optional) | Additive high-loss (5–20%) UDP rescue tier | Dual-stack UDP + `nftables` port hopping, 16 MB UDP buffers, Let's Encrypt DNS-01 cert, conservative Brutal cap; always keep TCP/CF fallback |
 
-Cloudflare-proxied nodes share `<NODE_DOMAIN>` over distinct supported HTTPS
-ports, while direct Reality listens dual-stack on a single shared non-Cloudflare
-port (`24443`) for all users on the VPS. Check the actual client core version
-(Reality with `support-x25519mlkem768: true` requires Mihomo v1.19+ / recent
-Clash Verge Rev, FlClash, or Shadowrocket); documented protocol support is not
-an end-to-end test.
+Check the actual client core version (Reality with
+`support-x25519mlkem768: true`, XHTTP XMUX, and `AND` rules require Mihomo
+`v1.19+` / recent Clash Verge Rev, FlClash, or Shadowrocket); documented
+protocol support is not an end-to-end test.
 
 If the user requests review first, stop before creating listeners. Otherwise,
-continue within the authorized scope using the node reference and
-[assets/clash-nodes.yaml.template](assets/clash-nodes.yaml.template).
-Honor the requested protocol, node names, count, and default selection. By
-default, enable VPS TCP `BBR + fq`, set top-level `ipv6: true` and
-`tcp-concurrent: true` in the generated Clash/Mihomo profile, and wrap each
-logical node/user in a hidden **5-tier `url-test` group** (`tolerance: 150`)
-while keeping a single visible entry per node/user in `PROXY`, per
-[references/domain-and-nodes.md](references/domain-and-nodes.md):
+continue within the authorized scope using
+[references/domain-and-nodes.md](references/domain-and-nodes.md) and
+[assets/clash-nodes.yaml.template](assets/clash-nodes.yaml.template):
 
-1. IPv6 direct (`VLESS-Reality` → `<SERVER_IPV6>:24443`, `ip-version: ipv6`)
-2. IPv4 direct (`VLESS-Reality` → `<SERVER_IPV4>:24443`, `ip-version: ipv4`)
-3. CF primary optimized (`VMess-WS` / `VLESS-XHTTP` → `cloudflare.182682.xyz`, `ip-version: ipv4`)
-4. CF backup optimized (`cf.090227.xyz`, `ip-version: ipv4`)
-5. CF origin domain (`<NODE_DOMAIN>`, `ip-version: ipv4`, pure-`AAAA` origin when IPv6 is enabled)
+- **VPS kernel & Xray runtime**: Persist `tcp_bbr` (keep mainline BBRv1; avoid
+  BBRv3 on >2% loss links) + `fq` and deploy RAM-tiered
+  `/etc/sysctl.d/99-proxy-tuning.conf` (BDP TCP/UDP buffers,
+  `tcp_slow_start_after_idle=0`, `tcp_mtu_probing=1`, `tcp_notsent_lowat=131072`,
+  `tcp_retries2=8`, `ip_nonlocal_bind=1`, conntrack/FD limits). Configure Xray
+  `sockopt` (`tcpUserTimeout: 15000`, `tcpNoDelay`, keepalives), fast US Anycast
+  `dns.servers` + cache, `policy` (`handshake: 4`, `bufferSize: 128–256`),
+  standardized `sniffing` (`routeOnly: false`), trimmed access logs, and
+  expanded Google/AI `ForceIPv4` overrides ahead of per-user IPv6 egress rules.
+- **Tiered Hybrid Clash/Mihomo profile**: Emit `ipv6: true`,
+  `tcp-concurrent: true`, `unified-delay: true`, `keep-alive-idle: 30`,
+  `keep-alive-interval: 15`, `geodata-mode: true`, `geo-auto-update: true`,
+  Clash-Verge-safe split `dns:` (`fake-ip`, `arc`, `respect-rules: true`,
+  `prefer-h3: false`, `#DIRECT`/`#PROXY` DoH, domestic DoH
+  `proxy-server-nameserver`, `fake-ip-filter`), and `sniffer:` (omitting `tun:`,
+  `dns.listen:`, and `profile.store-selected`). Keep one visible entry per
+  logical node/user in `PROXY`, backed by a **Tiered Hybrid** hierarchy where
+  every proxy dials `:443`:
+  - Hidden `VPS-Direct-Auto` (`url-test`, `interval: 60`, `timeout: 4500`,
+    `tolerance: 40`, `max-failed-times: 2`, `expected-status: 204`, `lazy: true`):
+    IPv6 Direct (`ip-version: ipv6`) + IPv4 Direct (`ip-version: ipv4`).
+  - Hidden `*-CF` (`url-test`, `interval: 90`, `timeout: 5000`, `tolerance: 50`,
+    `max-failed-times: 2`, `expected-status: 204`, `lazy: true`): primary/backup
+    optimized CF edges (or self-owned ISP-measured `opt-v4`/`opt-v6` pools),
+    `<NODE_DOMAIN>` pure-`AAAA`, and `v4.<NODE_DOMAIN>` pure-`A` fallback.
+  - Logical node group (`fallback`, `interval: 60`, `timeout: 5000`,
+    `max-failed-times: 2`, `expected-status: 204`, `lazy: true`):
+    `[VPS-Direct-Auto, *-CF]` (`4500`/`5000` ms accommodates `unified-delay`'s
+    two sequential HTTPS probes over trans-Pacific links).
 
-For multiple dedicated IPv6 exits, configure every allocated address using the
-IPv6 reference, share one `24443` Reality inbound with per-user UUIDs/emails,
-and follow the node reference's per-user IPv6 routing, IPv4 fallback, and
-Google/Gemini geolocation override plan.
+For multiple dedicated IPv6 exits, configure every allocated address using
+[references/ipv6.md](references/ipv6.md), share one `:443` Reality inbound with
+per-user UUIDs/emails, and follow the per-user IPv6 routing, IPv4 fallback, and
+Google/AI `ForceIPv4` override plan in
+[references/domain-and-nodes.md](references/domain-and-nodes.md).
 
-### 6. Deploy nodes, subscription downloads, and official traffic usage
+### 6. Deploy nodes, hardened dual-stack subscription, and split routing
 
-Back up the panel database with SQLite's online backup API. Inspect existing
-inbounds and ports. Use supported panel APIs, preserve unrelated listeners,
-reuse matching managed inbounds, and reject conflicting identities or ports.
-Inspect the generated runtime configuration after applying changes.
+Back up `/etc/x-ui/x-ui.db` via SQLite's online `.backup` API + `integrity_check`
+before changes. Inspect existing inbounds and ports, use supported panel APIs,
+preserve unrelated listeners, reuse matching managed inbounds, and inspect the
+generated Xray runtime configuration after applying changes.
 
 Read [references/subscription-and-usage.md](references/subscription-and-usage.md)
-for API credentials, subscription deployment, response headers, caching, and
-certificate reloads. The bundled service and systemd template are reusable
-implementation resources. API credentials must never enter the client profile.
-When expiry display is requested, use the reference's optional `expires_at`
-setting with a verified source and renewal-update procedure.
+for API credentials, the hardened dual-stack (`::` with `IPV6_V6ONLY=0`)
+`subscription_server.py` (off-thread TLS pool, async background SWR usage
+refresher, `SIGHUP`/mtime zero-downtime cert reload, HTTP/1.1 keep-alive + gzip,
+`Type=notify` watchdog, unprivileged `racknerd-sub`/`tls-cert`, served via CF
+Origin Rule `:443 -> :2087`), `mihomo -t`-gated profile publishing, and 5-minute
+health/drift probes. API credentials must never enter the client profile. When
+expiry display is requested, use the optional `expires_at` setting with a
+verified source and renewal-update procedure.
 
 Generate a complete profile with a selection group and explicit routing. When
 automatic regional split routing is requested, merge
 [assets/clash-rules.yaml](assets/clash-rules.yaml) following
-[references/automatic-rules.md](references/automatic-rules.md). A final `MATCH`
-rule alone is not regional split routing.
+[references/automatic-rules.md](references/automatic-rules.md) (including
+`.mrs` binary rule-sets, top `#DIRECT` domestic DNS IP & NTP bypasses, and
+proxy-only UDP/443 QUIC rejection). A final `MATCH` rule alone is not regional
+split routing.
 
 Apply the selected routing policy to both the generation workflow and the actual
 server-served profile. Updating only this skill's templates does not update an
 existing subscription. Fetch the public subscription URL after deployment and
-assert that its `rule-providers` and ordered `rules` match the intended policy.
+assert that its `dns`, `sniffer`, `rule-providers`, and ordered `rules` match
+the intended policy.
 
 Derive names from the actual server address:
 
@@ -177,31 +229,36 @@ the downloaded filename or imported profile name.
 
 ## Completion evidence
 
-- Fresh SSH key login succeeds, password login is rejected, and the alias uses
-  the intended server and identity.
-- TCP `BBR + fq` is persisted and active on the VPS network interface (not still
-  `pfifo_fast`).
-- Panel and subscription services run and autostart. Renewal reload commands
-  cover every service consuming the certificates.
-- The downloaded profile passes `mihomo -t` with `ipv6: true` and
-  `tcp-concurrent: true`. Select and test each retained tier in an isolated
-  local core, confirming the actual outbound IPv4 and per-user IPv6 addresses.
-  For Reality tiers, verify `flow: xtls-rprx-vision` in active Xray config,
-  `minClientVer: "1.8.0"`, client `support-x25519mlkem768: true`, and dual-stack
-  port reachability (`24443` over both IPv4 and IPv6). For Cloudflare-proxied
-  tiers, verify optimized domains resolve to IPv4 Cloudflare Anycast edges
-  supporting every configured HTTPS port, `ip-version: ipv4` prevents unintended
-  IPv6 edge dialing, and (when pure-`AAAA` origin is configured) origin logs
-  confirm Cloudflare IPv6 upstream connections.
-  Isolate diagnostic DNS when the system resolver returns another core's Fake-IP
-  addresses. Do not change the user's active proxy/TUN settings just to test.
-- Verify GET/HEAD, filename/title, usage headers, wrong-token rejection, and
-  absence of provider credentials from subscription responses.
-- If rule providers are enabled, check formats, initial downloads, refresh
-  settings, and representative routing decisions. Wait for provider readiness
-  before testing the full routing profile; a responding controller is insufficient.
+- Fresh SSH key login succeeds, password login is rejected, NTP clock sync is
+  active, and `nftables` enforces ICMPv6 NDP/PTB, SYN `rt mtu` MSS clamping,
+  global `:443` Reality, and Cloudflare-CIDR-locked origin ports.
+- RAM-tiered `/etc/sysctl.d/99-proxy-tuning.conf`, `/etc/modules-load.d/bbr.conf`,
+  and active `BBR + fq` (not `pfifo_fast`) are persisted and verified; IPv6
+  cloud-init lock, `ip_nonlocal_bind=1`, and NDP keepalive timer are in place.
+- `x-ui.service.d/20-x-ui-local.conf` (`LimitNOFILE=1048576`, calibrated `GOMEMLIMIT`,
+  `OOMScoreAdjust=-500`), 60s child-`xray` watchdog, SQLite WAL + online backup,
+  and hardened `racknerd-subscription.service` (`Type=notify`, dual-stack,
+  `racknerd-sub`) run and autostart. Origin CA or DNS-01 reload hooks cover
+  every certificate consumer (`systemctl reload racknerd-subscription` + `x-ui`).
+- The downloaded profile passes `mihomo -t` with `ipv6: true`,
+  `tcp-concurrent: true`, `unified-delay: true`, split `dns:`, `sniffer:`, and
+  Tiered Hybrid failover on `:443`. Select and test each retained tier in an
+  isolated local core, confirming outbound IPv4, per-user IPv6, and Google/AI
+  `ForceIPv4` exits. Verify Reality (`:443`, `xtls-rprx-vision`,
+  `minClientVer: "1.8.0"`, `support-x25519mlkem768: true`, `xudp`), CF Origin
+  Rules `:443 -> 8443/2053/2087`, WS 0-RTT Early Data, XHTTP `mode: "auto"` +
+  XMUX, pure-`AAAA` `<NODE_DOMAIN>` IPv6 origin logs, and `v4.<NODE_DOMAIN>`
+  IPv4-origin fallback. Isolate diagnostic DNS (using domestic encrypted DoH for
+  `proxy-server-nameserver`) when the system resolver returns another core's
+  Fake-IP addresses; do not change the user's active proxy/TUN settings to test.
+- Verify GET/HEAD (with gzip + keep-alive), filename/title, usage headers,
+  wrong-token 404 rejection, and absence of provider credentials from
+  subscription responses.
+- If rule providers are enabled, verify `.mrs` downloads/mirrors, proxy-only
+  UDP/443 QUIC rejection, domestic/foreign DNS split, and representative routing
+  decisions after provider readiness.
 - Stop task-only diagnostic processes. Report final URLs, paths, usage semantics,
   and untested scope. Do not claim speed or UDP validation from a TCP-only check.
 
-After changing the bundled subscription service, run its tests and the
-skill-creator package validator.
+After changing the bundled subscription service or skill resources, run its unit
+tests and the skill-creator package validator.

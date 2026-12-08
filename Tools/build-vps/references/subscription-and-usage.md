@@ -43,58 +43,145 @@ attempting to solve a challenge through unsupported automation.
 ## Bundled implementation
 
 Resources:
-- `scripts/subscription_server.py`: standard-library HTTPS server and usage CLI.
-- `assets/subscription-settings.json.template`: configuration to populate outside
-  this skill, including the expected server address and strong random token.
-- `assets/racknerd-subscription.service`: adaptable systemd unit.
+- `scripts/subscription_server.py`: zero-dependency standard-library HTTPS server
+  and usage CLI with dual-stack `::` (`IPV6_V6ONLY=0`, automatic IPv4 fallback),
+  off-thread TLS handshakes in a bounded `ThreadPoolExecutor(max_workers=64)`
+  (`request_queue_size=128`, 5s TLS handshake timeout -> 15s HTTP timeout),
+  async background stale-while-revalidate (SWR) usage refresh (`150s` default +
+  exponential backoff + non-fatal startup), HTTP/1.1 Keep-Alive (5s idle,
+  `TCP_NODELAY`, `Connection: close` on 404/503 or >50% active worker load),
+  mtime-cached raw + pre-gzipped YAML with last-known-good fallback, `SIGHUP` +
+  60s mtime zero-downtime certificate/settings reload, graceful `SIGTERM` drain,
+  and stdlib `AF_UNIX` systemd `READY=1`/`WATCHDOG=1` notifications.
+- `assets/subscription-settings.json.template`: backward-compatible settings
+  template (`usage_refresh_interval` and `update_interval_hours` are optional
+  and default to `150` and `1`).
+- `assets/racknerd-subscription.service`: hardened `Type=notify` systemd unit
+  with `WatchdogSec=60s`, `Restart=always`, `User=racknerd-sub`,
+  `Group=racknerd-sub`, `SupplementaryGroups=tls-cert`,
+  `ExecReload=/bin/kill -HUP $MAINPID`, `MemoryMax=128M`, `CPUQuota=50%`,
+  `LimitNOFILE=4096`, and `python3 -B -u`.
+
+Create the unprivileged account and shared TLS reader group before installing:
+
+```bash
+groupadd --system tls-cert 2>/dev/null || true
+useradd --system --no-create-home --shell /usr/sbin/nologin --user-group -G tls-cert racknerd-sub 2>/dev/null || true
+usermod -aG tls-cert racknerd-sub
+install -d -m 0755 -o root -g root /usr/local/lib/racknerd-subscription
+install -d -m 0700 -o racknerd-sub -g racknerd-sub /etc/racknerd-subscription
+install -d -m 0750 -o root -g tls-cert /etc/tls-certs /etc/tls-certs/racknerd-sub
+```
 
 Install populated operational files at these paths, or adapt the unit and
 environment variables consistently:
 
-| File | Destination | Mode |
-| --- | --- | --- |
-| Python program | `/usr/local/lib/racknerd-subscription/subscription_server.py` | 644 |
-| Populated settings | `/etc/racknerd-subscription/settings.json` | 600 |
-| API key/hash JSON | `/etc/racknerd-subscription/api.json` | 600 |
-| Complete client YAML | `/etc/racknerd-subscription/clash.yaml` | 600 |
-| Service unit | `/etc/systemd/system/racknerd-subscription.service` | 644 |
+| File | Destination | Owner | Mode |
+| --- | --- | --- | --- |
+| Python program | `/usr/local/lib/racknerd-subscription/subscription_server.py` | `root:root` | `755` |
+| Populated settings | `/etc/racknerd-subscription/settings.json` | `racknerd-sub:racknerd-sub` | `600` |
+| API key/hash JSON | `/etc/racknerd-subscription/api.json` | `racknerd-sub:racknerd-sub` | `600` |
+| Complete client YAML | `/etc/racknerd-subscription/clash.yaml` | `racknerd-sub:racknerd-sub` | `600` |
+| Staged TLS certificate chain | `/etc/tls-certs/racknerd-sub/fullchain.pem` | `root:tls-cert` | `644` |
+| Staged TLS private key | `/etc/tls-certs/racknerd-sub/privkey.pem` | `root:tls-cert` | `640` |
+| Service unit | `/etc/systemd/system/racknerd-subscription.service` | `root:root` | `644` |
 
-Use mode `700` for the configuration directory. The API JSON has exactly `key`
-and `hash` fields. Generate at least 128 bits of randomness for the subscription
-token and keep its URL private. Use the actual domain certificate/key paths.
-An empty `listen_host` uses the wildcard listener; choose a loopback hostname
-instead when placing a local reverse proxy in front.
+Keep `/usr/local/lib/racknerd-subscription` mode `755` so `racknerd-sub` can
+traverse it, and keep `/etc/racknerd-subscription` mode `700` owned by
+`racknerd-sub:racknerd-sub` (do not add systemd `ConfigurationDirectory=`,
+which leaves root ownership). When `acme.sh` or `3x-ui` stores certificates
+under `0700` `/root` (for example, `/root/cert/<NODE_DOMAIN>/`), unprivileged
+`racknerd-sub` (`SupplementaryGroups=tls-cert`) cannot traverse `/root` — stage
+validated copies into `/etc/tls-certs/racknerd-sub/` (`0750 root:tls-cert`,
+`0644`/`0640`) inside `/usr/local/sbin/deploy-tls-certs.sh` and point
+`settings.json` to those staged paths while leaving `x-ui`'s own paths intact.
+The API JSON has exactly `key` and `hash` fields. Generate at least 128 bits of
+URL-safe randomness (`>= 16` chars, no placeholders or slashes) for `token` and
+keep its URL private. An empty `listen_host` binds dual-stack (`::` with
+`IPV6_V6ONLY=0`, falling back to `0.0.0.0` only if kernel IPv6 is unavailable),
+serving both `<NODE_DOMAIN>` (pure `AAAA`) and `v4.<NODE_DOMAIN>` (pure `A`)
+origin traffic on `:2087`.
 
-The bundled unit runs as root to read root-only API/certificate files, restricts
-filesystem writes to its state directory, and drops capabilities. Its suggested
-subscription port is above the privileged-port range. Adapt permissions if using
-a dedicated account; do not make API credentials or private keys world-readable.
+After placement, run `systemctl daemon-reload`, `systemctl enable --now racknerd-subscription`,
+and verify `systemctl status racknerd-subscription` reports `active (running)`
+with `ss -tlnp | grep 2087` showing dual-stack `*:2087` / `[::]:2087`.
 
-After placement, daemon-reload, enable/start, and inspect the service. Ensure
-the certificate renewal reload command restarts both the panel and subscription
-service. A running Python SSL context otherwise retains its old certificate.
-
-Query official counters from inside the VPS:
+Query official counters from inside the VPS (using unique temp files + `fsync`,
+safe alongside the running daemon):
 
 ```bash
-python3 /usr/local/lib/racknerd-subscription/subscription_server.py --usage
+sudo -u racknerd-sub python3 -B /usr/local/lib/racknerd-subscription/subscription_server.py --usage
 ```
 
-The script also accepts `RACKNERD_SUB_CONFIG` and `RACKNERD_SUB_DATA` directory
+The script accepts `RACKNERD_SUB_CONFIG` and `RACKNERD_SUB_DATA` directory
 overrides. Those paths contain task-specific data, not skill resources.
+
+## Unified Port 443 routing and origin lockdown
+
+Client subscriptions dial standard HTTPS port `443` through Cloudflare rather
+than exposing non-443 ports to campus/corporate firewalls:
+
+- **Primary URL (pure-`AAAA` IPv6 origin)**:
+  `https://<NODE_DOMAIN>/sub/<SUBSCRIPTION_TOKEN>/clash.yaml`
+- **IPv4-origin fallback URL (pure-`A`)**:
+  `https://v4.<NODE_DOMAIN>/sub/<SUBSCRIPTION_TOKEN>/clash.yaml`
+
+Configure a Cloudflare Free **Origin Rule** (`Rules -> Origin Rules`):
+- Match: `URI Path` starts with `/sub/` on `<NODE_DOMAIN>` or `v4.<NODE_DOMAIN>`.
+- Action: Override destination port to `2087`.
+
+Lock VPS port `2087` in `nftables` strictly to Cloudflare's published IPv4 and
+IPv6 CIDR sets (see [ssh-and-panel.md](ssh-and-panel.md)). Legacy direct
+`https://<NODE_DOMAIN>:2087/sub/<SUBSCRIPTION_TOKEN>/clash.yaml` URLs only apply
+during migration before Origin Rules and `nftables` lockdown are active.
+
+## TLS certificates and zero-downtime reload
+
+Choose the certificate strategy matching the deployment's exposure:
+
+- **Default (100% Cloudflare-proxied HTTPS on `:443 -> :8443/:2053/:2087`)**:
+  Issue a free **15-year Cloudflare Origin CA wildcard** covering `*.<NODE_DOMAIN>`
+  and `<NODE_DOMAIN>` under SSL/TLS `Full (strict)`. Install to
+  `/etc/tls-certs/racknerd-sub/{fullchain,privkey}.pem` (`0644`/`0640 root:tls-cert`).
+  This eliminates 60-day ACME renewal risk and port-80 exposure. (Note: Origin CA
+  certs are trusted only by Cloudflare edges, not direct non-CF HTTPS clients.)
+- **Standard alternative (direct non-CF HTTPS / optional Hysteria2)**:
+  Issue a wildcard certificate via `acme.sh --dns dns_cf` using a Cloudflare API
+  token scoped strictly to `Zone:DNS:Edit` for the single zone (retiring fragile
+  port-80 standalone HTTP-01). Point only the node domain's `acme.sh`
+  `--install-cert --reloadcmd` (do not alter unrelated co-hosted app certs) at a
+  single atomic deploy hook (`/usr/local/sbin/deploy-tls-certs.sh`) that:
+  1. Validates cert/key match (`openssl x509 -noout -pubkey` vs `openssl pkey -pubout`)
+     and checks remaining validity (`> 30d`).
+  2. Stages copies atomically from root-only paths (such as `/root/cert/<NODE_DOMAIN>/`)
+     via temp file + `mv -f` into `/etc/tls-certs/racknerd-sub/` (`0750 root:tls-cert`,
+     `0644` cert / `0640` key) so `racknerd-sub` never needs `/root` traversal.
+  3. Runs zero-downtime `systemctl reload racknerd-subscription` (`SIGHUP`). Even
+     if a 3x-ui upgrade overwrites `Le_ReloadCmd`, `subscription_server.py` also
+     auto-reloads changed cert/key files within 60 seconds (deferring cleanly if
+     files are mid-write).
+  4. Schedules `systemd-run --on-active=1s systemctl restart x-ui` (and reloads
+     any optional `hysteria-server` consumer).
+  5. Verifies the live TLS certificate serial on every listening HTTPS port
+     matches `/etc/tls-certs/racknerd-sub/fullchain.pem`.
 
 ## Download semantics
 
-The token-protected endpoint is:
-
-```text
-https://<NODE_DOMAIN>:<SUBSCRIPTION_PORT>/sub/<SUBSCRIPTION_TOKEN>/clash.yaml
-```
-
-Every authorized download obtains official usage, with a short 15-second cache
-for repeated GET/HEAD requests. Provider outages can use a same-month result up
-to one hour old, marked stale with its check timestamp. Never reuse a previous
-month's result after reset; return 503 if no usable counters exist.
+Every authorized download serves official usage without blocking on the
+upstream API during normal warm operation:
+- A background refresher polls RackNerd every `usage_refresh_interval` (`150s`
+  default, aligned to RackNerd's ~5-minute meter) and persists `usage.json`
+  atomically (`tempfile` + `0600` + `fsync` + `os.replace`).
+- Provider outages trigger exponential backoff with jitter (`15s` -> `300s`)
+  while continuing to serve same-month cached usage up to one hour old, marked
+  `stale` with `Warning: 110`. Startup is non-fatal if the provider API is
+  temporarily down.
+- Never reuse a previous month's result after UTC month rollover; return `503`
+  with `Connection: close` if no usable same-month counters exist.
+- Always return HTTP `200` (not `304`) with `no-store` cache headers so Clash
+  Verge Rev reliably refreshes `Subscription-Userinfo` and Cloudflare never
+  caches private credentials. Negotiate `Content-Encoding: gzip` + `Vary: Accept-Encoding`
+  from pre-compressed in-memory bytes when clients advertise gzip support.
 
 Send these response headers:
 
@@ -106,6 +193,7 @@ Profile-Update-Interval: 1
 Cache-Control: private, no-store, no-cache, max-age=0
 CDN-Cache-Control: no-store
 Cloudflare-CDN-Cache-Control: no-store
+Vary: Accept-Encoding
 ```
 
 RackNerd exposes combined usage, so `download` carries the combined total and
@@ -146,9 +234,10 @@ client timezone and do not describe it as an exact shutdown time.
 
 Official usage continues to refresh through the API; a manually configured
 expiry does not. After renewal, recheck the billing date, update the operational
-settings and its local source, restart the subscription service, fetch GET/HEAD,
-and refresh the client subscription. State this maintenance requirement at
-delivery. Do not schedule future checks unless requested.
+settings and its local source, run `systemctl reload racknerd-subscription`
+(`SIGHUP`, zero downtime), fetch GET/HEAD, and refresh the client subscription.
+State this maintenance requirement at delivery. Do not schedule future checks
+unless requested.
 
 ## Imported profile names
 
@@ -156,17 +245,101 @@ Use the filename exactly as shown without surrounding quotes or escape
 characters. Already imported profile names may require manual renaming or
 re-importing even after the response header is corrected.
 
+## Operational resilience: publishing, backups, and drift monitoring
+
+### Atomic gated profile publishing (`publish-profile.sh`)
+
+Never write directly to `/etc/racknerd-subscription/clash.yaml` with redirection
+or `scp`. Although `subscription_server.py` retains the last-known-good YAML in
+memory if a read hits a zero-byte file, deploy every update via an atomic gated
+helper (`/usr/local/sbin/publish-profile.sh <candidate.yaml>`):
+
+1. Verify YAML syntax, non-empty `proxies`/`proxy-groups`/`rules`, and zero
+   leakage of `api.json` secrets (`key`/`hash`).
+2. Run `mihomo -t -f <candidate.yaml>` when `mihomo` is installed locally.
+3. Back up the current live file to `/etc/racknerd-subscription/clash.yaml.prev`
+   (`0600 racknerd-sub:racknerd-sub`).
+4. Write a sibling temp file (`0600 racknerd-sub:racknerd-sub`), `fsync`, and
+   atomically `mv -f` onto `/etc/racknerd-subscription/clash.yaml`.
+5. Self-probe local `GET` and `HEAD`; if status != `200` or body mismatch,
+   immediately restore `.prev` atomically and exit non-zero.
+
+### Nightly SQLite online backup and config snapshot
+
+Run a daily `systemd.timer` writing to `/var/backups/vps-control/` (`0700 root:root`,
+14-day rolling retention). Use `sqlite3` CLI when installed, or Python's stdlib
+`sqlite3` online `.backup()` API on minimal Ubuntu/Debian hosts lacking the
+`sqlite3` package:
+
+```bash
+STAMP=$(date -u +%Y%m%dT%H%M%SZ)
+DST="/var/backups/vps-control/${STAMP}"
+install -d -m 0700 "$DST"
+if command -v sqlite3 >/dev/null 2>&1; then
+  sqlite3 -cmd '.timeout 5000' /etc/x-ui/x-ui.db ".backup '${DST}/x-ui.db'"
+  sqlite3 "${DST}/x-ui.db" "PRAGMA integrity_check;" | grep -qx ok
+else
+  python3 -B -c "
+import os, sqlite3, sys
+dst = sys.argv[1]
+src = sqlite3.connect('file:/etc/x-ui/x-ui.db?mode=ro', uri=True, timeout=5.0)
+out = sqlite3.connect(dst)
+try:
+    src.backup(out)
+finally:
+    out.close(); src.close()
+os.chmod(dst, 0o600)
+chk = sqlite3.connect(dst)
+rows = chk.execute('PRAGMA integrity_check;').fetchall()
+chk.close()
+assert rows == [('ok',)], f'integrity_check failed: {rows}'
+" "${DST}/x-ui.db"
+fi
+cp -a /etc/racknerd-subscription /usr/local/x-ui/bin/config.json /etc/netplan /etc/sysctl.d "$DST/"
+find /var/backups/vps-control -mindepth 1 -maxdepth 1 -type d -mtime +14 -exec rm -rf {} +
+```
+
+### 5-minute self-health and drift detection timer
+
+Run a lightweight `systemd.timer` (`OnUnitActiveSec=5min`, bounded self-healing
+only — never auto-edit Netplan, firewall rules, or `x-ui.db`):
+
+- **Kernel & IPv6**: Assert `net.ipv4.tcp_congestion_control == bbr` and active
+  root qdisc is `fq` (auto-run `tc qdisc replace dev <PRIMARY_IFACE> root fq` if
+  reverted). Verify all assigned global IPv6 addresses are present (non-tentative)
+  and pass outbound IPv6 check.
+- **Listeners & TLS**: Verify `x-ui`, child `xray`, and `racknerd-subscription`
+  listen dual-stack on expected ports (`443`, `8443`, `2053`, `2087`). Probe each
+  TLS listener locally to compare live served certificate serial against
+  `/etc/tls-certs/racknerd-sub/fullchain.pem` (auto-running `systemctl reload racknerd-subscription`
+  on mismatch) and alert if `notAfter < 14 days`.
+- **Xray & Profile drift**: Check `/usr/local/x-ui/bin/config.json` invariants
+  (`flow: xtls-rprx-vision`, `minClientVer: "1.8.0"`, client `enable: true`,
+  per-user IPv6 outbound rules) and `/etc/racknerd-subscription/clash.yaml`
+  validity.
+- **Usage & Billing guard**: Inspect `/var/lib/racknerd-subscription/usage.json`
+  and `settings.json`; alert when `usage.json` age exceeds 30 minutes, monthly
+  usage crosses `80%` / `95%`, or `expires_at` is within 14 days.
+
 ## Verify before delivery
 
-Test populated GET and HEAD requests with normal TLS validation. Check:
+Test populated GET and HEAD requests over Cloudflare Edge `:443` (and local
+loopback/dual-stack `:2087`) with normal TLS validation. Check:
 - YAML parses, contains only intended nodes, and passes the intended Mihomo core.
-- Wrong tokens return 404 without calling the provider API.
-- API keys/hashes do not occur in response bodies, headers, or subscription URLs.
-- Counters match the target VPS and units; CDN responses are not stale cache hits.
+- Wrong tokens return `404` with `Connection: close` without calling the provider API.
+- API keys/hashes do not occur in response bodies, headers, logs, or subscription URLs.
+- Counters match the target VPS and units; CDN responses are not stale cache hits;
+  `Accept-Encoding: gzip` returns compressed YAML with `Vary: Accept-Encoding`
+  over HTTP/1.1 Keep-Alive.
 - Filename/title contain the complete server address and no quotes/backslashes.
 - If expiry is configured, GET/HEAD contain the verified `expire` timestamp and
   it renders as the intended calendar date; report any UI verification limits.
-- Renewal reloads every certificate consumer and services are enabled/running.
+- `ss -tlnp` confirms dual-stack listening on `:2087`; `systemctl status` confirms
+  `racknerd-sub` least-privilege user and `Type=notify` active state;
+  `systemctl reload racknerd-subscription` (`SIGHUP`) reloads cert/settings with
+  zero downtime.
+- Origin Rules route `/sub/` on `:443 -> :2087` for both `<NODE_DOMAIN>` and
+  `v4.<NODE_DOMAIN>`, and `nftables` restricts `:2087` to Cloudflare CIDRs.
 
 Run the bundled behavior tests without contacting a real provider:
 
@@ -178,3 +351,5 @@ Sources:
 - https://www.racknerd.com/ctrl-control-panel
 - https://blog.racknerd.com/racknerd-launches-ctrl-a-proprietary-platform-built-for-the-ai-era/
 - https://github.com/clash-verge-rev/clash-verge-rev/blob/dev/src-tauri/src/config/prfitem.rs
+- https://developers.cloudflare.com/rules/origin-rules/
+- https://developers.cloudflare.com/ssl/origin-configuration/origin-ca/

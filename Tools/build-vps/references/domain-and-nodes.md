@@ -1,175 +1,457 @@
 # Domain proxying and nodes
 
-## Cloudflare
+## Cloudflare and unified port `443` architecture
 
 Obtain the user's full hostname. Query public DNS if the local resolver returns
 synthetic proxy addresses. Check Cloudflare response headers as well as DNS.
 
-Standard HTTPS proxy ports currently include `443`, `2053`, `2083`, `2087`,
-`2096`, and `8443`; verify the current official list. A random panel port will
-not become reachable merely by enabling the DNS proxy.
+Cloudflare proxies HTTPS traffic on `443`, `2053`, `2083`, `2087`, `2096`, and
+`8443` (verify the current official list), while **HTTP/3 (QUIC)** and **gRPC**
+are supported at Cloudflare's edge **exclusively on port `443`**. Placing proxy
+transports on non-443 client ports also fails on strict campus/corporate
+firewalls and excludes port-443-only optimized edge pools.
 
-An adaptable allocation, subject to existing listeners:
+Use the **unified port `443` layout** so every client tier dials `:443` without
+adding an extra reverse-proxy daemon on small (`512 MB`–`1 GB`) VPSes:
 
-| Service | Port | Proxied by Cloudflare |
-| --- | --- | --- |
-| Management panel | `443` | Yes (HTTPS) |
-| VMess WS | `8443` | Yes (HTTPS) |
-| VLESS XHTTP (optional) | `2053` | Yes (HTTPS) |
-| Subscription | `2087` | Yes (HTTPS) |
-| VLESS Reality Direct (shared) | `24443` | No (direct dual-stack TCP) |
+- **VPS `:443` (dual-stack TCP `*:443`)**: Dedicated to direct
+  `VLESS + TCP + Reality + xtls-rprx-vision` (migrating off legacy `:24443`,
+  preserving zero-copy Vision splicing; direct scanners hitting `<SERVER_IPV4>:443`
+  see the verified Reality `dest` target rather than the management panel).
+- **Cloudflare Edge `:443` → VPS origin ports via Cloudflare Free Origin Rules**:
+  Cloudflare's Free plan includes up to **10 Origin Rules** supporting
+  **Destination Port override**. Clients connect to Cloudflare edge on `:443`
+  for every proxied service, and Cloudflare rewrites the origin destination port
+  by path:
 
-Use a certificate matching `<NODE_DOMAIN>`. Full (strict) validates origin
-identity; an address-only certificate is not a hostname certificate. Preserve
-strict origin validation instead of silently changing zone-wide SSL settings.
+| Service | Client dial port | VPS origin port | Proxied by Cloudflare | Origin routing / exposure |
+| --- | --- | --- | --- | --- |
+| VLESS Reality Direct (shared) | `443` | `443` | No (direct dual-stack TCP) | Public dual-stack TCP (legacy `:24443` migration only) |
+| VMess WS (or HTTPUpgrade) | `443` (CF edge) | `8443` | Yes (HTTPS) | CF Origin Rule `/<WS_PATH>` → `:8443`; `nftables` CF CIDRs only |
+| VLESS XHTTP (optional) | `443` (CF edge) | `2053` | Yes (HTTPS) | CF Origin Rule `/<XHTTP_PATH>` → `:2053`; `nftables` CF CIDRs only |
+| Subscription (`subscription_server.py`) | `443` (CF edge) | `2087` | Yes (HTTPS) | CF Origin Rule `/sub/` → `:2087` (dual-stack `::`); `nftables` CF CIDRs only |
+| 3x-ui Management Panel | SSH tunnel / CF Access | `127.0.0.1` (or `2096`) | Optional | Moved **off** public `:443`; use SSH tunnel, Cloudflare Access, or Origin Rule `/<PANEL_PATH>` → `:2096` |
 
-### Pure IPv6 (`AAAA`-only) Cloudflare origin
+Lock origin-only ports (`8443`, `2053`, `2087`, and optional `2096`) in
+`nftables` strictly to Cloudflare's published IPv4/IPv6 CIDR sets (see
+[ssh-and-panel.md](ssh-and-panel.md)) so internet scanners cannot probe origin
+TLS certificates directly.
 
-When the VPS has verified public IPv6 and all Cloudflare-proxied Xray listeners
-bind dual-stack (`*:<port>`), configure `<NODE_DOMAIN>` in Cloudflare DNS with
-a proxied **`AAAA` record only** (delete the `A` record for `<NODE_DOMAIN>`):
+**Optional Nginx `stream` (`ssl_preread`) alternative (`≥1–2 GB` RAM only):**
+If a deployment explicitly requires single-binary TLS termination plus a local
+decoy website on `:443`, terminate `stream` SNI routing on `*:443` (`<REALITY_SNI>`
+→ local Reality with `proxy_protocol`; `<NODE_DOMAIN>` and `v4.<NODE_DOMAIN>` →
+local Nginx HTTPS → Unix Domain Sockets for Xray/subscription/panel). Ensure
+Nginx disables buffering (`proxy_buffering off; proxy_request_buffering off;`),
+sets `proxy_read_timeout 3600s`, and forwards
+`proxy_set_header Sec-WebSocket-Protocol $http_sec_websocket_protocol;`.
 
-- **Client → Cloudflare edge**: Unchanged; clients without local IPv6 still
-  connect to Cloudflare's IPv4 Anycast edges via `ip-version: ipv4` on the CF
-  tiers.
-- **Cloudflare edge → VPS origin**: Shifts exclusively onto IPv6, which often
-  avoids congested trans-Pacific IPv4 peering and origin-side IPv4 rate/DDoS
-  scrubbing bursts that otherwise trigger Cloudflare `520` / origin TLS
-  `i/o timeout` errors.
-- **Prerequisites & caveats**:
-  - Confirm external IPv6 reachability to every proxied Xray port (`8443`,
-    `2053`, `2083`, `443`, etc.) before removing the `A` record.
-  - Keep an `A` record on any separate subscription hostname (for example, a
-    legacy subscription URL) whose HTTPS server listens only on `0.0.0.0`, or
-    bind the subscription server dual-stack (`::` + `0.0.0.0`).
-  - Confirm `acme.sh --standalone` binds dual-stack (`TCP4` + `TCP6`) on port
-    `80` so HTTP-01 certificate renewals succeed over IPv6 origin too.
-  - After switching to pure `AAAA`, verify in VPS Xray logs or `ss -tn` that
-    incoming Cloudflare origin connections arrive from Cloudflare IPv6 ranges
-    (such as `[2400:cb00:...]`).
+### Dual-origin anti-SPOF (`<NODE_DOMAIN>` pure `AAAA` + `v4.<NODE_DOMAIN>` pure `A`)
 
-HTTP-01 can work through Cloudflare if challenge requests reach the standalone
-origin listener on port `80`. Check challenge routing and redirects before
-retrying issuance. Account for occupied ports. Do not force renewals just to test
-the schedule. Renewal must reload every service using the certificate.
+When the VPS has verified public IPv6 and all Cloudflare-proxied listeners bind
+dual-stack (`*:<port>` / `::` with `IPV6_V6ONLY=0`), configure two separate
+proxied DNS hostnames:
 
-Diagnose layers independently: 521 can indicate no usable origin listener; 526
-can indicate origin certificate validation failure. A working panel is not proof
+1. **`<NODE_DOMAIN>` — proxied pure `AAAA` only** (delete any `A` record on
+   `<NODE_DOMAIN>`): Shifts Cloudflare edge → VPS origin exclusively onto IPv6,
+   which often avoids congested trans-Pacific IPv4 peering and origin-side IPv4
+   DDoS scrubbing bursts that trigger Cloudflare `520` / origin TLS `i/o timeout`
+   errors. Clients without local IPv6 still dial Cloudflare IPv4 Anycast edges
+   via `ip-version: ipv4`.
+2. **`v4.<NODE_DOMAIN>` — proxied pure `A` only**: Eliminates the pure-`AAAA`
+   correlated single point of failure where a VPS IPv6 flap or provider NDP
+   drop would simultaneously knock out Tier 1 (`IPv6-Direct`) and all CF tiers.
+   Exposed as the `-origin-v4` backup member in the hidden CF `url-test` group.
+
+**Never mix `A` and `AAAA` records on `<NODE_DOMAIN>` itself:** Cloudflare Free
+does not offer active health-checked origin failover (Load Balancing is paid)
+and unpredictably round-robins IPv4/IPv6 origin dials. Splitting `<NODE_DOMAIN>`
+(pure `AAAA`) and `v4.<NODE_DOMAIN>` (pure `A`) lets Mihomo fail over
+deterministically at zero cost.
+
+Prerequisites and verification:
+- Confirm external IPv6 reachability to every proxied origin port (`8443`,
+  `2053`, `2087`, etc.) before removing the `A` record on `<NODE_DOMAIN>`.
+- Configure Xray WS and XHTTP inbounds to leave `host` empty/wildcard (or
+  explicitly accept both `<NODE_DOMAIN>` and `v4.<NODE_DOMAIN>`); hardcoding
+  only `<NODE_DOMAIN>` causes `v4.<NODE_DOMAIN>` fallback requests to fail.
+  Wildcard `host` acceptance is safe once `nftables` restricts origin ports
+  strictly to Cloudflare CIDRs.
+- Ensure `subscription_server.py` binds dual-stack (`::` with `IPV6_V6ONLY=0`)
+  so `/sub/` works seamlessly over both `<NODE_DOMAIN>` and `v4.<NODE_DOMAIN>`.
+- Verify in VPS Xray logs or `ss -tn` that `<NODE_DOMAIN>` origin connections
+  arrive from Cloudflare IPv6 ranges (`[2400:cb00:...]`), and confirm
+  `v4.<NODE_DOMAIN>` reaches the same listeners over IPv4.
+
+### Origin TLS certificates and Cloudflare Free Zone baseline
+
+Keep Cloudflare SSL/TLS mode at **`Full (strict)`** so origin identity is
+validated end-to-end. Retire fragile port-80 HTTP-01 (`acme.sh --standalone`
+breaks silently under Cloudflare `Always Use HTTPS` redirects, IPv6 `:80`
+filtering, or occupied ports) in favor of two clean options:
+
+1. **Default (100% CF-proxied TLS + Reality-only direct tiers): Cloudflare
+   Origin CA 15-year wildcard certificate** covering `*.<NODE_DOMAIN>` and
+   `<NODE_DOMAIN>` (`SSL/TLS -> Origin Server -> Create Certificate`). Works
+   natively with `Full (strict)`, eliminates port-80 exposure and 60-day renewal
+   `526` failures, and is excluded from public Certificate Transparency logs.
+   *Tradeoff:* Origin CA is trusted **only** by Cloudflare; direct non-CF HTTPS
+   clients (browsers/curl hitting VPS IP directly, or direct Hysteria2) fail
+   certificate verification.
+2. **Standard alternative (any direct non-CF TLS / optional Hysteria2 / direct
+   panel or subscription access): Let's Encrypt wildcard via
+   `acme.sh --dns dns_cf`** using a scoped Cloudflare `Zone:DNS:Edit` API token.
+   Requires no port `80`, covers `<NODE_DOMAIN>` + `v4.<NODE_DOMAIN>`, and
+   must run a unified reload hook covering every consumer
+   (`systemctl reload racknerd-subscription`, `x-ui` restart, plus
+   `hysteria-server` if installed).
+
+**Mandatory Cloudflare Free Zone settings checklist:**
+- **Disable (prevent silent `403` / buffering / handshake breaks):**
+  - **Bot Fight Mode** (`Security -> Settings -> Bot traffic`): On Free plans
+    it runs outside WAF rules and cannot be skipped; it actively breaks
+    WebSocket/XHTTP/subscription handshakes.
+  - **Browser Integrity Check (BIC)**, **Rocket Loader**, **Auto Minify**, and
+    **Scrape Shield** on proxy hostnames.
+- **Enable:**
+  - **SSL/TLS `Full (strict)`**, **TLS 1.3**, **WebSockets**, **HTTP/2**, and
+    **HTTP/2 to Origin** (verify origin TLS advertises `alpn: ["h2", "http/1.1"]`
+    for XHTTP/Nginx; disable HTTP/2 to Origin only if an origin listener throws
+    `520` under H2 multiplexing).
+  - **HTTP/3 (with QUIC)** and **gRPC** (active on Cloudflare Edge `:443`).
+- **Nuanced Free-tier behaviors:**
+  - **TLS 1.3 `0-RTT`**: Edge-only for idempotent `GET`s; Mihomo uTLS does not
+    rely on it for proxy streams — do not expect RTT savings here (use WS
+    Early Data / XHTTP XMUX instead).
+  - **Smart Tiered Cache**: WebSockets bypass cache completely (zero benefit).
+    For uncached `DYNAMIC` XHTTP traffic, it funnels lower-tier edge requests
+    through one origin-closest upper-tier PoP (reducing origin churn or
+    occasionally adding hop RTT); A/B benchmark latency and `520`/`522` rates
+    before leaving enabled.
+  - **Free-plan hard limits**: `100 MB` max request body (`413`), `100s` origin
+    read timeout (`524`), ~`15–19s` TCP origin connect timeout (`522`).
+
+Diagnose layers independently: `520` indicates origin reset / H2-to-origin or
+header anomaly; `521` no usable origin listener; `522` origin TCP/IPv6 connect
+timeout or firewall drop; `524` origin read timeout (>100s); `525`/`526` origin
+TLS handshake or certificate validation failure. A working panel is not proof
 that a node transport works.
 
 ## Node parameters
 
-Each node needs its own UUID, path, listener, and matching client configuration.
+Each node needs its own UUID, secret path, listener, and matching client
+configuration. All Cloudflare client tiers dial **port `443`** (routed to
+origin ports via Cloudflare Origin Rules) with `skip-cert-verify: false`,
+`client-fingerprint: chrome`, and `servername` / `Host` matched to `<NODE_DOMAIN>`
+(or `v4.<NODE_DOMAIN>` on the IPv4-origin fallback tier).
 
-VMess WS TLS:
-- Client: `type: vmess`, `alterId: 0`, `cipher: auto`, `network: ws`, `tls: true`.
-- Set SNI and WS Host to the owned hostname, match the WS path, and verify TLS.
-- Use `alpn: [http/1.1]`; maintain accurate clocks and test reconnect behavior.
-- This is a compatibility option. Check release notices before upgrading a core
-  that may deprecate VMess or WS.
+### VMess + WS + TLS (default Cloudflare transport with 0-RTT Early Data)
 
-VLESS XHTTP TLS:
-- Client: `type: vless`, `network: xhttp`, `tls: true`, `packet-encoding: xudp`.
-- Start with `alpn: [h2]` and `mode: packet-up`; match host and path on both sides.
-- Use ordinary VLESS `decryption: none` on the TLS-backed server. Do not add
-  Vision flow to this setup or stack traditional mux over XHTTP multiplexing.
-- Streaming modes can require additional CDN configuration; test them separately.
+- **Client**: `type: vmess`, `port: 443`, `alterId: 0`, `cipher: auto`,
+  `udp: true`, `network: ws`, `tls: true`, `alpn: [http/1.1]`,
+  `client-fingerprint: chrome`.
+- **0-RTT Early Data (saves 1 full end-to-end RTT ~180–350ms)**:
+  ```yaml
+  ws-opts:
+    path: "/<WS_PATH>"
+    headers:
+      Host: "<NODE_DOMAIN>"
+    max-early-data: 2048
+    early-data-header-name: Sec-WebSocket-Protocol
+  ```
+  Keep `path` clean (`/<WS_PATH>`, **do not** append `?ed=2048` when using
+  `early-data-header-name`), and **never** set `max-early-data` without
+  `early-data-header-name: Sec-WebSocket-Protocol` (omitting the header causes
+  Mihomo to append base64 to the URL path and fail Xray path matching). Xray
+  server decodes `Sec-WebSocket-Protocol` automatically without path edits.
+- **Server (`wsSettings`)**: Leave `host` empty/wildcard (or accept both
+  `<NODE_DOMAIN>` and `v4.<NODE_DOMAIN>`) and set `"heartbeatPeriod": 30`
+  (30–45s) so idle SSH/IM tunnels survive Cloudflare edge idle cleanup. Maintain
+  accurate system clocks via `chrony`/`systemd-timesyncd` (VMess AEAD ±90s).
+- **Optional plain HTTPUpgrade note**: `network: httpupgrade` on Xray paired
+  with Mihomo `network: ws` + `v2ray-http-upgrade: true` and
+  `v2ray-http-upgrade-fast-open: false` eliminates WebSocket RFC 6455 masking
+  CPU overhead on Cloudflare, but does **not** save 1 RTT (see `DO NOT ENABLE`
+  below regarding `fast-open: true`).
 
-Cloudflare terminates outer TLS. Ordinary VLESS without extra Encryption has a
-different trust boundary from VMess's protocol-level payload encryption. Explain
-that tradeoff; neither newer transport nor CDN routing guarantees higher speed.
+### VLESS + XHTTP + TLS (multiplexed Cloudflare upgrade)
 
-## Unified 5-tier `url-test` architecture and BBR
+- **Server (`xhttpSettings`)**: Set `"mode": "auto"` (supports `packet-up`,
+  `stream-up`, and `stream-one` clients without server edits), leave `host`
+  empty/wildcard (or accept both `<NODE_DOMAIN>` and `v4.<NODE_DOMAIN>`), set
+  `"xPaddingBytes": "100-1000"`, and use ordinary VLESS `"decryption": "none"`
+  (never add Vision flow or stack Clash `smux`).
+- **Client (`xhttp-opts`)**: `type: vless`, `port: 443`, `network: xhttp`,
+  `tls: true`, `udp: true`, `packet-encoding: xudp`, `alpn: [h2]`,
+  `client-fingerprint: chrome`:
+  ```yaml
+  xhttp-opts:
+    host: "<NODE_DOMAIN>"
+    path: "/<XHTTP_PATH>"
+    mode: packet-up
+    x-padding-bytes: "100-1000"
+    sc-min-posts-interval-ms: 30
+    reuse-settings:
+      max-connections: "2-4"
+      h-max-request-times: "600-900"
+      h-max-reusable-secs: "1800-3000"
+      h-keep-alive-period: 30
+  ```
+  - **XMUX rule**: In Xray-core and Mihomo, `max-connections` and
+    `max-concurrency` are **mutually exclusive** — specify
+    `max-connections: "2-4"` **only** (omit `max-concurrency` or set `"0"`) to
+    spread H2 streams across 2–4 TCP flows and cut head-of-line blocking blast
+    radius. (`sc-max-each-post-bytes: 1000000` is already Mihomo's default and
+    stays well below Cloudflare's `100 MB` `413` cap.)
+- **Optional edge `:443` A/B upgrades**:
+  - **`mode: stream-up`** (`no-grpc-header: false` with Cloudflare `gRPC: ON`
+    on Edge `:443`): Cuts upload POST request count and boosts sustained upload
+    throughput; verify empirically across Origin Rules (`:443 -> :2053`) for
+    non-buffering before replacing `packet-up`. Keep **`stream-one` disabled**
+    behind Cloudflare CDN.
+  - **Additive `alpn: [h3]` tier** (QUIC/UDP `:443` Client → CF Edge, H2/TCP
+    IPv6 CF → Origin): Cuts Client → CF TCP HoL stalls on lossy Wi-Fi/5G; keep
+    strictly additive alongside `h2` because some ISPs throttle UDP `443`.
+  - **Experimental `download-settings`**: Supports asymmetric upload/download
+    splitting across distinct CF edges or Direct+CF hybrid under severe
+    directional ISP throttling (either leg failing breaks the session;
+    keep strictly additive and test on the target Mihomo binary).
 
-Enable TCP BBR with `fq` pacing on the VPS so long-RTT origin transfers do not
-collapse under `cubic + pfifo_fast`:
+Note on **VLESS + gRPC**: Officially requires Cloudflare Edge `:443`, suffers
+single-H2-connection TCP HoL blocking under loss, and is strictly superseded by
+XHTTP (`reuse-settings`) on Mihomo `v1.19+` / Xray `26.x`.
+
+Cloudflare terminates outer TLS. Ordinary VLESS without extra encryption has a
+different trust boundary from VMess's protocol-level AEAD payload encryption.
+Explain that tradeoff; neither newer transport nor CDN routing guarantees
+higher speed.
+
+## Kernel TCP/UDP tuning and Xray runtime optimization
+
+Persist `tcp_bbr` across reboots and deploy RAM-calibrated sysctls (default
+values below target **`1–2 GB` RAM** VPSes; **halve** max socket buffers to
+`8388608` on `512 MB` RAM, or **double** to `33554432` on `≥4 GB` RAM):
 
 ```bash
-cat <<'EOF' > /etc/sysctl.d/99-bbr.conf
+echo tcp_bbr > /etc/modules-load.d/bbr.conf
+modprobe tcp_bbr || true
+
+cat <<'EOF' > /etc/sysctl.d/99-proxy-tuning.conf
+# Congestion control & pacing (keep mainline BBRv1; do not use BBRv3 on >2% loss paths)
 net.core.default_qdisc = fq
 net.ipv4.tcp_congestion_control = bbr
+
+# BDP-calibrated TCP/UDP buffers (1-2 GB RAM; use 8388608 on 512 MB, 33554432 on >=4 GB)
+net.core.rmem_max = 16777216
+net.core.wmem_max = 16777216
+net.core.rmem_default = 262144
+net.core.wmem_default = 262144
+net.ipv4.tcp_rmem = 4096 131072 16777216
+net.ipv4.tcp_wmem = 4096 65536 16777216
+net.ipv4.udp_rmem_min = 16384
+net.ipv4.udp_wmem_min = 16384
+
+# Idle-burst TTFB, MLKEM768/IPv6 PMTUD safety, H2 pacing & dead-flow bounds
+net.ipv4.tcp_slow_start_after_idle = 0
+net.ipv4.tcp_mtu_probing = 1
+net.ipv4.tcp_base_mss = 1024
+net.ipv4.tcp_notsent_lowat = 131072
+net.ipv4.tcp_retries2 = 8
+net.ipv4.tcp_tw_reuse = 1
+net.ipv4.tcp_fin_timeout = 15
+net.ipv4.ip_local_port_range = 10240 65535
+net.ipv4.tcp_keepalive_time = 60
+net.ipv4.tcp_keepalive_intvl = 15
+net.ipv4.tcp_keepalive_probes = 4
+
+# Listen queues, FD ceiling & IPv6 DAD boot-race safety
+net.core.somaxconn = 4096
+net.ipv4.tcp_max_syn_backlog = 4096
+net.core.netdev_max_backlog = 8192
+net.ipv4.tcp_syncookies = 1
+fs.file-max = 2097152
+net.ipv6.ip_nonlocal_bind = 1
+net.ipv4.ip_nonlocal_bind = 1
 EOF
-modprobe tcp_bbr || true
+
 sysctl --system
 tc qdisc replace dev <PRIMARY_IFACE> root fq
 ```
 
-Setting `net.core.default_qdisc = fq` alone does not replace `pfifo_fast` on an
+If `nf_conntrack` is loaded (`lsmod | grep nf_conntrack`), also add
+`net.netfilter.nf_conntrack_max = 131072`,
+`net.netfilter.nf_conntrack_tcp_timeout_established = 3600`,
+`net.netfilter.nf_conntrack_udp_timeout = 30`, and
+`net.netfilter.nf_conntrack_udp_timeout_stream = 60`. Setting
+`net.core.default_qdisc = fq` alone does not replace `pfifo_fast` on an
 already-up interface until reboot, so apply `tc qdisc replace` immediately and
-verify with `sysctl net.core.default_qdisc net.ipv4.tcp_congestion_control`,
+verify with `sysctl net.core.default_qdisc net.ipv4.tcp_congestion_control net.ipv4.tcp_mtu_probing net.ipv4.tcp_slow_start_after_idle`,
 `lsmod | grep bbr`, and `tc qdisc show dev <PRIMARY_IFACE>`.
 
-To cover all client network environments (campus networks, CERNET2 IPv6, mobile
-5G IPv6, daytime broadband, and peak-hour ISP congestion) without exposing
-clutter in `PROXY`, set top-level `ipv6: true` and `tcp-concurrent: true` in
-the generated Clash/Mihomo profile and wrap each logical node or user in a
-single hidden `url-test` group (`hidden: true`, `lazy: true`,
-`url: https://www.gstatic.com/generate_204`, `interval: 300`, `timeout: 5000`,
-`tolerance: 150`) with **5 tiers**:
+Note on dead-socket timeouts: `tcp_retries2 = 8` bounds kernel TCP retransmission
+hangs from ~`924s` down to ~`51–102s` on `180–250ms` CN↔US RTT paths; the faster
+**15-second** proxy dead-flow cleanup comes from Xray's per-socket
+`sockopt.tcpUserTimeout: 15000` below.
 
-| Tier | Node name suffix | Transport & dial target | `ip-version` | When it wins |
-| --- | --- | --- | --- | --- |
-| 1 | `-IPv6-Direct` / `-IPv6直连` | `VLESS + TCP + Reality` → `<SERVER_IPV6>:24443` | `ipv6` | Client has working public IPv6 (e.g. CERNET2 / 5G); fails fast in background with zero latency penalty on IPv4-only networks |
-| 2 | `-IPv4-Direct` / `-IPv4直连` | `VLESS + TCP + Reality` → `<SERVER_IPV4>:24443` | `ipv4` | Direct IPv4 route is clean (campus / daytime), bypassing Cloudflare Asia-to-US origin retransmissions |
-| 3 | `-cf-opt` / `-优选` | `VMess-WS` (or `VLESS-XHTTP`) → `cloudflare.182682.xyz` | `ipv4` | Direct IPv4 is congested or blocked; routes via carrier-aware CF Anycast IPv4 + pure-`AAAA` IPv6 origin |
-| 4 | `-cf-backup` / `-备用优选` | `VMess-WS` (or `VLESS-XHTTP`) → `cf.090227.xyz` | `ipv4` | Backup carrier-aware CF Anycast IPv4 if primary optimized DNS degrades |
-| 5 | `-origin` / `-原域名` | `VMess-WS` (or `VLESS-XHTTP`) → `<NODE_DOMAIN>` | `ipv4` | Self-contained fallback independent of third-party optimized DNS |
+### Xray runtime tuning (`sockopt`, DNS, `policy`, `sniffing`, logging)
 
-Key design rules for this 5-tier group:
+Apply these runtime settings in the Xray template (via 3x-ui `panel/api/xray/update`):
 
-- **Keep `ip-version: ipv4` mandatory on tiers 3–5**: On Chinese broadband
-  networks, default Cloudflare edge `AAAA` records frequently suffer high packet
-  loss or stalls, and Mihomo dials `AAAA` whenever top-level `ipv6: true` is
-  set unless `ip-version: ipv4` locks each CF proxy to IPv4 edges. All three CF
-  tiers keep `servername` (SNI) and `Host`/`host` fixed to `<NODE_DOMAIN>`.
-- **Use `url-test` (`tolerance: 150`) over `fallback`**: `url-test` picks the
-  lowest-latency reachable tier automatically (eliminating unreachable IPv6
-  direct on IPv4-only networks or blocked IPv4 direct automatically), while
-  `tolerance: 150` suppresses flapping when latencies are close.
-- **Enable top-level `tcp-concurrent: true`**: Multi-A optimized domains rotate
-  several IPv4 Anycast addresses per DNS answer, and top-level `ipv6: true` can
-  expose broken/blackholed IPv6 on misconfigured Wi-Fi networks for `DIRECT`
-  sites. Racing TCP handshakes across resolved addresses avoids 5-second dial
-  stalls on both CF Anycast bad IPs and broken-IPv6 domestic connections.
-- **Keep `PROXY` clean**: Only expose the logical node/user names in the
-  top-level `PROXY` `select` group so every user sees one entry with automatic
-  5-tier selection. Client-side `ip-version` locks only restrict the client-to-
-  VPS/edge dial and do not interfere with server-side dedicated IPv6 egress.
+- **`sockopt` (all inbounds and Freedom outbounds)**:
+  ```json
+  "sockopt": {
+    "tcpNoDelay": true,
+    "tcpKeepAliveIdle": 60,
+    "tcpKeepAliveInterval": 15,
+    "tcpUserTimeout": 15000
+  }
+  ```
+  Keep `tcpFastOpen` disabled (see `DO NOT ENABLE`).
+  On **Cloudflare-fronted WS and XHTTP inbounds**, also add
+  `"trustedXForwardedFor": ["CF-Connecting-IP"]` inside `streamSettings.sockopt`
+  to eliminate `received "X-Forwarded-For" ... not configured` warning spam in
+  `x-ui` logs. **Warning:** Xray-core's `trustedXForwardedFor` expects trusted
+  **HTTP header names**, **not** IP CIDRs — passing CIDR strings triggers
+  `ignored potentially forged` errors; rely on `nftables` Cloudflare CIDR
+  lockdown ([ssh-and-panel.md](ssh-and-panel.md)) to ensure only Cloudflare
+  edges can reach origin ports.
+- **Fast US Anycast `dns` with cache** (prevents `20–150ms` uncached lookups or
+  `2–5s` AAAA stalls under `routing.domainStrategy: "IPOnDemand"`):
+  ```json
+  "dns": {
+    "servers": ["1.1.1.1", "8.8.8.8", "9.9.9.9"],
+    "queryStrategy": "UseIP",
+    "disableCache": false
+  }
+  ```
+- **`policy.levels["0"]`** (prevents slow-handshake FD exhaustion and low-RAM
+  OOMs; use `"bufferSize": 128`–`256` KB on `≤1 GB` RAM, `512` on `≥2 GB`;
+  never set `"bufferSize": 0` on low-RAM VPSes):
+  ```json
+  "policy": {
+    "levels": {
+      "0": {
+        "handshake": 4,
+        "connIdle": 240,
+        "uplinkOnly": 1,
+        "downlinkOnly": 1,
+        "bufferSize": 256
+      }
+    }
+  }
+  ```
+- **Standardized inbound `sniffing`** (guarantees hostname visibility for
+  per-user IPv6 egress and AI/Google `ForceIPv4` rules even if a client dials a
+  raw IP):
+  ```json
+  "sniffing": {
+    "enabled": true,
+    "destOverride": ["http", "tls", "quic"],
+    "routeOnly": false
+  }
+  ```
+- **Trimmed logging** (cuts KVM disk I/O jitter; RackNerd API provides official
+  usage metering):
+  `"log": { "loglevel": "warning", "access": "none", "dnsLog": false }`.
 
-Before deploying or refreshing a third-party optimized domain, query its `A`
-records directly over the user's ISP (bypassing active proxies) and confirm that
+## Tiered Hybrid failover and Cloudflare edge pools
+
+To cover all client networks (campus networks, CERNET2 IPv6, 5G IPv6, daytime
+broadband, and peak-hour congestion) without cluttering `PROXY`, set top-level
+`ipv6: true`, `tcp-concurrent: true`, `unified-delay: true`,
+`keep-alive-idle: 30`, and `keep-alive-interval: 15` in the Mihomo profile
+([clash-nodes.yaml.template](../assets/clash-nodes.yaml.template)). Keep a
+single visible entry per logical node/user in `PROXY` (`select`:
+`[VPS-VMess-WS, VPS-VLESS-XHTTP, DIRECT]`), backed by a **Tiered Hybrid**
+structure (`fallback` over two hidden `url-test` pools) rather than one flat
+`300s` group:
+
+1. **`VPS-Direct-Auto`** (`url-test`, `hidden: true`, `lazy: true`,
+   `interval: 60`, `timeout: 4500`, `tolerance: 40`, `max-failed-times: 2`,
+   `expected-status: 204`): selects between `VPS-IPv6-Direct` (`<SERVER_IPV6>:443`,
+   `ip-version: ipv6`) and `VPS-IPv4-Direct` (`<SERVER_IPV4>:443`,
+   `ip-version: ipv4`).
+2. **`VPS-VMess-WS-CF` / `VPS-VLESS-XHTTP-CF`** (`url-test`, `hidden: true`,
+   `lazy: true`, `interval: 90`, `timeout: 5000`, `tolerance: 50`,
+   `max-failed-times: 2`, `expected-status: 204`): selects among 4 CF `:443`
+   tiers:
+   - `-cf-opt`: primary optimized edge (`opt-v4.<NODE_DOMAIN>` or `cloudflare.182682.xyz`, `ip-version: ipv4`)
+   - `-cf-backup`: backup optimized edge (`cf.090227.xyz`, `ip-version: ipv4`)
+   - `-origin`: self-contained `<NODE_DOMAIN>` (pure-`AAAA` origin, `ip-version: ipv4`)
+   - `-origin-v4`: `v4.<NODE_DOMAIN>` (pure-`A` origin anti-SPOF fallback, `ip-version: ipv4`)
+3. **Logical `VPS-VMess-WS` / `VPS-VLESS-XHTTP`** (`fallback`, `hidden: true`,
+   `lazy: true`, `interval: 60`, `timeout: 5000`, `max-failed-times: 2`,
+   `expected-status: 204`): prefers `[VPS-Direct-Auto, VPS-*-CF]`. Direct
+   Reality stays preferred whenever healthy (avoiding CDN detours), and hard
+   drops fail over to Cloudflare within **~9–10s** (`max-failed-times: 2`).
+
+**Why `timeout: 4500` / `5000` is required with `unified-delay: true`:**
+When `unified-delay: true` is paired with an `https://` probe URL, Mihomo runs
+**two sequential requests inside a single `timeout` budget** (cold DNS/TCP/TLS +
+inner TLS + HTTP `204`, followed by the steady-state `204` measurement — roughly
+`2.1–3.7s` total wall time on healthy CN↔US paths). Setting `timeout: 2500`–`3000`
+falsely evicts healthy `220–270ms` Direct Reality and Cloudflare tiers and can
+stall empty-cache `rule-providers` bootstrap; `4500ms` (`VPS-Direct-Auto`) and
+`5000ms` (`VPS-*-CF` and outer `fallback`) absorb that 2-request HTTPS wall
+budget safely.
+
+Use `https://www.gstatic.com/generate_204` once server-side Google `ForceIPv4`
+is active (or `https://cp.cloudflare.com/generate_204` if VPS IPv6 encounters
+Google blocks).
+
+### Self-owned ISP-measured Cloudflare edge pools (`opt-v4` / `opt-v6`)
+
+Public third-party optimized domains (`cloudflare.182682.xyz`, `cf.090227.xyz`)
+are convenient defaults, but suffer crowd congestion (thousands of users sharing
+the same Anycast prefixes), ISP/ASN mismatch across Telecom/Unicom/Mobile/CERNET,
+and third-party domain availability/routing risk.
+
+- **Self-owned `opt-v4.<NODE_DOMAIN>` (recommended upgrade)**: Periodically run
+  bounded local ISP measurements (e.g., `CloudflareST` testing real download
+  throughput, loss, and latency on `:443` — never aggressive high-thread floods)
+  to pick 3–4 low-loss Cloudflare IPv4 Anycast IPs across distinct `/24`
+  prefixes/colos (confirm `/cdn-cgi/trace` `colo=` diversity with
+  `SNI=<NODE_DOMAIN>`). Publish them as **grey-cloud (unproxied) multi-`A`**
+  records on `opt-v4.<NODE_DOMAIN>`; Mihomo's `tcp-concurrent: true` races them
+  automatically while keeping third-party domains only as backup.
+- **Additive measured IPv6 edge tier (`opt-v6.<NODE_DOMAIN>`, `ip-version: ipv6`)**:
+  Keep **`ip-version: ipv4` mandatory** on `-cf-opt`, `-cf-backup`, `-origin`,
+  and `-origin-v4` because default Cloudflare `AAAA` edges frequently stall on
+  residential Chinese broadband. On CERNET2, China Mobile 5G, or Unicom IPv6
+  networks where measured CF IPv6 Anycast edges (`2606:4700::/32`,
+  `2a06:98c1::/29`) outperform IPv4, add a separate `ip-version: ipv6` proxy
+  pointing exclusively to verified grey-cloud `opt-v6.<NODE_DOMAIN>` inside
+  `VPS-*-CF` — it fails fast on IPv4-only networks and wins automatically where
+  IPv6→CF is cleaner.
+
+Before deploying or refreshing any third-party optimized domain, query its `A`
+records directly over the user's ISP (bypassing active proxies) and confirm the
 returned IPs are genuine Cloudflare Anycast edges answering `/cdn-cgi/trace` on
-every configured non-443 HTTPS port (`8443`, `2053`, `2083`, etc.) with
-`SNI=<NODE_DOMAIN>`. Reject reverse-proxy domains that only open port `443`. If
-a third-party domain becomes unreachable, replace it or rely on the
-`<NODE_DOMAIN>` fallback tier.
+port `443` (and any legacy non-443 ports still in use) with `SNI=<NODE_DOMAIN>`.
 
 ## Dedicated IPv6 exits with IPv4 fallback
 
-When requested, create one managed node per assigned IPv6 address. Honor the
-user's chosen protocol, display names, and default selection; several IPv6
-addresses do not require deploying several different protocols. Give each node
-its own UUID, transport path, available listener port, and matching client entry.
-For Cloudflare, choose supported HTTPS ports after checking panel and subscription
-listeners. Put the requested default first in the profile's selection group.
+When requested, create one managed node/client per assigned IPv6 address. Honor
+the user's chosen protocol, display names, and default selection; several IPv6
+addresses do not require deploying several different protocols or burning
+separate Cloudflare HTTPS ports. With unified Edge `:443`, share **one Xray
+inbound per protocol** (`8443` WS, `2053` XHTTP, `443` Reality) across users
+using distinct UUIDs and `email` identities routed by `user: ["<EMAIL>"]`.
 
 Configure a distinct Freedom outbound for each node, with `sendThrough` set to
-that node's assigned IPv6. Bind traffic to the intended outbound through its
-unique `inboundTag` (or authenticated client identity for a shared listener).
-Preserve existing API, private-address blocking, and other unrelated rules.
+that node's assigned IPv6 and `streamSettings.sockopt.domainStrategy: "ForceIPv6"`
+(plus the `sockopt` timeouts above). Bind traffic to the intended outbound
+through its `user: ["<EMAIL>"]` (or unique `inboundTag`). Preserve existing API,
+private-address blocking, and other unrelated rules.
 
-When all supported Cloudflare HTTPS ports are already occupied by panel,
-subscription, or other services, add new IPv6 nodes as additional clients (with
-distinct UUID and `email`) on an existing VMess/VLESS listener and route them
-by `user: ["<EMAIL>"]` ahead of or alongside per-inbound rules. On 3x-ui v3,
-observe these operational details when sharing a listener:
+On 3x-ui v3, observe these operational details when sharing a listener:
 - Use `inbounds/update/<id>` (updating `settings.clients`) rather than
   `clients/add` when the new client must share an existing `subId`, because
   `clients/add` rejects duplicate `subId` values.
 - Keep `totalGB: 0` and `enable: true` for clients sharing a provider-wide
   quota, and verify `enable` after any update; calling `clients/update` on a
-  record with a small integer `totalGB` can evaluate it in bytes and auto-disable
-  the client once usage exceeds that byte count.
+  record with a small integer `totalGB` can evaluate it in bytes and
+  auto-disable the client once usage exceeds that byte count.
 - For 3x-ui native Clash subscriptions serving multiple clients from one
   inbound, set both `remarkTemplate={{EMAIL}}` and
   `subShowIdentityOnAllLinks=true` (and align existing client emails with their
@@ -182,92 +464,136 @@ observe these operational details when sharing a listener:
 
 Use this routing order after existing safety rules:
 
-1. For each managed inbound, match destination `ip: ["::/0"]` and select its
-   dedicated IPv6 outbound.
-2. Follow that rule with the same inbound's catch-all to a shared IPv4 outbound.
+1. **AI/Google/IPv6-hostile `ForceIPv4` override** (no `inboundTag` restriction
+   so both Reality and CF inbounds match): route `geosite:google`,
+   `domain:gemini.google.com`, `domain:aistudio.google.com`,
+   `domain:googleapis.com`, `geosite:openai`, `domain:anthropic.com`,
+   `domain:claude.ai`, and any user-verified IPv6-blocked streaming domains to
+   a shared `ForceIPv4` Freedom outbound.
+2. For each managed user/inbound, match destination `ip: ["::/0"]` and select
+   its dedicated IPv6 `ForceIPv6` outbound.
+3. Follow that rule with the same user/inbound's catch-all to a shared IPv4
+   outbound.
 
-Set routing `domainStrategy: IPOnDemand` and configure built-in DNS to query both
-families, such as `queryStrategy: UseIP`. This lets a domain with AAAA records
-match the IPv6 rule before the IPv4 fallback. `IPIfNonMatch` with an unconditional
-inbound catch-all can prevent that second-pass lookup. Routing DNS resolution
-does not itself replace the outbound destination domain.
-
-On Xray 26.10.10, the dedicated IPv6 outbound was tested with
-`streamSettings.sockopt.domainStrategy: ForceIPv6` and its assigned `sendThrough`.
-Use a shared IPv4 outbound with an appropriate IPv4 resolution strategy and
-source address. Confirm field support against the installed core and validate
-the generated configuration before applying. Do not bind all destinations to
-an IPv6 source: an IPv4-only destination needs an IPv4-compatible outbound.
-
-If the client sends an IP instead of a domain, domain recovery through sniffing
-may be needed for dual-stack preference. Inspect the actual inbound's
-`destOverride` and `routeOnly` behavior; verify the generated configuration and
-traffic instead of assuming that a profile's `ipv6` switch controls server egress.
+Set routing `domainStrategy: "IPOnDemand"` paired with the fast US Anycast
+built-in DNS (`queryStrategy: "UseIP"`, `disableCache: false`) above. This lets
+a domain with `AAAA` records match the IPv6 rule before the IPv4 fallback.
+`IPIfNonMatch` with an unconditional catch-all prevents that second-pass lookup.
+Never bind all destinations to an IPv6 `sendThrough` outbound: an IPv4-only
+destination (or IPv4 fallback) requires a non-IPv6-bound outbound.
 
 For every node, test an IPv6-only HTTPS endpoint, a dual-stack endpoint, and an
-IPv4-only endpoint through the isolated client. Require the first two to report
-the assigned IPv6 and the last to report the intended shared IPv4. Also confirm
-the selected proxy chain. Document that IPv4-only sites see the shared address,
-and all nodes still share the VPS quota.
+IPv4-only endpoint through the isolated client, plus
+`https://policies.google.com/terms?hl=en` to check datacenter IPv6 geolocation.
+Require the first two to report the assigned IPv6 and the IPv4-only / override
+sites to report the intended shared IPv4. Document that IPv4-only sites see the
+shared address, and all nodes still share the VPS monthly quota.
 
-## VLESS + TCP + Reality (direct dual-stack)
+## VLESS + TCP + Reality (direct dual-stack on `:443`)
 
-Deploy one shared dual-stack `VLESS + TCP + Reality` inbound per VPS (for
-example, port `24443`, `listen: ""` so Xray binds `*:24443` on both IPv4 and
-IPv6) for tiers 1 and 2 of the 5-tier architecture. Do not proxy this port
-through Cloudflare.
+Deploy one shared dual-stack `VLESS + TCP + Reality` inbound per VPS on **port
+`443`** (`listen: ""` so Xray binds `*:443` on both IPv4 and IPv6) for
+`VPS-Direct-Auto`. Do not proxy this port through Cloudflare. *(Existing
+deployments still on `:24443` may keep `:24443` temporarily during migration,
+then cut over both server and client template together to `:443`.)*
 
 Server parameters:
-- Protocol: `vless`, `decryption: "none"`, `network: "tcp"`, `security: "reality"`.
+- Protocol: `vless`, `decryption: "none"`, `network: "tcp"`,
+  `security: "reality"`.
 - Generate the X25519 keypair with `/usr/local/x-ui/bin/xray-linux-amd64 x25519`
   and a 16-hex-character `shortId`.
-- Use a high-availability TLS 1.3 + H2 target reachable from the VPS (such as
-  `www.nvidia.com:443` or `swdist.apple.com:443`) for `target`, `dest`, and
-  `serverNames`.
+- **Verify the Reality `dest` directly from the VPS** before deploying using
+  `/usr/local/x-ui/bin/xray-linux-amd64 tls ping <host>` to compare nearby
+  high-availability candidates (for example, `www.apple.com:443` vs
+  `www.nvidia.com:443` vs `swdist.apple.com:443`): confirm `<20ms` RTT from the
+  VPS, TLS 1.3 + `h2`, native `X25519MLKEM768` support, dual-stack
+  reachability, and no WAF `403`/block to the VPS IP. Set `target`, `dest`, and
+  `serverNames` to match. When migrating a live deployment to a faster `dest`,
+  keep **both the new and old SNIs in `serverNames`** (`["<NEW_SNI>", "<OLD_SNI>"]`)
+  for zero-downtime backward compatibility while existing clients refresh their
+  subscriptions.
 - Set `flow: "xtls-rprx-vision"` for every Reality client.
 - **Set `realitySettings.minClientVer: "1.8.0"` explicitly**: On `Xray 26.7.x`,
   leaving `minClientVer` empty defaults to `26.3.27` and rejects Mihomo with
   `REALITY authentication failed` regardless of key/MLKEM settings.
 
-Client parameters (Clash Verge Rev / Mihomo v1.19+):
-- Emit two proxies per user referencing the same `port`, `uuid`, `servername`,
-  `public-key`, and `short-id`:
+Client parameters (Clash Verge Rev / Mihomo `v1.19+`):
+- Emit two proxies per user referencing the same `port: 443`, `uuid`,
+  `servername`, `public-key`, `short-id`, `flow: xtls-rprx-vision`,
+  `packet-encoding: xudp`, and `client-fingerprint: chrome`:
   - IPv6 direct: `server: "<SERVER_IPV6>"`, `ip-version: ipv6`
   - IPv4 direct: `server: "<SERVER_IPV4>"`, `ip-version: ipv4`
 - **Always set `reality-opts.support-x25519mlkem768: true`**: `Xray 26.10.10+`
   enforces post-quantum `X25519MLKEM768` on Reality handshakes, while Mihomo
   defaults `support-x25519mlkem768` to `false`. Confirm all users run modern
   Mihomo (`v1.19+`, e.g., recent Clash Verge Rev, FlClash, or Shadowrocket);
-  outdated Clash / Clash for Windows cores will fail YAML validation or Reality
-  authentication.
+  ensure `tcp_mtu_probing = 1` and IPv6 MSS clamping ([ipv6.md](ipv6.md)) are
+  active so the larger ~`1.6–1.8 KB` post-quantum `ClientHello` never hangs on
+  sub-1500 MTU links.
 
 Multi-user & 3x-ui v3 operational notes:
 - **Single shared port for all users**: Add one Reality client (`uuid` + unique
-  `email`, e.g. `rn<id>-<user>-reality`) per user on the single `24443` inbound
-  rather than allocating one port per user.
+  `email`, e.g. `rn<id>-<user>-reality`) per user on the single `:443` inbound.
 - **Keep 3x-ui v3 normalized tables in sync** when scripting SQLite updates
   instead of using the panel UI: populate `inbounds.settings.clients`,
   `clients`, `client_inbounds` (with `flow_override='xtls-rprx-vision'`), and
-  `client_traffics`. Always inspect `/usr/local/x-ui/bin/config.json` after
-  restarting `x-ui` to verify every Reality client carries
-  `"flow": "xtls-rprx-vision"`.
+  `client_traffics`. Prefer the 3x-ui HTTP API ([ssh-and-panel.md](ssh-and-panel.md)),
+  and always inspect `/usr/local/x-ui/bin/config.json` after restarting `x-ui`
+  to verify every Reality client carries `"flow": "xtls-rprx-vision"`.
 - **Preserve per-user dedicated IPv6 exits**: Include each user's Reality email
   in their Xray `user` routing rules (`ip: ["::/0"]` → user's IPv6 outbound,
   followed by catch-all → `direct`) so Reality and CF tiers share the exact
   same dedicated IPv6 egress per user.
-- **Google/Gemini IPv6 geolocation check**: Test
-  `https://policies.google.com/terms?hl=en` over the VPS IPv6 exits. If the
-  provider's IPv6 `/64` is mis-geolocated (for example, to China while IPv4 is
-  US), add a `ForceIPv4` Freedom outbound and place a domain routing rule for
-  Google/Gemini (`geosite:google`, `domain:gemini.google.com`,
-  `domain:aistudio.google.com`, `domain:googleapis.com`, etc.) *ahead* of
-  per-user IPv6 rules with no `inboundTag` restriction so both CF and Reality
-  inbounds exit via IPv4 for Google while keeping dedicated IPv6 for other
-  dual-stack sites.
 - **Blocked IPv4 VPSes**: If a VPS's IPv4 is already GFW-blocked from China,
-  keep the 5-tier structure consistent (`IPv4-Direct` times out and is
-  automatically skipped by `url-test`), while `IPv6-Direct` (when reachable)
-  and the 3 CF tiers carry traffic seamlessly.
+  keep the Tiered Hybrid structure consistent (`VPS-IPv4-Direct` fails fast and
+  is skipped by `VPS-Direct-Auto`), while `VPS-IPv6-Direct` (when reachable)
+  and the CF tiers carry traffic seamlessly.
+
+### Optional additive Hysteria2 tier (extreme `5–20%` packet-loss links)
+
+On direct cross-border paths suffering `5–20%` sustained peak-hour packet loss
+where TCP BBRv1 degrades, an **additive** dual-stack **Hysteria2** tier
+(QUIC + Brutal CC) can recover **3x–30x** throughput over TCP BBRv1:
+
+- Requires **Let's Encrypt (`acme.sh --dns dns_cf`)** TLS certificate (Cloudflare
+  Origin CA will **not** validate for direct UDP clients), the `16 MB` UDP
+  buffers in `99-proxy-tuning.conf`, and `nftables` UDP port hopping (e.g.,
+  `udp dport 30000-40000 dnat to :24444`) to mitigate per-5-tuple ISP UDP QoS.
+- Cap Brutal `up`/`down` conservatively (`50–80%` of real ISP rate) to limit
+  ISP UDP blackholing and RackNerd combined monthly quota burn from
+  retransmissions.
+- Always keep Hysteria2 **additive** with fast TCP Reality and Cloudflare
+  fallback — never as a sole transport, because Chinese ISPs and campus
+  firewalls frequently throttle or block sustained UDP.
+
+## `DO NOT ENABLE` guardrails
+
+Do **not** enable the following anti-patterns in this architecture:
+
+- **`smux` on Reality Vision, XHTTP, or CF-WS**: Breaks `xtls-rprx-vision`
+  padding/splice and stacks double multiplexing over XHTTP's native XMUX or
+  Cloudflare H2/WS.
+- **`tfo: true` / `net.ipv4.tcp_fastopen = 3` on CN↔US direct paths**: Chinese
+  ISP middleboxes frequently blackhole `SYN+data` packets, causing `1–3s` stalls
+  far worse than saving 1 RTT.
+- **Out-of-tree BBRv3 on `>2%` loss direct links**: BBRv3's `2%` loss backoff
+  (`inflight_hi`) can regress peak throughput `20–50%` under `5–15%` peak-hour
+  China↔US loss; keep mainline **BBRv1**.
+- **`v2ray-http-upgrade-fast-open: true` behind Cloudflare by default**:
+  Pipelining raw bytes before `101 Switching Protocols` frequently triggers
+  Cloudflare `400 Bad Request` / dropped payloads (treat only as an empirical
+  experimental check; use WS Early Data `2048` or XHTTP XMUX for 0-RTT).
+- **Simultaneous `max-connections` and `max-concurrency` in XHTTP `reuse-settings`**:
+  Mutually exclusive in Xray/Mihomo; set `max-connections: "2-4"` only.
+- **`client-fingerprint: randomized` or `global-client-fingerprint`**: Creates
+  inconsistent TLS handshakes; keep explicit `client-fingerprint: chrome`.
+- **`cloudflared` Tunnel / Workers / Pages for proxy data plane**: High
+  Cloudflare ToS Section 2.8 suspension risk, extra jitter, and `100k req/day`
+  Workers caps; restrict `cloudflared` / Cloudflare Access strictly to private
+  3x-ui management panel access.
+- **Mixing `A` + `AAAA` on `<NODE_DOMAIN>`**: Causes unpredictable Cloudflare
+  Free origin selection; use separate `<NODE_DOMAIN>` (pure `AAAA`) and
+  `v4.<NODE_DOMAIN>` (pure `A`).
 
 ## Test actual traffic
 
@@ -280,8 +606,9 @@ binary does not establish compatibility with the installed client.
 An existing active proxy can return Fake-IP addresses through the system
 resolver. The isolated core does not share that core's Fake-IP mapping. If node
 or destination DNS returns synthetic addresses, give the diagnostic copy its
-own DNS resolver, including `proxy-server-nameserver` for the node hostname.
-For example, after checking that the loopback port and upstream are usable:
+own DNS resolver using **domestic encrypted DoH** for `proxy-server-nameserver`
+(never `1.1.1.1`, which defeats Chinese ISP GeoDNS and Cloudflare Anycast
+steering):
 
 ```yaml
 dns:
@@ -291,27 +618,32 @@ dns:
   nameserver:
     - https://1.1.1.1/dns-query
   proxy-server-nameserver:
-    - https://1.1.1.1/dns-query
+    - https://223.5.5.5/dns-query
+    - https://1.12.12.12/dns-query
 ```
 
-This is a diagnostic override, not a change to the served profile or the user's
-system resolver. Confirm real node resolution in the diagnostic logs; do not
-silently change the transport or disable certificate verification after a generic
-TLS EOF. Preserve logs before deleting a failed test's temporary directory.
+This is a diagnostic override, not a change to the served profile's omitted
+`dns.listen` or the user's system resolver. Confirm real node resolution in the
+diagnostic logs; do not silently change the transport or disable certificate
+verification after a generic TLS EOF. Preserve logs before deleting a failed
+test's temporary directory.
 
 First prove node connectivity without rule providers when needed, using a
 temporary `MATCH,PROXY` diagnostic copy. Then test the downloaded full profile
 with its intended rules restored. When providers are enabled, follow
 [automatic-rules.md](automatic-rules.md) for readiness checks before routing
-probes. Select each node explicitly, request a small HTTPS endpoint through the
-local proxy, and confirm both the selected chain and returned server address.
-Stop the diagnostic core in a cleanup path even if an assertion fails, and
-confirm its listeners have closed. Record untested UDP applications and
-performance separately.
+probes. Select each tier explicitly (`VPS-IPv6-Direct`, `VPS-IPv4-Direct`,
+`-cf-opt`, `-cf-backup`, `-origin`, and `-origin-v4`), request a small HTTPS
+endpoint through the local proxy, and confirm both the selected chain and
+returned exit IPv4/IPv6 addresses. Stop the diagnostic core in a cleanup path
+even if an assertion fails, and confirm its listeners have closed. Record
+untested UDP applications and performance separately.
 
 Sources:
 - https://developers.cloudflare.com/fundamentals/reference/network-ports/
+- https://developers.cloudflare.com/rules/origin-rules/
 - https://developers.cloudflare.com/ssl/origin-configuration/ssl-modes/full-strict/
+- https://developers.cloudflare.com/ssl/origin-configuration/origin-ca/
 - https://developers.cloudflare.com/network/websockets/
 - https://wiki.metacubex.one/config/proxies/vmess/
 - https://wiki.metacubex.one/config/proxies/vless/

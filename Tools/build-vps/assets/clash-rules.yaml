@@ -1,3 +1,10 @@
+# Merge into clash-nodes.yaml.template for automatic regional split routing.
+# Also add these rule-set entries to dns.nameserver-policy and dns.fake-ip-filter:
+#   dns.nameserver-policy:
+#     "rule-set:private-domain": [system]
+#     "rule-set:domestic-domain": [https://223.5.5.5/dns-query#DIRECT, https://1.12.12.12/dns-query#DIRECT]
+#   dns.fake-ip-filter:
+#     - "rule-set:private-domain"
 rule-providers:
   private-domain:
     type: http
@@ -41,6 +48,10 @@ rule-providers:
     url: https://raw.githubusercontent.com/MetaCubeX/meta-rules-dat/meta/geo/geoip/cn.mrs
 
 rules:
+  - IP-CIDR,223.5.5.5/32,DIRECT,no-resolve
+  - IP-CIDR,1.12.12.12/32,DIRECT,no-resolve
+  - IP-CIDR,119.29.29.29/32,DIRECT,no-resolve
+  - DST-PORT,123,DIRECT
   - PROCESS-NAME,wechat,DIRECT
   - PROCESS-NAME,WeChat,DIRECT
   - PROCESS-NAME,WeChat.exe,DIRECT
@@ -56,6 +67,8 @@ rules:
   - RULE-SET,private-domain,DIRECT
   - RULE-SET,private-address,DIRECT,no-resolve
   - RULE-SET,domestic-domain,DIRECT
+  - AND,((NETWORK,UDP),(DST-PORT,443),(RULE-SET,foreign-domain)),REJECT
   - RULE-SET,foreign-domain,PROXY
   - RULE-SET,domestic-address,DIRECT
+  - AND,((NETWORK,UDP),(DST-PORT,443)),REJECT
   - MATCH,PROXY
