@@ -2,7 +2,7 @@
 
 ## 安装
 
-在实际使用 AI 工具的系统用户下安装。Node.js 至少 22.15.0，需要 npm 和 git；不要在 VPS 的 root 账号采集另一台电脑的数据。
+在实际使用 AI 工具的系统用户下安装。Node.js 至少 22.22.0，需要 npm 和 git；不要在 VPS 的 root 账号采集另一台电脑的数据。
 
 先确定用户归属并询问设备展示名称，从管理员取得该用户的 `<user-id>-agent.env`，不要把整个 `users.json` 交给其他用户。Hub URL 和密钥复用已有服务端配置；新建 Hub 时另外询问 Hub/token 名称，不与设备名称混为一项。
 
@@ -50,6 +50,8 @@ systemctl --user start token-usage-agent
 
 如果需要退出登录后继续运行，检查 `loginctl show-user "$USER" -p Linger`，按本次任务需要启用该用户的 linger。服务使用 `Restart=always`，因为官方 agent 在 SIGTERM/SIGHUP 后正常退出，`on-failure` 不会重新启动它。
 
+生成的用户级 systemd 单元默认写入温和的后台资源限制：`Nice=15`、`IOSchedulingClass=idle`、`IOWeight=10`、`CPUQuota=25%`、`MemoryHigh=512M`，且刻意**不设置**硬上限 `MemoryMax=`——因为 Tokscale 扫描大量历史日志时峰值常驻内存会短暂超过 `512M`，硬限制会触发 OOM 杀死采集器，而 `MemoryHigh` 仅做温和限速与回收。升级后的上游已复用 `source-message-cache-v2`（含 Antigravity CLI/IDE）并单次 `--window` 读取全周期，保持 `TOKEN_MONITOR_INTERVAL_MS=3600000` 与 `TOKEN_MONITOR_WATCH=0` 即可大幅降低磁盘写入；超大日志集可按需设置可选环境变量 `TOKEN_MONITOR_ALL_TIME_TIMEOUT_MS`（默认 `300000`），WSL 扫描 `TOKEN_MONITOR_WSL_SCAN` 默认已关闭（`0`）。
+
 macOS/Windows 使用相同 npm 客户端与 `.env`，持续运行交给 launchd 或 Task Scheduler；生成的 systemd 单元只用于 Linux。Windows/macOS 后台配置二选一，严禁混用或无间隔循环：
 - **单常驻进程**：运行单个不带 `--once` 的 `node run.cjs`（依赖内置 `intervalMs` 定时上传）；若配置守护重启，重启退避延迟必须 `>= 60` 秒。
 - **系统定时单次任务**：由 Task Scheduler / launchd **每 1 小时触发一次** `node run.cjs --once`（Task Scheduler 设为「如果任务已在运行则请勿启动新实例」），脚本内部严禁包裹 `while` 循环或报错后 0 延迟重试。
@@ -76,7 +78,7 @@ Node.js 路径变化后重新生成单元或调整 `ExecStart` 和 `PATH`。
 | 429 `daily_upload_limit` | 服务端每日上传请求体预算已满；先排查是否有客户端漏关 `TOKEN_MONITOR_WATCH=0` 或外部脚本每几秒死循环调用 `--once`，止血后可在服务端通过 `DAILY_UPLOAD_LIMIT_BYTES` 临时放宽当日余量或等待零点重置 |
 | 设备互相覆盖 | 同一用户下的设备 ID 必须唯一 |
 | 总量翻倍 | 双采集器、WSL 重叠、复制日志或重复的账号级导出 |
-| 缺少某工具 | 默认数据目录、当前系统用户、`TOKEN_MONITOR_CLIENTS` 与自定义扫描路径 |
+| 缺少某工具 | 检查默认数据目录、当前系统用户（及 `HOME`/`XDG_*` 未被重定向到隔离目录）、`TOKEN_MONITOR_CLIENTS` 与自定义扫描路径；Antigravity CLI 读取 `~/.gemini/antigravity-cli/conversations/*.db`，Antigravity IDE 读取桌面 RPC 与 `~/.gemini/antigravity`。若辅助配置目录（如 `~/.agy2-home/.gemini/antigravity-cli/conversations`）已软链到默认目录，无需再通过 `TOKSCALE_EXTRA_DIRS` 重复添加 |
 | 缺少 `node:sqlite` | Node.js 版本或服务实际使用的可执行文件 |
 | npm 安装包来源不符 | `package.json` 的依赖应为固定的官方 GitHub 提交，不是 registry 同名包 |
 | 原生二进制版本不符 | 检查 `assets/versions.json`、生成包中的 overrides 和上游 vendor manifest |

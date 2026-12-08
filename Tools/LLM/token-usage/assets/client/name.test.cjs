@@ -38,3 +38,48 @@ test('the preload adds the configured display name only to usage uploads', () =>
   assert.match(result.stdout, /verified/);
   fs.rmSync(root, { recursive: true });
 });
+
+test('the preload forces initial cursor cache read before revision 1', (t) => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'token-cursor-guard-'));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  fs.copyFileSync(path.join(__dirname, 'run.cjs'), path.join(root, 'run.cjs'));
+  const mockPkg = path.join(root, 'node_modules/token-monitor');
+  fs.mkdirSync(path.join(mockPkg, 'src/shared/providers/cursor'), { recursive: true });
+  fs.writeFileSync(path.join(mockPkg, 'package.json'), '{"name":"token-monitor","version":"0.0.0"}\n');
+  fs.writeFileSync(path.join(mockPkg, 'src/shared/providers/cursor/usageSource.js'), `
+    module.exports = {
+      createCursorUsageSource() {
+        let rev = 0;
+        const calls = [];
+        return {
+          getSnapshot: () => ({ revision: rev }),
+          contextMatches: () => true,
+          readCache: async (ctx) => { calls.push(['readCache', ctx]); rev = 1; },
+          ensureContext: async (ctx) => { calls.push(['ensureContext', ctx]); },
+          calls
+        };
+      }
+    };
+  `);
+  const script = `
+    const assert = require('node:assert/strict');
+    const { createCursorUsageSource } = require('token-monitor/src/shared/providers/cursor/usageSource');
+    (async () => {
+      const src = createCursorUsageSource();
+      assert.equal(src.contextMatches({ day: '2026-12-08' }), false);
+      await src.ensureContext({ day: '2026-12-08' });
+      assert.equal(src.contextMatches({ day: '2026-12-08' }), true);
+      await src.ensureContext({ day: '2026-12-09' });
+      assert.deepEqual(src.calls.map(c => c[0]), ['readCache', 'ensureContext']);
+      console.log('cursor guard verified');
+    })().catch(e => { console.error(e); process.exitCode = 1; });
+  `;
+  const dotenvRoot = path.dirname(path.dirname(require.resolve('dotenv/package.json')));
+  const result = spawnSync(process.execPath, ['--require', path.join(root, 'run.cjs'), '-e', script], {
+    cwd: root,
+    env: { ...process.env, NODE_PATH: dotenvRoot },
+    encoding: 'utf8', timeout: 10000
+  });
+  assert.equal(result.status, 0, result.stderr);
+  assert.match(result.stdout, /cursor guard verified/);
+});

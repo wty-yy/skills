@@ -43,7 +43,7 @@ python3 <skill>/scripts/manage.py node --root <output>
 python3 <skill>/scripts/manage.py client --root <client-dir> --credentials <user-agent.env> --device <unique-id> --name "用户提供的设备名称" --install
 ```
 
-Node.js 要求至少 22.15.0。生成脚本不启动系统服务、不配置 DNS、不签发证书，也不上传用量；这些步骤按对应参考在实际任务的授权范围内完成。
+Node.js 要求至少 22.22.0。生成脚本不启动系统服务、不配置 DNS、不签发证书，也不上传用量；这些步骤按对应参考在实际任务的授权范围内完成。
 
 ## 验收
 

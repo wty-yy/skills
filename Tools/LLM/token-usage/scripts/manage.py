@@ -227,7 +227,9 @@ def client(args):
         ('Type', 'simple'), ('WorkingDirectory', str(root).replace('%', '%%')),
         ('Environment', quoted('PATH=' + environment_path)), ('Environment', quoted('TZ=' + args.timezone)),
         ('ExecStart', f'{quoted(node)} {quoted(root / "run.cjs")}'), ('Restart', 'always'),
-        ('RestartSec', '15'), ('TimeoutStopSec', '15'), ('UMask', '0077'), ('NoNewPrivileges', 'true')
+        ('RestartSec', '15'), ('TimeoutStopSec', '15'), ('UMask', '0077'), ('NoNewPrivileges', 'true'),
+        ('Nice', '15'), ('IOSchedulingClass', 'idle'), ('IOWeight', '10'),
+        ('CPUQuota', '25%'), ('MemoryHigh', '512M')
     ])
     unit += unit_section('Install', [('WantedBy', 'default.target')])
     write(root / f'{name}.service', unit)

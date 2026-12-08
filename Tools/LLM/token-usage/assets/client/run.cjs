@@ -19,6 +19,20 @@ if (require.main !== module) {
     }
     return originalFetch(input, options);
   };
+  try {
+    const cursorMod = require(path.join(path.dirname(require.resolve('token-monitor/package.json')), 'src/shared/providers/cursor/usageSource'));
+    if (typeof cursorMod?.createCursorUsageSource === 'function') {
+      const origCreate = cursorMod.createCursorUsageSource;
+      cursorMod.createCursorUsageSource = (...args) => {
+        const source = origCreate(...args);
+        return {
+          ...source,
+          contextMatches: (next) => source.getSnapshot().revision > 0 && source.contextMatches(next),
+          ensureContext: (next) => (source.getSnapshot().revision > 0 ? source.ensureContext(next) : source.readCache(next))
+        };
+      };
+    }
+  } catch {}
 } else {
 const root = path.dirname(require.resolve('token-monitor/package.json'));
 const prepared = spawnSync(process.execPath, [path.join(root, 'scripts/ensure-vendored-tokscale.js')], {

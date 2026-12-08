@@ -6,6 +6,7 @@ const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
 const { createApp } = require('../src/server');
+const { MAX_JSON_BODY_BYTES } = require('../vendor/token-monitor/src/shared/http');
 
 const users = [
   { id: 'user-a', name: '用户 A', token: 'test-a-01234567890123456789012345' },
@@ -83,7 +84,7 @@ test('upload budget survives restart and resets at Shanghai midnight', async (t)
 
 test('chunked uploads charge actual bytes and invalid uploads consume the budget', async (t) => {
   const http = require('node:http');
-  const { app } = await fixture(t, { dailyUploadLimitBytes: 2 * 1024 * 1024 });
+  const { app } = await fixture(t, { dailyUploadLimitBytes: MAX_JSON_BODY_BYTES * 2 });
   const body = '{invalid json}';
   const send = () => new Promise((resolve, reject) => {
     const req = http.request({ host: '127.0.0.1', port: app.server.address().port, path: '/api/ingest', method: 'POST', headers: { Authorization: `Bearer ${users[0].token}`, 'content-type': 'application/json', 'transfer-encoding': 'chunked' } }, (res) => { res.resume(); res.on('end', () => resolve(res.statusCode)); });
@@ -173,7 +174,7 @@ test('daily archive retains older rows, survives restart, and deletes only the o
 test('invalid and oversized ingest are rejected without affecting totals', async (t) => {
   const { request, app } = await fixture(t);
   assert.equal((await request('/api/ingest', users[0], {})).status, 400);
-  assert.equal((await request('/api/ingest', users[0], { deviceId: 'large', ignored: 'x'.repeat(1048577) })).status, 413);
+  assert.equal((await request('/api/ingest', users[0], { deviceId: 'large', ignored: 'x'.repeat(MAX_JSON_BODY_BYTES + 1) })).status, 413);
   assert.equal(app.hubs.get('user-a').getDevices().length, 0);
 });
 
@@ -324,7 +325,7 @@ test('chunked, invalid, aborted and rejected uploads report received bytes witho
   assert.equal(data.todayBytes, validBytes + Buffer.byteLength('{invalid}'));
   assert.equal(data.users[0].totalBytes, data.todayBytes);
   assert.equal(data.users[0].devices[0].monthBytes, validBytes);
-  await request('/api/ingest', users[0], { deviceId: 'too-big', ignored: 'x'.repeat(1048577) });
+  await request('/api/ingest', users[0], { deviceId: 'too-big', ignored: 'x'.repeat(MAX_JSON_BODY_BYTES + 1) });
   await request('/api/ingest', null, payload('unauthorized', 1));
   assert.equal((await (await request('/api/public/uploads')).json()).totalBytes, data.totalBytes);
   // Keep a request in flight so a query sees its reserved budget, then abort it.
@@ -337,7 +338,7 @@ test('chunked, invalid, aborted and rejected uploads report received bytes witho
     if (pending.todayBytes > data.todayBytes) break;
     await new Promise((resolve) => setTimeout(resolve, 10));
   }
-  assert.equal(pending.todayBytes, data.todayBytes + 1024 * 1024);
+  assert.equal(pending.todayBytes, data.todayBytes + MAX_JSON_BODY_BYTES);
   req.destroy();
   let final;
   for (let i = 0; i < 30; i++) {
