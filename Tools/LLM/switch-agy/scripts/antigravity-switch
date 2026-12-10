@@ -1,0 +1,105 @@
+#!/usr/bin/env bash
+# Managed by switch-agy
+# Switch the default Antigravity Desktop App account between agy1 (GNOME
+# Keyring) and isolated agy2..agyN profiles (file-backed OAuth tokens).
+set -euo pipefail
+
+resolve_real_home() {
+  local base="${SWITCH_AGY_REAL_HOME:-$HOME}"
+  if [[ "$base" =~ ^(.+)/\.agy[0-9]+-home$ ]]; then
+    base="${BASH_REMATCH[1]}"
+  fi
+  printf '%s\n' "$base"
+}
+
+read_kv_file() {
+  local file="$1" key="$2"
+  [[ -f "$file" ]] || return 1
+  local line k v
+  while IFS= read -r line || [[ -n "$line" ]]; do
+    [[ -z "$line" || "$line" == \#* ]] && continue
+    k="${line%%=*}"
+    v="${line#*=}"
+    if [[ "$k" == "$key" ]]; then
+      if [[ "$v" == \"*\" && "$v" == *\" && ${#v} -ge 2 ]]; then
+        v="${v:1:${#v}-2}"
+      elif [[ "$v" == \'*\' && "$v" == *\' && ${#v} -ge 2 ]]; then
+        v="${v:1:${#v}-2}"
+      fi
+      printf '%s\n' "$v"
+      return 0
+    fi
+  done < "$file"
+  return 1
+}
+
+format_account() {
+  local acct="$1" labels_file="$2" label=""
+  label="$(read_kv_file "$labels_file" "$acct" 2>/dev/null || true)"
+  if [[ -n "$label" ]]; then
+    printf '%s (%s)' "$acct" "$label"
+  else
+    printf '%s' "$acct"
+  fi
+}
+
+REAL_HOME="$(resolve_real_home)"
+CONF_DIR="$REAL_HOME/.config/antigravity"
+MODE_FILE="$CONF_DIR/desktop-account"
+LABELS_FILE="$CONF_DIR/account-labels.env"
+TOKEN_LINK="$REAL_HOME/.gemini/jetski-standalone-oauth-token"
+
+mkdir -p "$CONF_DIR"
+chmod 700 "$CONF_DIR"
+
+cmd="${1:-status}"
+case "$cmd" in
+  -h|--help)
+    echo "Usage: antigravity-switch [agy1|agy2|agy<N>|status]"
+    exit 0
+    ;;
+  status)
+    mode="agy1"
+    if [[ -f "$MODE_FILE" ]]; then
+      mode="$(tr -d '[:space:]' < "$MODE_FILE")"
+      [[ -n "$mode" ]] || mode="agy1"
+    fi
+    echo "Configured default: $(format_account "$mode" "$LABELS_FILE")"
+    if [[ -L "$TOKEN_LINK" ]]; then
+      echo "Fallback token link: $TOKEN_LINK -> $(readlink -- "$TOKEN_LINK")"
+    else
+      echo "Fallback token link: (none)"
+    fi
+    exit 0
+    ;;
+  agy1|agy|1)
+    printf 'agy1\n' > "$MODE_FILE"
+    if [[ -L "$TOKEN_LINK" ]]; then
+      rm -f -- "$TOKEN_LINK"
+    fi
+    echo "Antigravity Desktop App default account switched to: $(format_account agy1 "$LABELS_FILE") [GNOME Keyring]"
+    echo "Please fully quit and relaunch Antigravity Desktop App for it to take effect."
+    exit 0
+    ;;
+esac
+
+if [[ "$cmd" =~ ^([2-9]|[1-9][0-9]+)$ ]]; then
+  cmd="agy${cmd}"
+fi
+
+if [[ "$cmd" =~ ^agy([2-9]|[1-9][0-9]+)$ ]]; then
+  PROFILE_TOKEN="$REAL_HOME/.${cmd}-home/.gemini/antigravity-cli/antigravity-oauth-token"
+  if [[ ! -f "$PROFILE_TOKEN" ]]; then
+    echo "Error: ${cmd} token not found at $PROFILE_TOKEN. Run '${cmd}' first to sign in." >&2
+    exit 1
+  fi
+  mkdir -p "$REAL_HOME/.gemini"
+  printf '%s\n' "$cmd" > "$MODE_FILE"
+  ln -sfn -- "$PROFILE_TOKEN" "$TOKEN_LINK"
+  echo "Antigravity Desktop App default account switched to: $(format_account "$cmd" "$LABELS_FILE") [isolated token]"
+  echo "Please fully quit and relaunch Antigravity Desktop App for it to take effect."
+  exit 0
+fi
+
+echo "Usage: antigravity-switch [agy1|agy2|agy<N>|status]" >&2
+exit 1

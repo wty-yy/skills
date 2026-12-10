@@ -1,0 +1,136 @@
+#!/usr/bin/env bash
+# Managed by switch-agy
+# Launch Antigravity CLI (agy) under an isolated profile HOME while sharing
+# conversations, brain, skills, MCP config, and common developer dotfiles.
+set -euo pipefail
+
+resolve_real_home() {
+  local base="${SWITCH_AGY_REAL_HOME:-$HOME}"
+  if [[ "$base" =~ ^(.+)/\.agy[0-9]+-home$ ]]; then
+    base="${BASH_REMATCH[1]}"
+  fi
+  printf '%s\n' "$base"
+}
+
+read_kv_file() {
+  local file="$1" key="$2"
+  [[ -f "$file" ]] || return 1
+  local line k v
+  while IFS= read -r line || [[ -n "$line" ]]; do
+    [[ -z "$line" || "$line" == \#* ]] && continue
+    k="${line%%=*}"
+    v="${line#*=}"
+    if [[ "$k" == "$key" ]]; then
+      if [[ "$v" == \"*\" && "$v" == *\" && ${#v} -ge 2 ]]; then
+        v="${v:1:${#v}-2}"
+      elif [[ "$v" == \'*\' && "$v" == *\' && ${#v} -ge 2 ]]; then
+        v="${v:1:${#v}-2}"
+      fi
+      printf '%s\n' "$v"
+      return 0
+    fi
+  done < "$file"
+  return 1
+}
+
+if [[ $# -lt 1 ]]; then
+  echo "Usage: agy-profile <profile-name> [agy args...]" >&2
+  echo "Example: agy-profile agy2 --conversation=<uuid>" >&2
+  exit 2
+fi
+
+PROFILE="$1"
+shift
+
+if [[ ! "$PROFILE" =~ ^agy([2-9]|[1-9][0-9]+)$ ]]; then
+  echo "Error: invalid profile '$PROFILE' (expected agy2, agy3, ...)." >&2
+  exit 2
+fi
+
+REAL_HOME="$(resolve_real_home)"
+CONF_FILE="$REAL_HOME/.config/antigravity/switch-agy.conf"
+PROFILE_HOME="$REAL_HOME/.${PROFILE}-home"
+
+AGY_BIN=""
+if cfg_bin="$(read_kv_file "$CONF_FILE" AGY_BIN 2>/dev/null)" && [[ -n "$cfg_bin" ]]; then
+  AGY_BIN="$cfg_bin"
+elif [[ -x "$REAL_HOME/.local/bin/agy" ]]; then
+  AGY_BIN="$REAL_HOME/.local/bin/agy"
+elif cmd_bin="$(command -v agy 2>/dev/null || true)" && [[ -x "$cmd_bin" ]]; then
+  AGY_BIN="$cmd_bin"
+fi
+
+if [[ -z "$AGY_BIN" || ! -x "$AGY_BIN" ]]; then
+  echo "Error: agy binary not found or not executable (checked $CONF_FILE, $REAL_HOME/.local/bin/agy, PATH)." >&2
+  exit 1
+fi
+
+link_if_exists() {
+  local src="$1"
+  local dst="$2"
+  if [[ -e "$src" || -L "$src" ]]; then
+    if [[ ! -e "$dst" && ! -L "$dst" ]]; then
+      ln -s -- "$src" "$dst"
+    fi
+  fi
+}
+
+# Create isolated profile root directories (700 for auth isolation)
+mkdir -p \
+  "$PROFILE_HOME" \
+  "$PROFILE_HOME/.config" \
+  "$PROFILE_HOME/.local/share" \
+  "$PROFILE_HOME/.cache" \
+  "$PROFILE_HOME/.gemini/antigravity-cli" \
+  "$PROFILE_HOME/.gemini/config"
+chmod 700 "$PROFILE_HOME" "$PROFILE_HOME/.config"
+
+# Share ~/.local/bin so all profiles run and auto-update the same binary
+link_if_exists "$REAL_HOME/.local/bin" "$PROFILE_HOME/.local/bin"
+
+# Share Antigravity CLI conversations, brain, annotations, and user preferences
+link_if_exists "$REAL_HOME/.gemini/antigravity-cli/conversations" "$PROFILE_HOME/.gemini/antigravity-cli/conversations"
+link_if_exists "$REAL_HOME/.gemini/antigravity-cli/brain" "$PROFILE_HOME/.gemini/antigravity-cli/brain"
+link_if_exists "$REAL_HOME/.gemini/antigravity-cli/annotations" "$PROFILE_HOME/.gemini/antigravity-cli/annotations"
+link_if_exists "$REAL_HOME/.gemini/antigravity-cli/settings.json" "$PROFILE_HOME/.gemini/antigravity-cli/settings.json"
+
+# Share skills, global instructions, MCP config, and plugins; keep config.json isolated
+link_if_exists "$REAL_HOME/.gemini/config/skills" "$PROFILE_HOME/.gemini/config/skills"
+link_if_exists "$REAL_HOME/.gemini/config/AGENTS.md" "$PROFILE_HOME/.gemini/config/AGENTS.md"
+link_if_exists "$REAL_HOME/.gemini/config/mcp_config.json" "$PROFILE_HOME/.gemini/config/mcp_config.json"
+link_if_exists "$REAL_HOME/.gemini/config/plugins" "$PROFILE_HOME/.gemini/config/plugins"
+if [[ -f "$REAL_HOME/.gemini/config/config.json" && ! -e "$PROFILE_HOME/.gemini/config/config.json" ]]; then
+  cp -- "$REAL_HOME/.gemini/config/config.json" "$PROFILE_HOME/.gemini/config/config.json"
+  chmod 600 "$PROFILE_HOME/.gemini/config/config.json"
+fi
+
+# Share common developer tool configs under ~/.config (never share antigravity/)
+for cfg in gh git pip uv; do
+  link_if_exists "$REAL_HOME/.config/$cfg" "$PROFILE_HOME/.config/$cfg"
+done
+
+# Share common developer dotfiles and workspace directories
+for item in \
+  .ssh .gitconfig .gitignore_global .git-credentials .gnupg .netrc \
+  .bashrc .profile .zshrc .zshenv .p10k.zsh .oh-my-zsh \
+  .vimrc .vim .tmux.conf .tmux.conf.local .tmux \
+  .nvm .npm .conda .cargo .rustup .docker \
+  .Xauthority .pam_environment .xprofile \
+  .claude .codex .agents \
+  Coding Documents Downloads Desktop Datasets Programs \
+  Pictures Videos Music Public Templates dotfiles Zotero
+do
+  link_if_exists "$REAL_HOME/$item" "$PROFILE_HOME/$item"
+done
+
+# Launch agy with isolated HOME/XDG and disabled D-Bus session so it bypasses
+# GNOME Keyring (used by agy1 + Antigravity App) and stores isolated OAuth files
+# under $PROFILE_HOME/.gemini/antigravity-cli/.
+exec env \
+  SWITCH_AGY_REAL_HOME="$REAL_HOME" \
+  HOME="$PROFILE_HOME" \
+  XDG_CONFIG_HOME="$PROFILE_HOME/.config" \
+  XDG_DATA_HOME="$PROFILE_HOME/.local/share" \
+  XDG_CACHE_HOME="$PROFILE_HOME/.cache" \
+  DBUS_SESSION_BUS_ADDRESS="unix:path=$PROFILE_HOME/.no-dbus" \
+  "$AGY_BIN" "$@"

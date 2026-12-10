@@ -1,0 +1,214 @@
+#!/usr/bin/env bash
+# Managed by switch-agy
+# Launch Antigravity Desktop App with either agy1 (real session D-Bus + GNOME
+# Keyring) or an isolated agyN profile (file-backed OAuth token + filtered
+# xdg-dbus-proxy blocking org.freedesktop.secrets while preserving IME/portals).
+set -euo pipefail
+
+resolve_real_home() {
+  local base="${SWITCH_AGY_REAL_HOME:-$HOME}"
+  if [[ "$base" =~ ^(.+)/\.agy[0-9]+-home$ ]]; then
+    base="${BASH_REMATCH[1]}"
+  fi
+  printf '%s\n' "$base"
+}
+
+read_kv_file() {
+  local file="$1" key="$2"
+  [[ -f "$file" ]] || return 1
+  local line k v
+  while IFS= read -r line || [[ -n "$line" ]]; do
+    [[ -z "$line" || "$line" == \#* ]] && continue
+    k="${line%%=*}"
+    v="${line#*=}"
+    if [[ "$k" == "$key" ]]; then
+      if [[ "$v" == \"*\" && "$v" == *\" && ${#v} -ge 2 ]]; then
+        v="${v:1:${#v}-2}"
+      elif [[ "$v" == \'*\' && "$v" == *\' && ${#v} -ge 2 ]]; then
+        v="${v:1:${#v}-2}"
+      fi
+      printf '%s\n' "$v"
+      return 0
+    fi
+  done < "$file"
+  return 1
+}
+
+resolve_app_bin() {
+  local conf_file="$1" real_home="$2"
+  local candidate
+  if candidate="$(read_kv_file "$conf_file" APP_BIN 2>/dev/null)" && [[ -n "$candidate" && -x "$candidate" ]]; then
+    printf '%s\n' "$candidate"
+    return 0
+  fi
+  for candidate in \
+    "$real_home/Programs/Antigravity/antigravity" \
+    "/opt/Antigravity/antigravity" \
+    "/usr/share/antigravity/antigravity" \
+    "/usr/bin/antigravity"
+  do
+    if [[ -x "$candidate" ]]; then
+      printf '%s\n' "$candidate"
+      return 0
+    fi
+  done
+  if candidate="$(command -v antigravity 2>/dev/null || true)" && [[ -x "$candidate" ]]; then
+    printf '%s\n' "$candidate"
+    return 0
+  fi
+  return 1
+}
+
+REAL_HOME="$(resolve_real_home)"
+CONF_FILE="$REAL_HOME/.config/antigravity/switch-agy.conf"
+MODE_FILE="$REAL_HOME/.config/antigravity/desktop-account"
+TOKEN_LINK="$REAL_HOME/.gemini/jetski-standalone-oauth-token"
+RUNTIME_DIR="${XDG_RUNTIME_DIR:-/run/user/$(id -u)}"
+if [[ ! -d "$RUNTIME_DIR" ]]; then
+  RUNTIME_DIR="/tmp/switch-agy-runtime-$(id -u)"
+  mkdir -p "$RUNTIME_DIR"
+  chmod 700 "$RUNTIME_DIR"
+fi
+
+PROXY_SOCK="${RUNTIME_DIR}/antigravity-filtered-dbus.sock"
+PROXY_PID_FILE="${RUNTIME_DIR}/antigravity-filtered-dbus.pid"
+PROXY_LOCK_FILE="${RUNTIME_DIR}/antigravity-switch-agy-dbus.lock"
+
+sanitize_xdg_dir() {
+  local current="${1:-}" fallback="$2"
+  if [[ -z "$current" || "$current" == "$REAL_HOME"/.agy*-home* ]]; then
+    printf '%s\n' "$fallback"
+  else
+    printf '%s\n' "$current"
+  fi
+}
+
+CLEAN_XDG_CONFIG_HOME="$(sanitize_xdg_dir "${XDG_CONFIG_HOME:-}" "$REAL_HOME/.config")"
+CLEAN_XDG_DATA_HOME="$(sanitize_xdg_dir "${XDG_DATA_HOME:-}" "$REAL_HOME/.local/share")"
+CLEAN_XDG_CACHE_HOME="$(sanitize_xdg_dir "${XDG_CACHE_HOME:-}" "$REAL_HOME/.cache")"
+
+if [[ -S "${RUNTIME_DIR}/bus" ]]; then
+  UPSTREAM_DBUS="unix:path=${RUNTIME_DIR}/bus"
+elif [[ -n "${DBUS_SESSION_BUS_ADDRESS:-}" && "${DBUS_SESSION_BUS_ADDRESS}" != *"antigravity-filtered-dbus.sock"* && "${DBUS_SESSION_BUS_ADDRESS}" != *".no-dbus"* ]]; then
+  UPSTREAM_DBUS="$DBUS_SESSION_BUS_ADDRESS"
+else
+  UPSTREAM_DBUS="unix:path=${RUNTIME_DIR}/bus"
+fi
+
+MODE=""
+if [[ "${1:-}" == --account=* ]]; then
+  MODE="${1#--account=}"
+  shift
+elif [[ "${1:-}" == "--account" && $# -ge 2 ]]; then
+  MODE="$2"
+  shift 2
+elif [[ -f "$MODE_FILE" ]]; then
+  MODE="$(tr -d '[:space:]' < "$MODE_FILE")"
+fi
+[[ -n "$MODE" ]] || MODE="agy1"
+
+if [[ "$MODE" != "agy1" && ! "$MODE" =~ ^agy([2-9]|[1-9][0-9]+)$ ]]; then
+  echo "Error: invalid account '$MODE' (expected agy1, agy2, ...)." >&2
+  exit 2
+fi
+
+APP_BIN="$(resolve_app_bin "$CONF_FILE" "$REAL_HOME" || true)"
+if [[ -z "$APP_BIN" || ! -x "$APP_BIN" ]]; then
+  echo "Error: Antigravity Desktop binary not found. Set APP_BIN in $CONF_FILE or rerun setup_switch_agy.sh --app-bin <path>." >&2
+  exit 1
+fi
+
+ensure_dbus_proxy_locked() {
+  local proxy_bin="$1"
+
+  # Reuse an already-running xdg-dbus-proxy if alive and socket exists
+  if [[ -f "$PROXY_PID_FILE" && -S "$PROXY_SOCK" ]]; then
+    local old_pid old_comm
+    old_pid="$(tr -d '[:space:]' < "$PROXY_PID_FILE" 2>/dev/null || true)"
+    if [[ -n "$old_pid" ]] && kill -0 "$old_pid" 2>/dev/null; then
+      old_comm="$(ps -p "$old_pid" -o comm= 2>/dev/null | tr -d '[:space:]' || true)"
+      if [[ "$old_comm" == "xdg-dbus-proxy" ]]; then
+        return 0
+      fi
+    fi
+  fi
+
+  rm -f "$PROXY_SOCK"
+  nohup "$proxy_bin" "$UPSTREAM_DBUS" "$PROXY_SOCK" \
+    --filter \
+    --talk=org.freedesktop.portal.Fcitx \
+    --talk=org.fcitx.Fcitx5 \
+    --talk=org.fcitx.Fcitx-0 \
+    --talk=org.fcitx.Fcitx-1 \
+    --talk=org.fcitx.GnomeHelper \
+    --talk=org.freedesktop.portal.IBus \
+    --talk=org.freedesktop.portal.Desktop \
+    --talk=org.freedesktop.portal.Documents \
+    --talk=org.freedesktop.FileManager1 \
+    --talk=org.freedesktop.Notifications \
+    --talk=org.gtk.Notifications \
+    --talk=org.a11y.Bus \
+    --talk=org.gnome.SettingsDaemon.XSettings \
+    --talk=org.gnome.ScreenSaver \
+    9>&- >/dev/null 2>&1 &
+  echo $! > "$PROXY_PID_FILE"
+
+  for _ in $(seq 1 40); do
+    [[ -S "$PROXY_SOCK" ]] && return 0
+    sleep 0.05
+  done
+
+  echo "Error: timed out waiting for xdg-dbus-proxy socket at $PROXY_SOCK" >&2
+  return 1
+}
+
+ensure_dbus_proxy() {
+  local proxy_bin
+  proxy_bin="$(command -v xdg-dbus-proxy 2>/dev/null || true)"
+  if [[ -z "$proxy_bin" ]]; then
+    echo "Error: xdg-dbus-proxy not found. Install it first (e.g., sudo apt install xdg-dbus-proxy)." >&2
+    return 1
+  fi
+
+  if command -v flock >/dev/null 2>&1; then
+    local rc=0
+    exec 9>"$PROXY_LOCK_FILE"
+    flock -x 9
+    ensure_dbus_proxy_locked "$proxy_bin" || rc=$?
+    exec 9>&-
+    return "$rc"
+  fi
+  ensure_dbus_proxy_locked "$proxy_bin"
+}
+
+if [[ "$MODE" != "agy1" ]]; then
+  PROFILE_TOKEN="$REAL_HOME/.${MODE}-home/.gemini/antigravity-cli/antigravity-oauth-token"
+  if [[ ! -f "$PROFILE_TOKEN" ]]; then
+    echo "Error: ${MODE} token not found at $PROFILE_TOKEN. Run '${MODE}' first to sign in." >&2
+    exit 1
+  fi
+  mkdir -p "$REAL_HOME/.gemini"
+  ln -sfn -- "$PROFILE_TOKEN" "$TOKEN_LINK"
+  ensure_dbus_proxy
+  exec env \
+    SWITCH_AGY_REAL_HOME="$REAL_HOME" \
+    HOME="$REAL_HOME" \
+    XDG_CONFIG_HOME="$CLEAN_XDG_CONFIG_HOME" \
+    XDG_DATA_HOME="$CLEAN_XDG_DATA_HOME" \
+    XDG_CACHE_HOME="$CLEAN_XDG_CACHE_HOME" \
+    DBUS_SESSION_BUS_ADDRESS="unix:path=${PROXY_SOCK}" \
+    "$APP_BIN" "$@"
+else
+  # Default agy1 mode: use real session D-Bus / GNOME Keyring cleanly
+  if [[ -L "$TOKEN_LINK" ]]; then
+    rm -f -- "$TOKEN_LINK"
+  fi
+  exec env \
+    SWITCH_AGY_REAL_HOME="$REAL_HOME" \
+    HOME="$REAL_HOME" \
+    XDG_CONFIG_HOME="$CLEAN_XDG_CONFIG_HOME" \
+    XDG_DATA_HOME="$CLEAN_XDG_DATA_HOME" \
+    XDG_CACHE_HOME="$CLEAN_XDG_CACHE_HOME" \
+    DBUS_SESSION_BUS_ADDRESS="$UPSTREAM_DBUS" \
+    "$APP_BIN" "$@"
+fi

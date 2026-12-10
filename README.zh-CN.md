@@ -35,6 +35,7 @@
 - [commandcode-tools](Tools/LLM/commandcode-tools/)：查询 Command Code 用量并配置服务提供商。
 - [dsh-tools](Tools/LLM/dsh-tools/)：检查 DSH 依赖，为 Web 和 TUI 配置 API 接入。
 - [opencode-tools](Tools/LLM/opencode-tools/)：查询 OpenCode 用量和费用。
+- [switch-agy](Tools/LLM/switch-agy/)：在 Linux 桌面上配置 Antigravity CLI（`agy`/`agy2..N`）与 Desktop App 多账号隔离切换，通过独立 `HOME` 与 `xdg-dbus-proxy` 过滤 GNOME Keyring。
 - [token-usage](Tools/LLM/token-usage/)：部署和维护 Token 用量网页及采集器。
 
 ### Writing

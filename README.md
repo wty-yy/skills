@@ -35,6 +35,7 @@ Categories follow `<category>/<skill>/SKILL.md`; the installers discover them au
 - [commandcode-tools](Tools/LLM/commandcode-tools/): check Command Code usage and configure its provider.
 - [dsh-tools](Tools/LLM/dsh-tools/): check DSH prerequisites and configure API access for Web and TUI.
 - [opencode-tools](Tools/LLM/opencode-tools/): check OpenCode usage and costs.
+- [switch-agy](Tools/LLM/switch-agy/): configure multi-account Antigravity CLI (`agy`/`agy2..N`) and Desktop App switching on Linux using isolated `HOME` profiles and `xdg-dbus-proxy` Keyring filtering.
 - [token-usage](Tools/LLM/token-usage/): deploy and maintain the Token usage dashboard and collectors.
 
 ### Writing
