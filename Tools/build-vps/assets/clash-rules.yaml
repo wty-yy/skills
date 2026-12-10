@@ -1,7 +1,10 @@
 # Merge into clash-nodes.yaml.template for automatic regional split routing.
-# Also add these rule-set entries to dns.nameserver-policy and dns.fake-ip-filter:
+# Also add these rule-set entries to dns.nameserver-policy and dns.fake-ip-filter
+# (keep "+.local": [rcode://name_error] FIRST — never use "system" under Linux TUN):
 #   dns.nameserver-policy:
-#     "rule-set:private-domain": [system]
+#     "+.local": [rcode://name_error]
+#     "+.lan": [223.5.5.5#DIRECT, 119.29.29.29#DIRECT]
+#     "rule-set:private-domain": [223.5.5.5#DIRECT, 119.29.29.29#DIRECT]
 #     "rule-set:domestic-domain": [https://223.5.5.5/dns-query#DIRECT, https://1.12.12.12/dns-query#DIRECT]
 #   dns.fake-ip-filter:
 #     - "rule-set:private-domain"
@@ -52,12 +55,6 @@ rules:
   - IP-CIDR,1.12.12.12/32,DIRECT,no-resolve
   - IP-CIDR,119.29.29.29/32,DIRECT,no-resolve
   - DST-PORT,123,DIRECT
-  - PROCESS-NAME,wechat,DIRECT
-  - PROCESS-NAME,WeChat,DIRECT
-  - PROCESS-NAME,WeChat.exe,DIRECT
-  - PROCESS-NAME,Weixin.exe,DIRECT
-  - PROCESS-NAME,WeChatAppEx,DIRECT
-  - PROCESS-NAME,WeChatAppEx.exe,DIRECT
   - DOMAIN-SUFFIX,weixin.qq.com,DIRECT
   - DOMAIN-SUFFIX,wechat.com,DIRECT
   - DOMAIN-SUFFIX,qpic.cn,DIRECT
@@ -69,6 +66,6 @@ rules:
   - RULE-SET,domestic-domain,DIRECT
   - AND,((NETWORK,UDP),(DST-PORT,443),(RULE-SET,foreign-domain)),REJECT
   - RULE-SET,foreign-domain,PROXY
-  - RULE-SET,domestic-address,DIRECT
+  - RULE-SET,domestic-address,DIRECT,no-resolve
   - AND,((NETWORK,UDP),(DST-PORT,443)),REJECT
   - MATCH,PROXY

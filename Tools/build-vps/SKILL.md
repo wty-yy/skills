@@ -138,7 +138,7 @@ A saved orange-cloud DNS record alone does not prove connectivity.
 | VLESS + TCP + Reality | Direct dual-stack tiers (VPS `:443`; legacy `:24443` migration only) | Shared `:443`, `xtls-rprx-vision`, `minClientVer: "1.8.0"`, client `support-x25519mlkem768: true`, `packet-encoding: xudp`, verified `<20ms` MLKEM768 `dest` |
 | VMess + WS + TLS | Default Cloudflare-proxied tiers (Edge `:443` → origin `:8443`) | AEAD, `alterId: 0`, `alpn: [http/1.1]`, 0-RTT `max-early-data: 2048` (`Sec-WebSocket-Protocol`), server `heartbeatPeriod: 30`, wildcard/dual `Host` |
 | VLESS + XHTTP + TLS | Cloudflare upgrade tier (Edge `:443` → origin `:2053`) | `alpn: [h2]`, `packet-encoding: xudp`, server `mode: "auto"`, client `mode: packet-up`, XMUX `max-connections: "2-4"` (no `max-concurrency`), `x-padding-bytes: "100-1000"`, `sc-min-posts-interval-ms: 30`, wildcard/dual `Host` |
-| Hysteria2 (optional) | Additive high-loss (5–20%) UDP rescue tier | Dual-stack UDP + `nftables` port hopping, 16 MB UDP buffers, Let's Encrypt DNS-01 cert, conservative Brutal cap; always keep TCP/CF fallback |
+| Hysteria2 (optional) | Additive high-loss (`5–20%`) / high-throughput UDP tier | `v2.14+` dual-stack UDP (`:34443` + `nftables` `udp 443 → :34443` for IPv6 ISP compatibility), `auth.userpass`, zero-RAM inline `acl.rules` (`direct_v4` AI + per-user `bindIPv6` `mode: 64`), `--disable-update-check`, 16 MB UDP buffers, Let's Encrypt cert; always keep TCP/CF fallback |
 
 Check the actual client core version (Reality with
 `support-x25519mlkem768: true`, XHTTP XMUX, and `AND` rules require Mihomo
@@ -150,35 +150,51 @@ continue within the authorized scope using
 [references/domain-and-nodes.md](references/domain-and-nodes.md) and
 [assets/clash-nodes.yaml.template](assets/clash-nodes.yaml.template):
 
-- **VPS kernel & Xray runtime**: Persist `tcp_bbr` (keep mainline BBRv1; avoid
-  BBRv3 on >2% loss links) + `fq` and deploy RAM-tiered
-  `/etc/sysctl.d/99-proxy-tuning.conf` (BDP TCP/UDP buffers,
-  `tcp_slow_start_after_idle=0`, `tcp_mtu_probing=1`, `tcp_notsent_lowat=131072`,
-  `tcp_retries2=8`, `ip_nonlocal_bind=1`, conntrack/FD limits). Configure Xray
-  `sockopt` (`tcpUserTimeout: 15000`, `tcpNoDelay`, keepalives), fast US Anycast
-  `dns.servers` + cache, `policy` (`handshake: 4`, `bufferSize: 128–256`),
-  standardized `sniffing` (`routeOnly: false`), trimmed access logs, and
-  expanded Google/AI `ForceIPv4` overrides ahead of per-user IPv6 egress rules.
+- **VPS kernel & Xray runtime**: Disable unused KVM bloat (`fwupd`, `multipathd`;
+  frees ~200 MiB on 1 GB Ubuntu 24.04 KVM), persist `tcp_bbr` (keep mainline
+  BBRv1; avoid BBRv3 on >2% loss links) + `fq`, and deploy RAM-tiered
+  `/etc/sysctl.d/99-proxy-tuning.conf` (16 MB UDP buffers, RAM-capped `tcp_rmem`/
+  `tcp_wmem` + explicit `net.ipv4.tcp_mem` to prevent `PruneCalled`/`TCPOFODrop`
+  starvation, `tcp_slow_start_after_idle=0`, `tcp_mtu_probing=1`,
+  `tcp_notsent_lowat=131072`, `tcp_retries2=8`, `ip_nonlocal_bind=1`,
+  conntrack/FD limits). Configure Xray `sockopt` (`tcpUserTimeout: 15000`,
+  `tcpNoDelay`, keepalives), fast US Anycast `dns.servers` + cache, `policy`
+  (`handshake: 4`, `bufferSize: 128–256`), standardized `sniffing`
+  (`routeOnly: false`), trimmed access logs, and expanded Google/AI `ForceIPv4`
+  overrides ahead of per-user IPv6 egress rules.
 - **Tiered Hybrid Clash/Mihomo profile**: Emit `ipv6: true`,
-  `tcp-concurrent: true`, `unified-delay: true`, `keep-alive-idle: 30`,
-  `keep-alive-interval: 15`, `geodata-mode: true`, `geo-auto-update: true`,
-  Clash-Verge-safe split `dns:` (`fake-ip`, `arc`, `respect-rules: true`,
-  `prefer-h3: false`, `#DIRECT`/`#PROXY` DoH, domestic DoH
-  `proxy-server-nameserver`, `fake-ip-filter`), and `sniffer:` (omitting `tun:`,
-  `dns.listen:`, and `profile.store-selected`). Keep one visible entry per
-  logical node/user in `PROXY`, backed by a **Tiered Hybrid** hierarchy where
-  every proxy dials `:443`:
+  `tcp-concurrent: true`, `unified-delay: true`, `find-process-mode: off`,
+  `geodata-loader: standard`, `keep-alive-idle: 30`, `keep-alive-interval: 15`,
+  `geodata-mode: true`, `geo-auto-update: true`, Clash-Verge-safe split `dns:`
+  (`ipv6: false` to prevent phantom `fake-ip-range6` AAAA breakage while
+  top-level `ipv6: true` keeps IPv6 proxy dialing active, `fake-ip`,
+  `fake-ip-ttl: 60`, `arc`, `respect-rules: false`, `prefer-h3: false`,
+  `+.local: [rcode://name_error]` FIRST ahead of `private-domain` — never
+  `system`, which deadlocks under Linux TUN — `#DIRECT`/`#PROXY` DoH, domestic
+  DoH `proxy-server-nameserver`, multi-label `fake-ip-filter`), and `sniffer:`
+  (omitting `tun:`, `dns.listen:`, and `profile.store-selected`). Keep one
+  visible entry per logical node/user in `PROXY`, backed by a **Tiered Hybrid**
+  hierarchy where every proxy dials `:443` (plus optional HY2 IPv4 port):
+  - Optional hidden `*-HY2-Auto` (`url-test`, `interval: 60`, `timeout: 4500`,
+    `tolerance: 40`, `max-failed-times: 2`, `expected-status: 204`, `lazy: true`):
+    IPv4 HY2 (`<SERVER_IPV4>:<HY2_PORT>`) + IPv6 HY2 (`<SERVER_IPV6>:443` →
+    `nftables` redirect) — list IPv4 first so IPv4-only/no-IPv6-gateway clients
+    do not hit a 60s cold-start `fallback(url-test)` drop to CF (unless the
+    VPS's IPv4 is GFW-blocked, in which case list IPv6 first).
   - Hidden `VPS-Direct-Auto` (`url-test`, `interval: 60`, `timeout: 4500`,
     `tolerance: 40`, `max-failed-times: 2`, `expected-status: 204`, `lazy: true`):
-    IPv6 Direct (`ip-version: ipv6`) + IPv4 Direct (`ip-version: ipv4`).
+    IPv4 Direct (`ip-version: ipv4`) + IPv6 Direct (`ip-version: ipv6`) (same
+    IPv4-first cold-start rule; dual-stack clients auto-select faster IPv6
+    within ~2s).
   - Hidden `*-CF` (`url-test`, `interval: 90`, `timeout: 5000`, `tolerance: 50`,
     `max-failed-times: 2`, `expected-status: 204`, `lazy: true`): primary/backup
     optimized CF edges (or self-owned ISP-measured `opt-v4`/`opt-v6` pools),
     `<NODE_DOMAIN>` pure-`AAAA`, and `v4.<NODE_DOMAIN>` pure-`A` fallback.
   - Logical node group (`fallback`, `interval: 60`, `timeout: 5000`,
     `max-failed-times: 2`, `expected-status: 204`, `lazy: true`):
-    `[VPS-Direct-Auto, *-CF]` (`4500`/`5000` ms accommodates `unified-delay`'s
-    two sequential HTTPS probes over trans-Pacific links).
+    `[*-HY2-Auto, VPS-Direct-Auto, *-CF]` (or `[VPS-Direct-Auto, *-CF]` when HY2
+    is omitted; `4500`/`5000` ms accommodates `unified-delay`'s two sequential
+    HTTPS probes over trans-Pacific links).
 
 For multiple dedicated IPv6 exits, configure every allocated address using
 [references/ipv6.md](references/ipv6.md), share one `:443` Reality inbound with

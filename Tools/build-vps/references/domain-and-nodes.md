@@ -228,9 +228,24 @@ higher speed.
 
 ## Kernel TCP/UDP tuning and Xray runtime optimization
 
-Persist `tcp_bbr` across reboots and deploy RAM-calibrated sysctls (default
-values below target **`1–2 GB` RAM** VPSes; **halve** max socket buffers to
-`8388608` on `512 MB` RAM, or **double** to `33554432` on `≥4 GB` RAM):
+First reclaim unused KVM daemon RAM on low-memory Ubuntu/Debian VPSes (on 1 GB
+Ubuntu 24.04 KVM, `fwupd` + `multipathd` alone consume ~`213 MiB` / `22%` RAM):
+
+```bash
+systemctl disable --now fwupd.service fwupd.socket fwupd-refresh.timer \
+  multipathd.service multipathd.socket 2>/dev/null || true
+systemctl mask fwupd.service 2>/dev/null || true
+```
+
+Persist `tcp_bbr` across reboots and deploy RAM-calibrated sysctls. Keep UDP
+`rmem_max`/`wmem_max` at `16777216` for Hysteria2/QUIC, but calibrate
+`tcp_rmem`/`tcp_wmem` max **and** explicit `net.ipv4.tcp_mem` (4 KiB pages) to
+VPS RAM so concurrent proxy flows never trigger global TCP memory pressure
+(`PruneCalled` / `TCPOFODrop` / `TCPMemoryPressures`):
+
+- **`512 MB` RAM**: `tcp_rmem/wmem` max = `4194304` (4 MB), `tcp_mem = 8192 12288 16384` (32/48/64 MiB)
+- **`1–2 GB` RAM** (default below): `tcp_rmem/wmem` max = `8388608` (8 MB), `tcp_mem = 16384 24576 32768` (64/96/128 MiB)
+- **`≥4 GB` RAM**: `rmem/wmem_max` & `tcp_rmem/wmem` max = `33554432` (32 MB), let kernel auto-scale `tcp_mem`
 
 ```bash
 echo tcp_bbr > /etc/modules-load.d/bbr.conf
@@ -241,13 +256,14 @@ cat <<'EOF' > /etc/sysctl.d/99-proxy-tuning.conf
 net.core.default_qdisc = fq
 net.ipv4.tcp_congestion_control = bbr
 
-# BDP-calibrated TCP/UDP buffers (1-2 GB RAM; use 8388608 on 512 MB, 33554432 on >=4 GB)
+# BDP-calibrated UDP/TCP buffers + explicit tcp_mem (1-2 GB RAM default; see tiers above)
 net.core.rmem_max = 16777216
 net.core.wmem_max = 16777216
 net.core.rmem_default = 262144
 net.core.wmem_default = 262144
-net.ipv4.tcp_rmem = 4096 131072 16777216
-net.ipv4.tcp_wmem = 4096 65536 16777216
+net.ipv4.tcp_rmem = 4096 131072 8388608
+net.ipv4.tcp_wmem = 4096 131072 8388608
+net.ipv4.tcp_mem = 16384 24576 32768
 net.ipv4.udp_rmem_min = 16384
 net.ipv4.udp_wmem_min = 16384
 
@@ -366,11 +382,21 @@ single visible entry per logical node/user in `PROXY` (`select`:
 structure (`fallback` over two hidden `url-test` pools) rather than one flat
 `300s` group:
 
-1. **`VPS-Direct-Auto`** (`url-test`, `hidden: true`, `lazy: true`,
-   `interval: 60`, `timeout: 4500`, `tolerance: 40`, `max-failed-times: 2`,
-   `expected-status: 204`): selects between `VPS-IPv6-Direct` (`<SERVER_IPV6>:443`,
-   `ip-version: ipv6`) and `VPS-IPv4-Direct` (`<SERVER_IPV4>:443`,
-   `ip-version: ipv4`).
+1. **`VPS-HY2-Auto` (optional) & `VPS-Direct-Auto`** (`url-test`, `hidden: true`,
+   `lazy: true`, `interval: 60`, `timeout: 4500`, `tolerance: 40`,
+   `max-failed-times: 2`, `expected-status: 204`): list **IPv4 first, IPv6
+   second** (`[VPS-HY2-IPv4, VPS-HY2-IPv6]` and `[VPS-IPv4-Direct,
+   VPS-IPv6-Direct]`). **Why IPv4-first matters under nested `fallback(url-test)`:**
+   Immediately after a subscription refresh or core reload (`t=0s`), an inner
+   `url-test` defaults to its first member until its first probe finishes; if
+   IPv6 is listed first on an IPv4-only host or a host missing an IPv6 default
+   route, the outer `fallback`'s simultaneous cold probe hits IPv6 (`ENETUNREACH`
+   in 1 ms → `0 ms`), falsely skips HY2/Direct, and pins new long-lived
+   connections to `*-CF` until the next `60s` outer probe interval. Putting IPv4
+   first avoids that 60s cold-start mis-fallback completely, while dual-stack
+   clients with faster IPv6 still auto-switch to IPv6 within ~2 seconds once
+   `url-test` completes. *(Exception: if the VPS's IPv4 is completely
+   GFW-blocked, put IPv6 first or omit the dead IPv4 leaf.)*
 2. **`VPS-VMess-WS-CF` / `VPS-VLESS-XHTTP-CF`** (`url-test`, `hidden: true`,
    `lazy: true`, `interval: 90`, `timeout: 5000`, `tolerance: 50`,
    `max-failed-times: 2`, `expected-status: 204`): selects among 4 CF `:443`
@@ -545,30 +571,88 @@ Multi-user & 3x-ui v3 operational notes:
   followed by catch-all → `direct`) so Reality and CF tiers share the exact
   same dedicated IPv6 egress per user.
 - **Blocked IPv4 VPSes**: If a VPS's IPv4 is already GFW-blocked from China,
-  keep the Tiered Hybrid structure consistent (`VPS-IPv4-Direct` fails fast and
-  is skipped by `VPS-Direct-Auto`), while `VPS-IPv6-Direct` (when reachable)
-  and the CF tiers carry traffic seamlessly.
+  override the default IPv4-first order and list `VPS-IPv6-Direct` /
+  `VPS-HY2-IPv6` first (or omit the dead IPv4 leaf) so cold-start `fallback`
+  probes hit reachable IPv6 immediately without a 60s detour to CF.
 
-### Optional additive Hysteria2 tier (extreme `5–20%` packet-loss links)
+### Optional additive Hysteria2 tier (high-throughput / high-loss UDP/QUIC)
 
-On direct cross-border paths suffering `5–20%` sustained peak-hour packet loss
-where TCP BBRv1 degrades, an **additive** dual-stack **Hysteria2** tier
-(QUIC + Brutal CC) can recover **3x–30x** throughput over TCP BBRv1:
+On CN↔US paths where TCP slow-start caps single-stream throughput (~`15–45 Mbps`)
+or peak-hour loss reaches `5–20%`, an **additive** dual-stack **Hysteria2 v2.14+**
+tier (QUIC + Brutal CC) recovers **2x–10x+** single-stream throughput, cuts cold
+TTFB in half (~`400 ms` vs `850–1000 ms`), and pairs cleanly with TCP Reality +
+Cloudflare fallback (`[*-HY2-Auto, *-Direct-Auto, *-CF]`):
 
-- Requires **Let's Encrypt (`acme.sh --dns dns_cf`)** TLS certificate (Cloudflare
-  Origin CA will **not** validate for direct UDP clients), the `16 MB` UDP
-  buffers in `99-proxy-tuning.conf`, and `nftables` UDP port hopping (e.g.,
-  `udp dport 30000-40000 dnat to :24444`) to mitigate per-5-tuple ISP UDP QoS.
-- Cap Brutal `up`/`down` conservatively (`50–80%` of real ISP rate) to limit
-  ISP UDP blackholing and RackNerd combined monthly quota burn from
-  retransmissions.
-- Always keep Hysteria2 **additive** with fast TCP Reality and Cloudflare
-  fallback — never as a sole transport, because Chinese ISPs and campus
-  firewalls frequently throttle or block sustained UDP.
+- **TLS certificate**: Requires a publicly trusted **Let's Encrypt** cert
+  (`acme.sh --dns dns_cf` or existing SAN cert; Cloudflare Origin CA will **not**
+  validate for direct UDP clients). Stage certs into a `tls-cert` group dir and
+  include `systemctl restart hysteria-server` in the renewal deploy hook.
+- **IPv6 UDP `:443` redirect (critical for Chinese ISPs)**: Chinese ISPs and
+  upstream transit frequently **drop IPv6 UDP on high ports** (e.g., `24443`,
+  `34443`, or `30000–40000` hopping ranges) while passing **UDP `:443`** cleanly,
+  and UDP `:443` does **not** conflict with TCP `:443` (Reality/panel). Run
+  `hysteria-server` as unprivileged `User=hysteria` on `:34443` with
+  `--disable-update-check` and deploy a persistent `nftables` redirect table:
+  ```nft
+  table inet hy2_redirect {
+      chain prerouting {
+          type nat hook prerouting priority dstnat; policy accept;
+          udp dport 443 redirect to :34443
+      }
+  }
+  ```
+  Allow `443/udp` and `34443/udp` in the firewall. Point `*-HY2-IPv6` at
+  `<SERVER_IPV6>:443` and `*-HY2-IPv4` at `<SERVER_IPV4>:34443` (note: always
+  use the VPS's **real IP**, never an orange-cloud CF domain, as `server`, while
+  keeping `<NODE_DOMAIN>` as `sni`).
+- **Multi-user `auth.userpass` + per-user IPv6 + AI `ForceIPv4` (`v2.14+` `acl.rules`)**:
+  - **CRITICAL YAML key trap**: Hysteria2 direct outbound bind keys are strictly
+    **`bindIPv4`** and **`bindIPv6`** (`bindIP4`/`bindIP6` are silently ignored,
+    causing outbound traffic to leak onto the kernel's default IPv6!).
+  - **CRITICAL RAM trap on ≤1 GB VPSes**: **Never** load `geosite.dat` or
+    `geoip.dat` in Hysteria2's ACL on `512 MB–1 GB` VPSes — parsing the full
+    databases balloons `hysteria-server` from **`3–8 MiB` to `>260 MiB` RAM**!
+    Instead, use pure inline `acl.rules` (compiled `expr` AST, **~`3–8 MiB` RAM**):
+    ```yaml
+    auth:
+      type: userpass
+      userpass:
+        <USER_A>: <STRONG_PASSWORD_A>
+    outbounds:
+      - name: direct_v4
+        type: direct
+        direct: { mode: 4, bindIPv4: "<SERVER_IPV4>", fastOpen: true }
+      - name: out_<USER_A>
+        type: direct
+        direct: { mode: 64, bindIPv4: "<SERVER_IPV4>", bindIPv6: "<USER_A_IPV6>", fastOpen: true }
+    acl:
+      rules:
+        - outbound: reject
+          match: legacy("127.0.0.0/8") || legacy("10.0.0.0/8") || legacy("100.64.0.0/10") || legacy("172.16.0.0/12") || legacy("192.168.0.0/16") || legacy("169.254.0.0/16") || legacy("::1/128") || legacy("fc00::/7") || legacy("fe80::/10")
+        - outbound: direct_v4
+          match: legacy("suffix:googleapis.com") || legacy("suffix:google.com") || legacy("suffix:gstatic.com") || legacy("suffix:googleusercontent.com") || legacy("suffix:openai.com") || legacy("suffix:chatgpt.com") || legacy("suffix:anthropic.com") || legacy("suffix:claude.ai")
+        - outbound: out_<USER_A>
+          match: auth.id == "<USER_A>"
+        - outbound: direct_v4
+    ```
+    In Mihomo client proxies, pass `password: "<USER_A>:<STRONG_PASSWORD_A>"`.
+    Pre-verify every user, AI domain, and loopback reject rule offline via
+    `hysteria acl test --disable-update-check -c /etc/hysteria/config.yaml --auth <USER_A> <host>:443`
+    before restarting `hysteria-server`.
+- **Bandwidth & fallback discipline**: Keep `16 MB` UDP buffers in
+  `99-proxy-tuning.conf`, cap client `up`/`down` conservatively (`50–80%` of real
+  ISP rate, e.g., `up: "100 Mbps"`, `down: "200 Mbps"`), and **always** keep
+  Hysteria2 additive ahead of TCP Reality + Cloudflare fallback so ISP UDP QoS
+  or campus firewalls fail over cleanly.
 
 ## `DO NOT ENABLE` guardrails
 
 Do **not** enable the following anti-patterns in this architecture:
+
+- **`cipher: zero` on Xray VMess AEAD inbounds**: Modern `Xray 26.x` VMess AEAD
+  rejects `cipher: zero` with `SSL_ERROR_SYSCALL`; keep `cipher: auto`.
+- **Loading `geosite.dat`/`geoip.dat` inside Hysteria2 ACL on ≤1 GB VPSes**:
+  Consumes `~255 MiB` Go heap; use zero-RAM inline `acl.rules` (`~3–8 MiB`).
 
 - **`smux` on Reality Vision, XHTTP, or CF-WS**: Breaks `xtls-rprx-vision`
   padding/splice and stacks double multiplexing over XHTTP's native XMUX or

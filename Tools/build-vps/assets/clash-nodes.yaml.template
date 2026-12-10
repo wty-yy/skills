@@ -5,7 +5,8 @@ log-level: info
 ipv6: true
 tcp-concurrent: true
 unified-delay: true
-find-process-mode: strict
+find-process-mode: off
+geodata-loader: standard
 keep-alive-idle: 30
 keep-alive-interval: 15
 geodata-mode: true
@@ -21,11 +22,12 @@ geox-url:
 # so Clash Verge Rev manages local TUN and UI state cleanly.
 dns:
   enable: true
-  ipv6: true
+  ipv6: false
   enhanced-mode: fake-ip
   fake-ip-range: 198.18.0.1/16
+  fake-ip-ttl: 60
   cache-algorithm: arc
-  respect-rules: true
+  respect-rules: false
   prefer-h3: false
   default-nameserver:
     - 223.5.5.5
@@ -36,14 +38,17 @@ dns:
   direct-nameserver:
     - https://223.5.5.5/dns-query#DIRECT
     - https://1.12.12.12/dns-query#DIRECT
-  # When merging clash-rules.yaml, also add:
-  #   "rule-set:private-domain": [system]
+  # Keep "+.local": [rcode://name_error] FIRST (never "system", which self-loops
+  # for 5-20s under Linux TUN + systemd-resolved). When merging clash-rules.yaml,
+  # also add:
+  #   "rule-set:private-domain": [223.5.5.5#DIRECT, 119.29.29.29#DIRECT]
   #   "rule-set:domestic-domain": [https://223.5.5.5/dns-query#DIRECT, https://1.12.12.12/dns-query#DIRECT]
   nameserver-policy:
-    "+.lan":
-      - system
     "+.local":
-      - system
+      - rcode://name_error
+    "+.lan":
+      - 223.5.5.5#DIRECT
+      - 119.29.29.29#DIRECT
     "+.cn":
       - https://223.5.5.5/dns-query#DIRECT
       - https://1.12.12.12/dns-query#DIRECT
@@ -62,19 +67,42 @@ dns:
   nameserver:
     - https://1.1.1.1/dns-query#PROXY
     - https://8.8.8.8/dns-query#PROXY
-  # When merging clash-rules.yaml, also add "rule-set:private-domain" below.
+  # Mihomo "*" matches a single DNS label only; use multi-label patterns for NTP/STUN.
+  # When merging clash-rules.yaml, also prepend "rule-set:private-domain" below.
   fake-ip-filter:
     - "+.lan"
     - "+.local"
-    - "time.*"
-    - "ntp.*"
-    - "stun.*"
+    - "time.*.com"
+    - "time.*.gov"
+    - "time.*.edu.cn"
+    - "time.*.apple.com"
+    - "ntp.*.com"
+    - "ntp.aliyun.com"
+    - "ntp1.aliyun.com"
+    - "ntp2.aliyun.com"
+    - "ntp3.aliyun.com"
+    - "time.aliyun.com"
+    - "time1.aliyun.com"
+    - "ntp.tencent.com"
+    - "time1.cloud.tencent.com"
+    - "ntp.ubuntu.com"
+    - "time.windows.com"
+    - "time.nist.gov"
+    - "+.ntp.org"
+    - "+.pool.ntp.org"
+    - "stun.*.*"
+    - "stun.*.*.*"
+    - "+.stun.*.*"
+    - "connectivity-check.ubuntu.com"
     - "+.msftconnecttest.com"
     - "+.msftncsi.com"
     - "dns.msftncsi.com"
+    - "a39.d.akamai.net"
     - "+.weixin.qq.com"
     - "+.wechat.com"
     - "localhost.ptlogin2.qq.com"
+    - "+.zerotier.com"
+    - "+.rustdesk.com"
 
 sniffer:
   enable: true
@@ -102,23 +130,29 @@ sniffer:
     - "::1/128"
 
 proxies:
-  - name: VPS-IPv6-Direct
-    type: vless
-    server: "<SERVER_IPV6>"
-    port: 443
-    uuid: "<REALITY_UUID>"
-    network: tcp
-    tls: true
-    udp: true
-    packet-encoding: xudp
-    flow: xtls-rprx-vision
-    servername: "<REALITY_SNI>"
-    client-fingerprint: chrome
-    reality-opts:
-      public-key: "<REALITY_PUBLIC_KEY>"
-      short-id: "<REALITY_SHORT_ID>"
-      support-x25519mlkem768: true
-    ip-version: ipv6
+  # Optional additive Hysteria2 UDP/QUIC nodes (uncomment & include VPS-HY2-Auto
+  # first in fallback groups when hysteria-server + udp 443->34443 redirect is deployed;
+  # list IPv4 before IPv6 inside url-test groups unless the VPS IPv4 is GFW-blocked):
+  # - name: VPS-HY2-IPv4
+  #   type: hysteria2
+  #   server: "<SERVER_IPV4>"
+  #   port: 34443
+  #   password: "<HY2_USER>:<HY2_PASSWORD>"
+  #   sni: "<NODE_DOMAIN>"
+  #   alpn: [h3]
+  #   up: "100 Mbps"
+  #   down: "200 Mbps"
+  #   skip-cert-verify: false
+  # - name: VPS-HY2-IPv6
+  #   type: hysteria2
+  #   server: "<SERVER_IPV6>"
+  #   port: 443
+  #   password: "<HY2_USER>:<HY2_PASSWORD>"
+  #   sni: "<NODE_DOMAIN>"
+  #   alpn: [h3]
+  #   up: "100 Mbps"
+  #   down: "200 Mbps"
+  #   skip-cert-verify: false
   - name: VPS-IPv4-Direct
     type: vless
     server: "<SERVER_IPV4>"
@@ -136,6 +170,23 @@ proxies:
       short-id: "<REALITY_SHORT_ID>"
       support-x25519mlkem768: true
     ip-version: ipv4
+  - name: VPS-IPv6-Direct
+    type: vless
+    server: "<SERVER_IPV6>"
+    port: 443
+    uuid: "<REALITY_UUID>"
+    network: tcp
+    tls: true
+    udp: true
+    packet-encoding: xudp
+    flow: xtls-rprx-vision
+    servername: "<REALITY_SNI>"
+    client-fingerprint: chrome
+    reality-opts:
+      public-key: "<REALITY_PUBLIC_KEY>"
+      short-id: "<REALITY_SHORT_ID>"
+      support-x25519mlkem768: true
+    ip-version: ipv6
   - name: VPS-VMess-WS-cf-opt
     type: vmess
     server: "cloudflare.182682.xyz"
@@ -364,8 +415,8 @@ proxy-groups:
     tolerance: 40
     max-failed-times: 2
     proxies:
-      - VPS-IPv6-Direct
       - VPS-IPv4-Direct
+      - VPS-IPv6-Direct
   - name: VPS-VMess-WS-CF
     type: url-test
     hidden: true
@@ -398,6 +449,8 @@ proxy-groups:
       - VPS-VLESS-XHTTP-origin-v4
 
 # Merge clash-rules.yaml when regional split routing is requested.
+# Also prepend IP-CIDR,<SERVER_IPV4>/32,DIRECT,no-resolve and
+# IP-CIDR6,<SERVER_IPV6>/128,DIRECT,no-resolve so direct SSH to the VPS never hairpins.
 rules:
   - IP-CIDR,223.5.5.5/32,DIRECT,no-resolve
   - IP-CIDR,1.12.12.12/32,DIRECT,no-resolve
