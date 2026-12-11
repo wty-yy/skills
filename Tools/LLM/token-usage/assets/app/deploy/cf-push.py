@@ -13,7 +13,15 @@ from urllib.request import Request, urlopen
 ROOT = Path(__file__).resolve().parent.parent
 ASSETS = ['/', '/app.js', '/style.css', '/favicon.svg', '/figtree.woff2', '/figtree-OFL.txt']
 PUBLIC_APIS = ['/api/public/stats', '/api/public/monthly-share', '/api/public/uploads', '/api/health']
-HEADER_NAMES = ['content-type', 'content-security-policy', 'referrer-policy']
+HEADER_NAMES = ['content-type', 'content-security-policy', 'referrer-policy', 'etag']
+PRIVATE_KEYS = frozenset({
+    'token', 'secret', 'authorization', 'apikey',
+    'sessiontext', 'projectpath', 'hostname', 'email', 'hint'
+})
+CREDENTIAL_RE = re.compile(r'\bth_[A-Za-z0-9_-]{35,}')
+EMAIL_RE = re.compile(r'[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}')
+
+_ORIGIN_CACHE = (None, None)
 
 
 def digest(body):
@@ -23,25 +31,46 @@ def digest(body):
 def assert_public(value):
     if isinstance(value, dict):
         for key, item in value.items():
-            if key.lower() in {'token', 'secret', 'authorization', 'apikey', 'sessiontext', 'projectpath', 'hostname', 'email', 'hint'}:
+            if key.lower() in PRIVATE_KEYS:
                 raise ValueError('Private field in public snapshot: ' + key)
             assert_public(item)
     elif isinstance(value, list):
         for item in value:
             assert_public(item)
     elif isinstance(value, str):
-        if re.search(r'\bth_[A-Za-z0-9_-]{35,}', value):
-            raise ValueError('Hub credential in public snapshot')
-        if re.search(r'[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}', value):
-            raise ValueError('Email address in public snapshot')
+        if '@' in value or 'th_' in value:
+            if CREDENTIAL_RE.search(value):
+                raise ValueError('Hub credential in public snapshot')
+            if EMAIL_RE.search(value):
+                raise ValueError('Email address in public snapshot')
+
+
+def _get_origin():
+    global _ORIGIN_CACHE
+    config_path = ROOT / 'config/deployment.json'
+    if _ORIGIN_CACHE[0] == config_path:
+        return _ORIGIN_CACHE[1]
+    deployment = json.loads(config_path.read_text())
+    origin = f"http://127.0.0.1:{deployment.get('port', 17320)}"
+    _ORIGIN_CACHE = (config_path, origin)
+    return origin
 
 
 def read_origin(route):
     # Fixed loopback source: neither public visitors nor a domain redirect trigger pulls.
-    deployment = json.loads((ROOT / 'config/deployment.json').read_text())
-    origin = f"http://127.0.0.1:{deployment.get('port', 17320)}"
+    origin = _get_origin()
     with urlopen(origin + route, timeout=25) as response:
         return response.read(), {key: response.headers[key] for key in HEADER_NAMES if response.headers.get(key)}
+
+
+def _normalize_etag(origin_etag, body):
+    if isinstance(origin_etag, str):
+        cleaned = origin_etag.strip()
+        if cleaned.startswith('W/'):
+            cleaned = cleaned[2:].strip()
+        if len(cleaned) >= 2 and cleaned[0] == '"' and cleaned[-1] == '"':
+            return cleaned
+    return '"' + digest(body)[:32] + '"'
 
 
 def put(key, body, metadata=None):
@@ -66,12 +95,15 @@ def put(key, body, metadata=None):
 
 
 def main():
+    global _ORIGIN_CACHE
+    _ORIGIN_CACHE = (None, None)
     published_at = datetime.now(timezone.utc).isoformat()
     responses = {}
     for route in PUBLIC_APIS:
-        body, _ = read_origin(route)
+        body, headers = read_origin(route)
         assert_public(json.loads(body))
-        responses[route] = {'body': body.decode(), 'etag': '"' + digest(body)[:32] + '"'}
+        etag = _normalize_etag((headers or {}).get('etag'), body)
+        responses[route] = {'body': body.decode(), 'etag': etag}
     snapshot = json.dumps({'publishedAt': published_at, 'responses': responses}, separators=(',', ':')).encode()
     if len(snapshot) > 24 * 1024 * 1024:
         raise ValueError('Public snapshot exceeds safe KV size')

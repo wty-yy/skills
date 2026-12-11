@@ -282,7 +282,7 @@ select:hover {
   pointer-events: none;
   z-index: 0;
   opacity: 0;
-  will-change: transform, width;
+  will-change: transform;
   transition: transform 240ms var(--ease-out-expo), width 240ms var(--ease-out-expo), height 240ms var(--ease-out-expo), opacity 140ms ease-out;
 }
 
@@ -581,7 +581,7 @@ h1 {
   pointer-events: none;
   z-index: 0;
   opacity: 0;
-  will-change: transform, width;
+  will-change: transform;
   transition: transform 240ms var(--ease-out-expo), width 240ms var(--ease-out-expo), height 240ms var(--ease-out-expo), opacity 140ms ease-out;
 }
 
@@ -1326,6 +1326,7 @@ h1 {
   position: absolute;
   z-index: 10;
   top: 12px;
+  left: 0;
   width: 288px;
   max-width: calc(100% - 16px);
   background: var(--tooltip-bg);
@@ -1336,17 +1337,18 @@ h1 {
   pointer-events: none;
   box-shadow: var(--tooltip-shadow);
   opacity: 0;
-  transform: translateY(4px);
-  transition: left 90ms var(--ease-out-expo), opacity 140ms ease-out, transform 140ms var(--ease-out-expo);
+  contain: layout style;
+  will-change: transform, opacity;
+  transform: translate3d(0, 4px, 0);
+  transition: opacity 140ms ease-out, transform 90ms var(--ease-out-expo);
 }
 
 .chart-tooltip.is-visible {
   opacity: 1;
-  transform: translateY(0);
 }
 
 .chart-tooltip.no-glide {
-  transition: opacity 140ms ease-out, transform 140ms var(--ease-out-expo);
+  transition: none;
 }
 
 .chart-tooltip strong {
@@ -2803,12 +2805,10 @@ footer > div {
 @keyframes statusPulse {
   0%,
   100% {
-    box-shadow: 0 0 0 0 rgba(34, 197, 94, 0.45);
     opacity: 1;
   }
   50% {
-    box-shadow: 0 0 0 4px rgba(34, 197, 94, 0);
-    opacity: 0.78;
+    opacity: 0.42;
   }
 }
 

@@ -2,7 +2,7 @@
 
 ## 组成
 
-一个 Node.js 进程承载公开网页、按密钥分流的网关和每用户独立的 Token Monitor Hub。Hub 内部端口动态分配并只绑定 loopback。原始快照分别存入 `data/<user-id>.json`，长期每日、每月汇总存入 `data/history.sqlite`。
+一个 Node.js 进程承载公开网页、按密钥分流的网关和每用户独立的 Token Monitor Hub。Hub 内部端口动态分配并只绑定 loopback。原始快照经定时合并节流（`HUB_PERSIST_INTERVAL_MS=30000`，退出前自动落盘）存入 `data/<user-id>.json`，长期每日、每月汇总存入 WAL 模式的 `data/history.sqlite`；systemd 单元默认配置 `MemoryMax=256M`。
 
 `assets/upstream.tar.xz` 包含固定提交的 Hub 依赖闭包、许可证和 `REVISION`，由生成脚本校验 SHA-256 后解包。服务端没有 npm 运行时依赖；客户端依赖另外安装。
 
@@ -106,19 +106,21 @@ runtime/bin/node deploy/verify.js
 
 | 接口 | 行为 |
 | --- | --- |
-| `GET /api/public/stats` | 无需密钥，按白名单公开用量、工具、模型、设备别名、脱敏 AGY 账号别名、家庭分组与趋势 |
+| `GET /api/public/stats` | 无需密钥，按白名单公开用量、工具、模型、设备别名、脱敏 AGY 账号别名、家庭分组与趋势；默认 `PUBLIC_STATS_SCHEMA=1`（向后兼容旧缓存），前端更新并过缓存窗口后可切换 `PUBLIC_STATS_SCHEMA=2` 启用紧凑结构（去重用户级冗余历史，体积约降 66%），返回稳定 `ETag` 支持 304 与 gzip 压缩 |
 | `GET /api/public/monthly-share` | 无需密钥，按月返回家庭组、脱敏共享 AGY 账号或指定用户/工具的月度用量与费用占比（支持 `?group=`、`?account=`、`?users=`、`?clients=`、`?month=YYYY-MM`） |
 | `GET /api/public/uploads` | 无需密钥，返回全站、用户及匿名设备的今日、本月、累计上传请求体字节 |
 | `GET /api/health` | 无需密钥，兼容原生客户端的 Hub 版本探测 |
-| `POST /api/ingest` | 用户密钥，更新该用户的一台设备快照 |
+| `POST /api/ingest` | 用户密钥，全量更新该用户的一台设备快照（支持 `Content-Encoding: gzip` 并校验 2 MiB 解压上限防 zip-bomb）；响应返回 `capabilities: { gzip, heartbeat, agyDelta }` 供新版客户端协商能力 |
+| `POST /api/ingest/delta` | 用户密钥，按 `baseRevision` 应用增量补丁并支持 `agyAccounts` 增量日与 `displayName` 变更（仅向声明 `x-token-usage-agy-delta: 1` 的新版客户端或无侧车字段的原生客户端下发增量基线，保证旧版客户端无缝回退全量） |
+| `POST /api/ingest/heartbeat` | 用户密钥，无数据变化时 ~78 B 心跳续期并回显 `upload.revision`（遇换日或基线失效返回 `409`，客户端自动全量恢复） |
 | `GET /api/stats`、`/api/devices`、`/api/history` | 用户密钥，仅返回该用户数据区 |
-| 其他原生 Hub `/api/*` | 同一鉴权分流，包括同步设置、SSE、订阅与设备删除 |
+| 其他原生 Hub `/api/*` | 同一鉴权分流，包括同步设置、SSE、订阅与设备删除（未支持的写入路由返回 `404`） |
 
 密钥通过 `Authorization: Bearer ...` 或 `X-Token-Monitor-Secret` 传递，不放进 URL。用户密钥具有其数据区完整读写权限，不是只写令牌；两个人的密钥必须不同。
 
 `POST /api/ingest` 可携带 `displayName`，服务端保留不超过 80 个字符的展示名称。改名不改变设备 ID；未携带该字段的后续上传保留已有名称。展示优先级为管理员 `devices` 别名、客户端名称、匿名设备编号。设备删除也清除对应名称。
 
-网页参考 Tokscale 资料页，提供 Usage / Models / Monthly share（月度占比）三个页签、时间范围、2D/3D 贡献图、单日明细、曲线与 Token mix。月度占比页签支持切换预设家庭组（按共享/多 Gmail AGY 账号或按指定用户+工具筛选）、自动发现的脱敏 AGY 账号以及前端临时自由勾选任意成员，展示汇总卡片、堆叠占比条、成员占比明细表与一键复制月度账单。单用户趋势图在检测到该用户有 AGY 账号拆分记录时，额外提供「AGY 账号」分组选项。2D 贡献图在窄屏/手机端默认自动滚动至最右侧最新日期并吸顶显示左侧星期栏；3D 贡献图使用透视轨道相机，支持拖拽旋转、滚轮/双指缩放、平移与双击/按钮复位。历史中未提供的 Token 拆分标为未分类，不补造数值。Figtree 字体随附 OFL 许可证。
+网页参考 Tokscale 资料页，提供 Usage / Models / Monthly share（月度占比）三个页签、时间范围、2D/3D 贡献图、单日明细、曲线与 Token mix。前端同时兼容 `schemaVersion` v1/v2 公开统计数据，采用零空闲重绘设计（2D 模式下完全停止 `requestAnimationFrame` 且延迟构建 `#heat-3d` SVG，交互时按需增量 diff，结合 `content-visibility: auto` 降低空闲 CPU/GPU 占用）。月度占比页签支持切换预设家庭组（按共享/多 Gmail AGY 账号或按指定用户+工具筛选）、自动发现的脱敏 AGY 账号以及前端临时自由勾选任意成员，展示汇总卡片、堆叠占比条、成员占比明细表与一键复制月度账单。单用户趋势图在检测到该用户有 AGY 账号拆分记录时，额外提供「AGY 账号」分组选项。2D 贡献图在窄屏/手机端默认自动滚动至最右侧最新日期并吸顶显示左侧星期栏；3D 贡献图使用透视轨道相机，支持拖拽旋转、滚轮/双指缩放、平移与双击/按钮复位。历史中未提供的 Token 拆分标为未分类，不补造数值。Figtree 字体随附 OFL 许可证。
 
 设备筛选默认全部设备，选择后汇总、历史图表和模型列表均限定到该设备；公开设备历史来自按用户和设备隔离的归档。分享链接保留筛选。趋势图 Token 坐标和提示默认用 K/M/B。页面默认选择近30天，趋势图默认显示每日用量。总览按用户绘制独立曲线，每条曲线的高度对应该用户用量，颜色在曲线、图例、悬浮提示和单日明细中保持一致，悬浮提示列出当天总量与各用户用量；单用户页面支持按模型、按设备或按工具分组展示趋势曲线，并可叠加工具筛选。趋势图下方图例支持点击切换各系列（用户、设备、模型或工具）的当前显示状态，隐藏系列时自动重算纵轴刻度、范围合计与悬浮提示，并提供「全部显示」一键恢复。费用模式显示对应费用。总览单日明细在「工具与模型」上方列出各用户当天的 Token 用量。手机可点按趋势图查看该日期的提示及单日明细，抬手后提示保留，点按图表外部关闭；纵向滑动仍用于页面滚动。模型表默认按 Token 降序，点击表头切换字段与升降序。
 
@@ -128,7 +130,7 @@ runtime/bin/node deploy/verify.js
 
 网页设备表和顶部汇总展示今日、本月的上报数据量，随用户和设备筛选更新；不包含 HTTP/TLS 开销，也不等于 VPS 的总流量。重复与失败上传按收到的请求体累计；设备删除保留既有流量，未知设备的失败请求只计入用户汇总。统计从首次启用流量跟踪时开始，无法把既有全站计数追溯分摊给设备。
 
-所有设备默认共用每天 5,000,000,000 字节的上传请求体预算（可通过环境变量 `DAILY_UPLOAD_LIMIT_BYTES` 调整，例如某台异常客户端止血后用 systemd runtime drop-in 临时放宽当日余量而无需篡改 `upload_usage` 历史账本），按 Asia/Shanghai 零点换日；计数保存在 SQLite，重启保留，超额返回 429 与 `Retry-After`。服务端正常接收客户端上传，不实施每设备一小时拒收规则。这个预算不限制网卡、HTTP/TLS、网页或其他服务的流量。
+所有设备默认共用每天 5,000,000,000 字节的上传请求体预算（同时内置单用户每日限额隔离防止单一异常客户端拖垮全局，均按实际线路传输字节计费，gzip 上传大幅节约配额；可通过环境变量 `DAILY_UPLOAD_LIMIT_BYTES` 调整），按 Asia/Shanghai 零点换日；计数保存在 SQLite，重启保留，超额返回 429 与 `Retry-After`。服务端正常接收客户端上传，不实施每设备一小时拒收规则。这个预算不限制网卡、HTTP/TLS、网页或其他服务的流量。
 
 网页每 10 分钟检查用量更新；流量面板在首次打开和手动刷新时查询。公开用量支持 ETag/304，版本化资源支持长期缓存，私有 API 不缓存。源站流量接口为 `no-store`；使用 [Cloudflare 定时推送](cloudflare.md) 时，Worker 返回的公开流量面板是快照，实际预算仍由源站实时判断。
 
@@ -136,7 +138,7 @@ runtime/bin/node deploy/verify.js
 
 ## 备份、恢复与更新
 
-备份脚本使用 SQLite backup API 复制数据库，再打包原始 JSON 和用户配置，保留最近 30 份。日程使用服务器时区。
+备份脚本使用 SQLite WAL 兼容的分块 backup API（`pages=256, sleep=0.05`）在线复制数据库而不长时间锁库，再打包原始 JSON 和用户配置，保留最近 30 份。日程使用服务器时区。
 
 恢复前停止服务，保留一份当前数据与配置副本。在空目录检查备份内容后恢复 `config/users.json` 与 `data/`，移走当前 SQLite 的旧 `-wal`、`-shm` 文件，再启动服务。恢复凭据后重新生成对应接入文件；不要另外生成新密钥。
 

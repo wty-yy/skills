@@ -9,7 +9,6 @@ const HASH_SALT = 'token-usage-agy-v1:';
 const ACCOUNT_KEY_RE = /^agy_[0-9a-f]{12}$/;
 const UUID_RE = /[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}/i;
 const CLI_LOG_FILE_RE = /^cli-(\d{4})(\d{2})(\d{2})_(\d{2})(\d{2})(\d{2})\.log$/;
-const GLOG_TS_RE = /^[IWEF](\d{2})(\d{2}) (\d{2}:\d{2}:\d{2})/;
 const AUTH_EMAIL_RE = /(?:applyAuthResult:\s*email=|authenticated successfully as\s+)([^\s,;"'<>]+)/;
 const CONV_LINE_MARKERS = [
   'Resuming conversation ',
@@ -25,9 +24,12 @@ const CONV_LINE_MARKERS = [
 const MAX_RECORD_BYTES = 16 * 1024 * 1024;
 const MAX_TIMELINE_EVENTS = 5000;
 const AUTH_WATCH_INTERVAL_MS = 30_000;
+const SOURCE_REDISCOVER_INTERVAL_MS = 5 * 60 * 1000;
+const SCAN_MEMO_TTL_MS = 15_000;
 const DEFAULT_TIME_ZONE = 'Asia/Shanghai';
-const CACHE_VERSION = 1;
+const CACHE_VERSION = 2;
 const TIMELINE_VERSION = 1;
+const MAX_DATE_BUCKET_ENTRIES = 8192;
 
 let sqliteModule;
 function loadSqlite() {
@@ -38,6 +40,11 @@ function loadSqlite() {
     sqliteModule = null;
   }
   return sqliteModule;
+}
+
+const syncSleepBuf = new Int32Array(new SharedArrayBuffer(4));
+function sleepSync(ms) {
+  try { Atomics.wait(syncSleepBuf, 0, 0, ms); } catch {}
 }
 
 function normalizeEmail(raw) {
@@ -67,6 +74,11 @@ function maskEmailHint(email) {
   return `${maskedLocal}@${maskedDomain}`;
 }
 
+function compactRespId(respId) {
+  if (!respId) return '';
+  return crypto.createHash('sha256').update(String(respId)).digest('base64url').slice(0, 10);
+}
+
 function expandHome(rawPath, homeDir) {
   const value = String(rawPath || '').trim();
   if (!value) return '';
@@ -81,6 +93,25 @@ function safeRealpath(target) {
   } catch {
     return path.resolve(target);
   }
+}
+
+function fileStamp(filePath) {
+  try {
+    const stat = fs.statSync(filePath);
+    return `${stat.size}:${stat.mtimeMs}`;
+  } catch {
+    return '';
+  }
+}
+
+function databaseStamp(dbPath) {
+  const main = fileStamp(dbPath);
+  if (!main) return '';
+  try {
+    const walStat = fs.statSync(`${dbPath}-wal`);
+    if (walStat.size > 0) return `${main}|${walStat.size}:${walStat.mtimeMs}`;
+  } catch {}
+  return main;
 }
 
 function uniqueExistingDirs(candidates) {
@@ -115,10 +146,26 @@ function uniqueExistingFiles(candidates) {
   return result;
 }
 
+function hasNonEmptyIdeSessions(tokscaleDir) {
+  try {
+    const sessionsDir = path.join(tokscaleDir, 'antigravity-cache', 'sessions');
+    if (!fs.existsSync(sessionsDir) || !fs.statSync(sessionsDir).isDirectory()) return false;
+    return fs.readdirSync(sessionsDir).length > 0;
+  } catch {
+    return false;
+  }
+}
+
 function tokscaleConfigDirs({ homeDir, env, platform }) {
   const dirs = [];
   if (typeof env.TOKSCALE_CONFIG_DIR === 'string' && env.TOKSCALE_CONFIG_DIR.trim()) {
-    dirs.push(expandHome(env.TOKSCALE_CONFIG_DIR, homeDir));
+    const customDir = expandHome(env.TOKSCALE_CONFIG_DIR, homeDir);
+    if (customDir) {
+      if (hasNonEmptyIdeSessions(customDir)) {
+        return uniqueExistingDirs([customDir]);
+      }
+      dirs.push(customDir);
+    }
   }
   if (platform === 'win32') {
     const appData = env.APPDATA || path.join(homeDir, 'AppData', 'Roaming');
@@ -217,8 +264,21 @@ function readJsonSafe(file, fallback) {
 function writeJsonAtomic(file, value) {
   fs.mkdirSync(path.dirname(file), { recursive: true, mode: 0o700 });
   const temp = `${file}.${process.pid}.${crypto.randomBytes(4).toString('hex')}.tmp`;
-  fs.writeFileSync(temp, JSON.stringify(value), { mode: 0o600 });
-  fs.renameSync(temp, file);
+  try {
+    fs.writeFileSync(temp, JSON.stringify(value), { mode: 0o600 });
+    for (const retryDelay of [25, 50, 100, 0]) {
+      try {
+        fs.renameSync(temp, file);
+        return;
+      } catch (err) {
+        if (!retryDelay || (err?.code !== 'EPERM' && err?.code !== 'EBUSY')) throw err;
+        sleepSync(retryDelay);
+      }
+    }
+  } catch (err) {
+    try { fs.unlinkSync(temp); } catch {}
+    throw err;
+  }
 }
 
 function readOauthEmail(file) {
@@ -236,6 +296,7 @@ function readIdeStateEmail(file) {
   let db;
   try {
     db = new sqlite.DatabaseSync(file, { readOnly: true });
+    try { db.exec('PRAGMA busy_timeout=250; PRAGMA query_only=ON; PRAGMA temp_store=MEMORY;'); } catch {}
     const row = db.prepare("SELECT value FROM ItemTable WHERE key = 'antigravityAuthStatus'").get();
     if (!row?.value) return '';
     const parsed = JSON.parse(String(row.value));
@@ -255,207 +316,354 @@ function defaultStateDir(options = {}) {
   return path.join(__dirname, 'state');
 }
 
+// Per-stateDir in-memory cache (eliminates warm JSON.parse & watcher disk churn)
+const memStateByDir = new Map();
+function getMemState(stateDir) {
+  const key = path.resolve(stateDir);
+  let state = memStateByDir.get(key);
+  if (!state) {
+    state = {
+      timeline: null,
+      timelineFileStamp: '',
+      cache: null,
+      cacheFileStamp: '',
+      modelIndex: null,
+      cacheGen: 0,
+      lastScan: null
+    };
+    memStateByDir.set(key, state);
+  }
+  return state;
+}
+
+function timelineSignature(timeline) {
+  const events = Array.isArray(timeline?.events) ? timeline.events : [];
+  const lastEv = events.length > 0 ? events[events.length - 1] : null;
+  const srcParts = [];
+  for (const [k, v] of Object.entries(timeline?.sources || {})) {
+    srcParts.push(`${k}=${v?.accountKey || ''}:${v?.hint || ''}`);
+  }
+  srcParts.sort();
+  return `${timeline?.trackingSinceMs || 0}|${events.length}|${lastEv?.tsMs || 0}:${lastEv?.accountKey || ''}|${srcParts.join(',')}`;
+}
+
+function sourceStatWithWal(kind, filePath) {
+  let mainStat;
+  try { mainStat = fs.statSync(filePath); } catch { return null; }
+  let mtimeMs = mainStat.mtimeMs;
+  let size = mainStat.size;
+  let stamp = `${mainStat.size}:${mainStat.mtimeMs}`;
+  if (kind === 'ide') {
+    try {
+      const walStat = fs.statSync(`${filePath}-wal`);
+      if (walStat.size > 0) {
+        stamp = `${stamp}|${walStat.size}:${walStat.mtimeMs}`;
+        if (walStat.mtimeMs > mtimeMs) mtimeMs = walStat.mtimeMs;
+      }
+    } catch {}
+  }
+  return { mtimeMs, size, stamp };
+}
+
 function sampleAuthSources(options = {}) {
   const nowMs = options.nowMs ?? Date.now();
   const sources = options.sources || discoverAgySources(options);
   const stateDir = defaultStateDir(options);
+  const mem = getMemState(stateDir);
   const timelineFile = path.join(stateDir, 'agy-auth-timeline.json');
-  const timeline = readJsonSafe(timelineFile, null) || {
-    version: TIMELINE_VERSION,
-    trackingSinceMs: nowMs,
-    sources: {},
-    events: []
-  };
-  if (timeline.version !== TIMELINE_VERSION || !Array.isArray(timeline.events)) {
-    timeline.version = TIMELINE_VERSION;
-    timeline.trackingSinceMs = nowMs;
-    timeline.sources = {};
-    timeline.events = [];
+  const diskStamp = fileStamp(timelineFile);
+
+  let timeline = mem.timeline;
+  if (!timeline || mem.timelineFileStamp !== diskStamp) {
+    timeline = diskStamp ? readJsonSafe(timelineFile, null) : null;
+    if (!timeline || timeline.version !== TIMELINE_VERSION || !Array.isArray(timeline.events)) {
+      timeline = {
+        version: TIMELINE_VERSION,
+        trackingSinceMs: nowMs,
+        sources: {},
+        events: []
+      };
+    }
+    mem.timeline = timeline;
+    mem.timelineFileStamp = diskStamp;
   }
-  let dirty = !fs.existsSync(timelineFile);
+
+  let persistDirty = !diskStamp;
 
   const checkSource = (kind, filePath, reader) => {
-    let stat;
-    try { stat = fs.statSync(filePath); } catch { return; }
+    const info = sourceStatWithWal(kind, filePath);
+    if (!info) return;
     const prev = timeline.sources[filePath];
-    if (prev && prev.mtimeMs === stat.mtimeMs && prev.size === stat.size) return;
+    if (prev) {
+      if (prev.stamp ? prev.stamp === info.stamp : (prev.mtimeMs === info.mtimeMs && prev.size === info.size)) {
+        return;
+      }
+    }
     const email = reader(filePath);
     const accountKey = accountKeyForEmail(email);
     const hint = maskEmailHint(email);
-    const changed = accountKey && (!prev || prev.accountKey !== accountKey);
+    const changed = Boolean(accountKey && (!prev || prev.accountKey !== accountKey));
+    const hintChanged = Boolean(hint && prev && prev.accountKey === accountKey && prev.hint !== hint);
     timeline.sources[filePath] = {
       kind,
-      mtimeMs: stat.mtimeMs,
-      size: stat.size,
+      mtimeMs: info.mtimeMs,
+      size: info.size,
+      stamp: info.stamp,
       accountKey: accountKey || prev?.accountKey || '',
       hint: hint || prev?.hint || '',
       observedAtMs: nowMs
     };
-    dirty = true;
     if (changed) {
-      const eventTs = prev ? Math.min(nowMs, Math.max(stat.mtimeMs, prev.observedAtMs || 0)) : nowMs;
+      persistDirty = true;
+      const eventTs = prev ? Math.min(nowMs, Math.max(info.mtimeMs, prev.observedAtMs || 0)) : nowMs;
       timeline.events.push({ tsMs: eventTs, kind, source: path.basename(filePath), accountKey, hint });
       if (timeline.events.length > MAX_TIMELINE_EVENTS) {
         timeline.events = timeline.events.slice(-MAX_TIMELINE_EVENTS);
       }
+    } else if (hintChanged) {
+      persistDirty = true;
     }
   };
 
   for (const file of sources.ideStates) checkSource('ide', file, readIdeStateEmail);
   for (const file of sources.cliOauthFiles) checkSource('cli', file, readOauthEmail);
 
-  if (dirty && options.persist !== false) {
-    try { writeJsonAtomic(timelineFile, timeline); } catch {}
+  if (persistDirty && options.persist !== false) {
+    try {
+      writeJsonAtomic(timelineFile, timeline);
+      mem.timelineFileStamp = fileStamp(timelineFile);
+    } catch {}
   }
   return timeline;
 }
 
-// --- Protobuf binary decoding (matches tokscale & token-monitor/sessionDetail.js) ---
-function readVarint(buf, offset) {
-  let value = 0n;
-  for (let shift = 0n; offset < buf.length && shift <= 63n; shift += 7n) {
-    const byte = buf[offset++];
-    if (shift === 63n && byte > 1) break;
-    value |= BigInt(byte & 127) << shift;
-    if (byte < 128) return { value, offset };
-  }
-  return null;
+// --- Zero-alloc numeric varint protobuf scanner (matches tokscale & sessionDetail.js) ---
+function utf8Slice(buf, start, end) {
+  if (end <= start) return '';
+  return Buffer.from(buf.buffer, buf.byteOffset + start, end - start).toString('utf8');
 }
 
-function readPackedVarints(buf) {
-  const values = [];
-  let offset = 0;
-  while (offset < buf.length) {
-    const res = readVarint(buf, offset);
-    if (!res) break;
-    offset = res.offset;
-    if (res.value <= BigInt(Number.MAX_SAFE_INTEGER)) values.push(Number(res.value));
-  }
-  return values;
-}
-
-function parseProtoAll(buf) {
-  const fields = [];
-  if (!buf || !buf.length) return fields;
-  let offset = 0;
-  while (offset < buf.length) {
-    const key = readVarint(buf, offset);
-    if (!key) break;
-    offset = key.offset;
-    const tag = Number(key.value);
-    const num = Math.floor(tag / 8);
-    if (num < 1 || num > 0x1fffffff) break;
+function scanProto(buf, start, end, onField) {
+  let offset = start;
+  while (offset < end) {
+    let b = buf[offset++];
+    let tag;
+    if (b < 128) {
+      tag = b;
+    } else {
+      tag = b & 0x7f;
+      let mult = 128;
+      let count = 1;
+      while (true) {
+        if (offset >= end || count >= 5) return;
+        b = buf[offset++];
+        tag += (b & 0x7f) * mult;
+        mult *= 128;
+        count += 1;
+        if (b < 128) break;
+      }
+    }
     const wire = tag % 8;
+    const num = Math.floor(tag / 8);
+    if (num < 1 || num > 0x1fffffff) return;
+
     if (wire === 0) {
-      const val = readVarint(buf, offset);
-      if (!val) break;
-      offset = val.offset;
-      fields.push([num, 0, val.value]);
+      if (offset >= end) return;
+      b = buf[offset++];
+      let val;
+      if (b < 128) {
+        val = b;
+      } else {
+        val = b & 0x7f;
+        let mult = 128;
+        let count = 1;
+        let overflow = false;
+        while (true) {
+          if (offset >= end || count >= 10) return;
+          b = buf[offset++];
+          if (count < 7) {
+            val += (b & 0x7f) * mult;
+            mult *= 128;
+          } else if (count === 7) {
+            if (b > 0x0f) overflow = true;
+            else val += b * 562949953421312;
+          } else {
+            if (count === 9 && b > 1) return;
+            overflow = true;
+          }
+          count += 1;
+          if (b < 128) break;
+        }
+        if (overflow) val = -1;
+      }
+      onField(num, 0, val, 0, 0);
     } else if (wire === 2) {
-      const len = readVarint(buf, offset);
-      if (!len) break;
-      const size = Number(len.value);
-      offset = len.offset;
-      if (size < 0 || offset + size > buf.length) break;
-      fields.push([num, 2, buf.subarray(offset, offset + size)]);
+      if (offset >= end) return;
+      b = buf[offset++];
+      let size;
+      if (b < 128) {
+        size = b;
+      } else {
+        size = b & 0x7f;
+        let mult = 128;
+        let count = 1;
+        let overflow = false;
+        while (true) {
+          if (offset >= end || count >= 10) return;
+          b = buf[offset++];
+          if (count < 7) {
+            size += (b & 0x7f) * mult;
+            mult *= 128;
+          } else {
+            if (count === 9 && b > 1) return;
+            overflow = true;
+          }
+          count += 1;
+          if (b < 128) break;
+        }
+        if (overflow) return;
+      }
+      if (size < 0 || offset + size > end) return;
+      onField(num, 2, size, offset, offset + size);
       offset += size;
     } else if (wire === 1) {
-      if (offset + 8 > buf.length) break;
+      if (offset + 8 > end) return;
       offset += 8;
     } else if (wire === 5) {
-      if (offset + 4 > buf.length) break;
+      if (offset + 4 > end) return;
       offset += 4;
     } else {
-      break;
+      return;
     }
   }
-  return fields;
 }
 
-function safeInt(val) {
-  return typeof val === 'bigint' && val >= 0n && val <= BigInt(Number.MAX_SAFE_INTEGER) ? Number(val) : 0;
+function readPackedVarintsInto(buf, start, end, out) {
+  let offset = start;
+  while (offset < end) {
+    let b = buf[offset++];
+    let val;
+    if (b < 128) {
+      val = b;
+    } else {
+      val = b & 0x7f;
+      let mult = 128;
+      let count = 1;
+      let overflow = false;
+      while (true) {
+        if (offset >= end || count >= 10) return;
+        b = buf[offset++];
+        if (count < 7) {
+          val += (b & 0x7f) * mult;
+          mult *= 128;
+        } else if (count === 7) {
+          if (b > 0x0f) overflow = true;
+          else val += b * 562949953421312;
+        } else {
+          if (count === 9 && b > 1) return;
+          overflow = true;
+        }
+        count += 1;
+        if (b < 128) break;
+      }
+      if (overflow) val = -1;
+    }
+    if (val >= 0) out.push(val);
+  }
+}
+
+function safeNonNeg(val) {
+  return val >= 0 ? val : 0;
 }
 
 function readStepTimestampMs(metadataBytes) {
   if (!(metadataBytes instanceof Uint8Array) || !metadataBytes.length) return 0;
-  for (const [fn, wire, val] of parseProtoAll(metadataBytes)) {
-    if (fn === 1 && wire === 2) {
-      for (const [sfn, swire, sval] of parseProtoAll(val)) {
-        if (sfn === 1 && swire === 0) {
-          const sec = safeInt(sval);
-          if (sec >= 1_500_000_000 && sec <= 2_500_000_000) return sec * 1000;
-        }
+  let result = 0;
+  scanProto(metadataBytes, 0, metadataBytes.length, (fn, wire, _val, s, e) => {
+    if (result || fn !== 1 || wire !== 2) return;
+    scanProto(metadataBytes, s, e, (sfn, swire, sval) => {
+      if (!result && sfn === 1 && swire === 0 && sval >= 1_500_000_000 && sval <= 2_500_000_000) {
+        result = sval * 1000;
       }
-    }
-  }
-  return 0;
+    });
+  });
+  return result;
 }
 
 function readTrajectoryTimestampMs(blobBytes) {
   if (!(blobBytes instanceof Uint8Array) || !blobBytes.length) return 0;
-  for (const [fn, wire, val] of parseProtoAll(blobBytes)) {
-    if (fn === 2 && wire === 2) {
-      for (const [sfn, swire, sval] of parseProtoAll(val)) {
-        if (sfn === 1 && swire === 0) {
-          const sec = safeInt(sval);
-          if (sec >= 1_500_000_000 && sec <= 2_500_000_000) return sec * 1000;
-        }
+  let result = 0;
+  scanProto(blobBytes, 0, blobBytes.length, (fn, wire, _val, s, e) => {
+    if (result || fn !== 2 || wire !== 2) return;
+    scanProto(blobBytes, s, e, (sfn, swire, sval) => {
+      if (!result && sfn === 1 && swire === 0 && sval >= 1_500_000_000 && sval <= 2_500_000_000) {
+        result = sval * 1000;
       }
-    }
-  }
-  return 0;
+    });
+  });
+  return result;
 }
 
 function parseGenMetadataRow(bytes) {
   if (!(bytes instanceof Uint8Array) || !bytes.length) return null;
-  let modelBytes = null;
+  let modelStart = -1;
+  let modelEnd = -1;
   const linkedSteps = [];
-  for (const [fn, wire, val] of parseProtoAll(bytes)) {
-    if (fn === 1 && wire === 2) modelBytes = val;
-    else if (fn === 2 && wire === 0) linkedSteps.push(safeInt(val));
-    else if (fn === 2 && wire === 2) linkedSteps.push(...readPackedVarints(val));
-  }
-  if (!modelBytes) return null;
+  scanProto(bytes, 0, bytes.length, (fn, wire, val, s, e) => {
+    if (fn === 1 && wire === 2) { modelStart = s; modelEnd = e; }
+    else if (fn === 2 && wire === 0) linkedSteps.push(safeNonNeg(val));
+    else if (fn === 2 && wire === 2) readPackedVarintsInto(bytes, s, e, linkedSteps);
+  });
+  if (modelStart < 0) return null;
 
-  let usageBytes = null;
+  let usageStart = -1;
+  let usageEnd = -1;
   let modelId = '';
   let rootCascadeId = '';
   let trajectorySource = '';
   let lastStepIndex = -1;
   let genTsMs = 0;
 
-  for (const [fn, wire, val] of parseProtoAll(modelBytes)) {
+  scanProto(bytes, modelStart, modelEnd, (fn, wire, _val, s, e) => {
     if (fn === 4 && wire === 2) {
-      usageBytes = val;
+      usageStart = s;
+      usageEnd = e;
     } else if (fn === 19 && wire === 2) {
-      modelId = Buffer.from(val).toString('utf8').trim();
+      modelId = utf8Slice(bytes, s, e).trim();
     } else if (fn === 9 && wire === 2) {
-      for (const [sfn, swire, sval] of parseProtoAll(val)) {
+      scanProto(bytes, s, e, (sfn, swire, _sval, ss, se) => {
         if (sfn === 4 && swire === 2) {
-          for (const [tsFn, tsWire, tsVal] of parseProtoAll(sval)) {
-            if (tsFn === 1 && tsWire === 0) {
-              const sec = safeInt(tsVal);
-              if (sec >= 1_500_000_000 && sec <= 2_500_000_000) genTsMs = sec * 1000;
+          scanProto(bytes, ss, se, (tsFn, tsWire, tsVal) => {
+            if (tsFn === 1 && tsWire === 0 && tsVal >= 1_500_000_000 && tsVal <= 2_500_000_000) {
+              genTsMs = tsVal * 1000;
             }
-          }
+          });
+        }
+      });
+    } else if (fn === 20 && wire === 2) {
+      let kStart = -1, kEnd = -1, vStart = -1, vEnd = -1;
+      scanProto(bytes, s, e, (kvFn, kvWire, _kvVal, ks, ke) => {
+        if (kvFn === 1 && kvWire === 2) { kStart = ks; kEnd = ke; }
+        else if (kvFn === 2 && kvWire === 2) { vStart = ks; vEnd = ke; }
+      });
+      if (kStart < 0 || vStart < 0) return;
+      const kLen = kEnd - kStart;
+      // Fast length check before decoding utf8
+      if (kLen === 15 || kLen === 17) {
+        const k = utf8Slice(bytes, kStart, kEnd);
+        if (k === 'root_cascade_id') {
+          const v = utf8Slice(bytes, vStart, vEnd);
+          if (UUID_RE.test(v)) rootCascadeId = v.toLowerCase();
+        } else if (k === 'trajectory_source') {
+          trajectorySource = utf8Slice(bytes, vStart, vEnd);
+        } else if (k === 'last_step_index') {
+          const parsed = Number(utf8Slice(bytes, vStart, vEnd));
+          if (Number.isInteger(parsed) && parsed >= 0) lastStepIndex = parsed;
         }
       }
-    } else if (fn === 20 && wire === 2) {
-      let k = '';
-      let v = '';
-      for (const [kvFn, kvWire, kvVal] of parseProtoAll(val)) {
-        if (kvFn === 1 && kvWire === 2) k = Buffer.from(kvVal).toString('utf8');
-        else if (kvFn === 2 && kvWire === 2) v = Buffer.from(kvVal).toString('utf8');
-      }
-      if (k === 'root_cascade_id' && UUID_RE.test(v)) rootCascadeId = v.toLowerCase();
-      else if (k === 'trajectory_source') trajectorySource = v;
-      else if (k === 'last_step_index') {
-        const parsed = Number(v);
-        if (Number.isInteger(parsed) && parsed >= 0) lastStepIndex = parsed;
-      }
     }
-  }
-  if (!usageBytes) return null;
+  });
+  if (usageStart < 0) return null;
 
   let input = 0;
   let outputRaw = 0;
@@ -465,15 +673,19 @@ function parseGenMetadataRow(bytes) {
   let completion = 0;
   let responseId = '';
 
-  for (const [fn, wire, val] of parseProtoAll(usageBytes)) {
-    if (fn === 2 && wire === 0) input = safeInt(val);
-    else if (fn === 3 && wire === 0) outputRaw = safeInt(val);
-    else if (fn === 4 && wire === 0) cacheWrite = safeInt(val);
-    else if (fn === 5 && wire === 0) cacheRead = safeInt(val);
-    else if (fn === 9 && wire === 0) reasoning = safeInt(val);
-    else if (fn === 10 && wire === 0) completion = safeInt(val);
-    else if (fn === 11 && wire === 2) responseId = Buffer.from(val).toString('utf8').trim();
-  }
+  scanProto(bytes, usageStart, usageEnd, (fn, wire, val, s, e) => {
+    if (wire === 0) {
+      if (fn === 2) input = safeNonNeg(val);
+      else if (fn === 3) outputRaw = safeNonNeg(val);
+      else if (fn === 4) cacheWrite = safeNonNeg(val);
+      else if (fn === 5) cacheRead = safeNonNeg(val);
+      else if (fn === 9) reasoning = safeNonNeg(val);
+      else if (fn === 10) completion = safeNonNeg(val);
+    } else if (fn === 11 && wire === 2) {
+      responseId = utf8Slice(bytes, s, e).trim();
+    }
+  });
+
   const output = Math.max(outputRaw, completion + reasoning);
   const total = input + output + cacheRead + cacheWrite;
   if (!total || !Number.isSafeInteger(total)) return null;
@@ -493,7 +705,31 @@ function parseGenMetadataRow(bytes) {
   };
 }
 
-// --- CLI log parser ---
+// --- Fast CLI log parser ---
+function parseGlogTs(line, fileYear, fileMonth) {
+  if (line.length < 14) return 0;
+  const c0 = line.charCodeAt(0);
+  if (c0 !== 73 && c0 !== 87 && c0 !== 69 && c0 !== 70) return 0; // I, W, E, F
+  if (line.charCodeAt(5) !== 32 || line.charCodeAt(8) !== 58 || line.charCodeAt(11) !== 58) return 0;
+  const d1 = line.charCodeAt(1) - 48, d2 = line.charCodeAt(2) - 48;
+  const d3 = line.charCodeAt(3) - 48, d4 = line.charCodeAt(4) - 48;
+  const d6 = line.charCodeAt(6) - 48, d7 = line.charCodeAt(7) - 48;
+  const d9 = line.charCodeAt(9) - 48, d10 = line.charCodeAt(10) - 48;
+  const d12 = line.charCodeAt(12) - 48, d13 = line.charCodeAt(13) - 48;
+  if ((d1 | d2 | d3 | d4 | d6 | d7 | d9 | d10 | d12 | d13) < 0
+    || d1 > 9 || d2 > 9 || d3 > 9 || d4 > 9
+    || d6 > 9 || d7 > 9 || d9 > 9 || d10 > 9 || d12 > 9 || d13 > 9) return 0;
+  const mo = d1 * 10 + d2;
+  const da = d3 * 10 + d4;
+  const hh = d6 * 10 + d7;
+  const mm = d9 * 10 + d10;
+  const ss = d12 * 10 + d13;
+  const yr = (fileMonth === 12 && mo === 1) ? fileYear + 1
+    : (fileMonth === 1 && mo === 12) ? fileYear - 1 : fileYear;
+  const ts = new Date(yr, mo - 1, da, hh, mm, ss).getTime();
+  return Number.isFinite(ts) ? ts : 0;
+}
+
 function parseCliLogFile(filePath) {
   const base = path.basename(filePath);
   const fnMatch = CLI_LOG_FILE_RE.exec(base);
@@ -505,7 +741,6 @@ function parseCliLogFile(filePath) {
   let currentAccount = '';
   let firstTs = 0;
   let lastTs = 0;
-  // Map `${convId}\0${segmentIdx}` -> { convId, startTs, endTs, accountKey, touchTimes }
   let segmentIdx = 0;
   const openSegments = new Map();
   const completedSegments = [];
@@ -525,39 +760,62 @@ function parseCliLogFile(filePath) {
   let text;
   try { text = fs.readFileSync(filePath, 'utf8'); } catch { return { windows: [], accounts: {} }; }
 
-  for (const line of text.split(/\r?\n/)) {
-    let ts = 0;
-    const tm = GLOG_TS_RE.exec(line);
-    if (tm) {
-      const mo = Number(tm[1]);
-      const da = Number(tm[2]);
-      const [hh, mm, ss] = tm[3].split(':').map(Number);
-      const yr = (fileMonth === 12 && mo === 1) ? fileYear + 1
-        : (fileMonth === 1 && mo === 12) ? fileYear - 1 : fileYear;
-      ts = new Date(yr, mo - 1, da, hh, mm, ss).getTime();
-      if (Number.isFinite(ts)) {
-        if (!firstTs) firstTs = ts;
-        lastTs = ts;
-      } else {
-        ts = 0;
+  const lines = text.split('\n');
+  for (let i = 0; i < lines.length; i += 1) {
+    const ts = parseGlogTs(lines[i], fileYear, fileMonth);
+    if (ts) { firstTs = ts; lastTs = ts; break; }
+  }
+
+  let lastScannedTsIdx = -1;
+  const resolveNearestTs = (idx) => {
+    const direct = parseGlogTs(lines[idx], fileYear, fileMonth);
+    if (direct) {
+      if (!firstTs) firstTs = direct;
+      lastTs = direct;
+      lastScannedTsIdx = idx;
+      return direct;
+    }
+    for (let j = idx - 1; j > lastScannedTsIdx && j >= 0; j -= 1) {
+      const prev = parseGlogTs(lines[j], fileYear, fileMonth);
+      if (prev) {
+        if (!firstTs) firstTs = prev;
+        lastTs = prev;
+        lastScannedTsIdx = idx;
+        return prev;
       }
     }
+    return lastTs || firstTs;
+  };
 
-    if (line.includes('applyAuthResult:') || line.includes('authenticated successfully as ')) {
+  for (let i = 0; i < lines.length; i += 1) {
+    const line = lines[i];
+    const hasAuth = line.includes('applyAuthResult:') || line.includes('authenticated successfully as ');
+    const hasConvHint = line.includes('conversation');
+    if (!hasAuth && !hasConvHint) continue;
+
+    let ts = 0;
+    let tsResolved = false;
+    const getTs = () => {
+      if (!tsResolved) { ts = resolveNearestTs(i); tsResolved = true; }
+      return ts;
+    };
+
+    if (hasAuth) {
       const am = AUTH_EMAIL_RE.exec(line);
       if (am) {
         const email = normalizeEmail(am[1]);
         const key = accountKeyForEmail(email);
         if (key) {
+          const t = getTs();
           const hint = maskEmailHint(email);
-          accounts[key] = { hint, lastSeenMs: Math.max(accounts[key]?.lastSeenMs || 0, ts || lastTs || Date.now()) };
+          accounts[key] = { hint, lastSeenMs: Math.max(accounts[key]?.lastSeenMs || 0, t || Date.now()) };
           if (!currentAccount) {
             currentAccount = key;
             for (const seg of openSegments.values()) {
               if (!seg.accountKey) seg.accountKey = key;
             }
           } else if (currentAccount !== key) {
-            closeAllSegments(ts || lastTs);
+            closeAllSegments(t);
             segmentIdx += 1;
             currentAccount = key;
           }
@@ -565,39 +823,47 @@ function parseCliLogFile(filePath) {
       }
     }
 
-    let matchedMarker = false;
-    for (let i = 0; i < CONV_LINE_MARKERS.length; i += 1) {
-      if (line.includes(CONV_LINE_MARKERS[i])) {
-        matchedMarker = true;
-        break;
+    if (hasConvHint) {
+      let matchedMarker = false;
+      for (let m = 0; m < CONV_LINE_MARKERS.length; m += 1) {
+        if (line.includes(CONV_LINE_MARKERS[m])) {
+          matchedMarker = true;
+          break;
+        }
       }
-    }
-    if (matchedMarker) {
-      const cm = UUID_RE.exec(line);
-      if (cm) {
-        const convId = cm[0].toLowerCase();
-        const t = ts || lastTs || firstTs;
-        const mapKey = `${convId}\0${segmentIdx}`;
-        lastConvKey = mapKey;
-        let seg = openSegments.get(mapKey);
-        if (!seg) {
-          seg = { convId, startTs: t, endTs: t, accountKey: currentAccount };
-          openSegments.set(mapKey, seg);
-        } else {
-          if (t && (!seg.startTs || t < seg.startTs)) seg.startTs = t;
-          if (t && (!seg.endTs || t > seg.endTs)) seg.endTs = t;
-          if (currentAccount && !seg.accountKey) seg.accountKey = currentAccount;
+      if (matchedMarker) {
+        const cm = UUID_RE.exec(line);
+        if (cm) {
+          const convId = cm[0].toLowerCase();
+          const t = getTs();
+          const mapKey = `${convId}\0${segmentIdx}`;
+          lastConvKey = mapKey;
+          let seg = openSegments.get(mapKey);
+          if (!seg) {
+            seg = { convId, startTs: t, endTs: t, accountKey: currentAccount };
+            openSegments.set(mapKey, seg);
+          } else {
+            if (t && (!seg.startTs || t < seg.startTs)) seg.startTs = t;
+            if (t && (!seg.endTs || t > seg.endTs)) seg.endTs = t;
+            if (currentAccount && !seg.accountKey) seg.accountKey = currentAccount;
+          }
         }
       }
     }
   }
-  closeAllSegments(lastTs);
+
+  let eofLastTs = lastTs;
+  for (let i = lines.length - 1; i >= 0; i -= 1) {
+    const t = parseGlogTs(lines[i], fileYear, fileMonth);
+    if (t) { eofLastTs = t; break; }
+  }
+  closeAllSegments(eofLastTs);
 
   const windows = [];
   for (const seg of completedSegments) {
     if (!seg.accountKey) continue;
     const startTs = (seg.startTs || firstTs || 0) - 60_000;
-    const endTs = (seg.endTs || lastTs || seg.startTs || 0) + 120_000;
+    const endTs = (seg.endTs || eofLastTs || seg.startTs || 0) + 120_000;
     windows.push([seg.convId, startTs, endTs, seg.accountKey]);
   }
   return { windows, accounts };
@@ -605,12 +871,13 @@ function parseCliLogFile(filePath) {
 
 function parseConversationDb(filePath) {
   const sqlite = loadSqlite();
-  if (!sqlite) return [];
+  if (!sqlite) return null;
   const convId = path.basename(filePath, '.db').toLowerCase();
   if (!UUID_RE.test(convId)) return [];
   let db;
   try {
     db = new sqlite.DatabaseSync(filePath, { readOnly: true });
+    try { db.exec('PRAGMA busy_timeout=250; PRAGMA query_only=ON; PRAGMA temp_store=MEMORY;'); } catch {}
     const tables = new Set(db.prepare("SELECT name FROM sqlite_master WHERE type = 'table' AND name IN ('gen_metadata', 'steps', 'trajectory_metadata_blob')").all().map((r) => r.name));
     if (!tables.has('gen_metadata')) return [];
 
@@ -671,7 +938,7 @@ function parseConversationDb(filePath) {
     }
     return records;
   } catch {
-    return [];
+    return null;
   } finally {
     try { db?.close(); } catch {}
   }
@@ -683,9 +950,9 @@ function parseIdeCacheFile(filePath) {
   const convId = cm ? cm[0].toLowerCase() : base;
   const records = [];
   let text;
-  try { text = fs.readFileSync(filePath, 'utf8'); } catch { return []; }
-  for (const line of text.split(/\r?\n/)) {
-    if (!line.trim()) continue;
+  try { text = fs.readFileSync(filePath, 'utf8'); } catch { return null; }
+  for (const line of text.split('\n')) {
+    if (!line || !line.trim()) continue;
     let obj;
     try { obj = JSON.parse(line); } catch { continue; }
     if (obj.type === 'session_meta') continue;
@@ -713,8 +980,18 @@ function parseIdeCacheFile(filePath) {
   return records;
 }
 
+// 15-minute UTC bucket memoization (lossless across every IANA timezone)
 const dateFormatters = new Map();
+const dateBucketCaches = new Map();
 function localDateKey(tsMs, timeZone = DEFAULT_TIME_ZONE) {
+  let bucketCache = dateBucketCaches.get(timeZone);
+  if (!bucketCache) {
+    bucketCache = new Map();
+    dateBucketCaches.set(timeZone, bucketCache);
+  }
+  const bucket = Math.floor(tsMs / 900_000);
+  let dateStr = bucketCache.get(bucket);
+  if (dateStr !== undefined) return dateStr;
   let fmt = dateFormatters.get(timeZone);
   if (!fmt) {
     fmt = new Intl.DateTimeFormat('en-CA', {
@@ -725,32 +1002,57 @@ function localDateKey(tsMs, timeZone = DEFAULT_TIME_ZONE) {
     });
     dateFormatters.set(timeZone, fmt);
   }
-  const parts = fmt.formatToParts(new Date(tsMs));
+  const parts = fmt.formatToParts(new Date(bucket * 900_000));
   let y = '', m = '', d = '';
   for (const p of parts) {
     if (p.type === 'year') y = p.value;
     else if (p.type === 'month') m = p.value;
     else if (p.type === 'day') d = p.value;
   }
-  return `${y}-${m}-${d}`;
+  dateStr = `${y}-${m}-${d}`;
+  if (bucketCache.size >= MAX_DATE_BUCKET_ENTRIES) bucketCache.clear();
+  bucketCache.set(bucket, dateStr);
+  return dateStr;
 }
 
 function matchCliWindow(windowsByConv, convId, tsMs) {
   const wins = windowsByConv.get(convId);
   if (!wins || wins.length === 0) return '';
-  const exact = wins.filter((w) => tsMs >= w[0] && tsMs <= w[1]);
-  if (exact.length === 1) return exact[0][2];
-  if (exact.length > 1) {
-    // Narrowest window containing tsMs wins
-    exact.sort((a, b) => (a[1] - a[0]) - (b[1] - b[0]) || b[0] - a[0]);
-    return exact[0][2];
+  let exactSingle = '';
+  let exactList = null;
+  for (let i = 0; i < wins.length; i += 1) {
+    const w = wins[i];
+    if (tsMs >= w[0] && tsMs <= w[1]) {
+      if (!exactSingle && !exactList) {
+        exactSingle = w[2];
+      } else {
+        if (!exactList) {
+          exactList = [];
+          for (let j = 0; j < i; j += 1) {
+            if (tsMs >= wins[j][0] && tsMs <= wins[j][1]) exactList.push(wins[j]);
+          }
+        }
+        exactList.push(w);
+      }
+    }
   }
-  const uniqueAccounts = new Set(wins.map((w) => w[2]));
-  if (uniqueAccounts.size === 1) return [...uniqueAccounts][0];
-  // Multiple accounts used this conversation; pick nearest boundary if within 12 hours
+  if (exactList) {
+    exactList.sort((a, b) => (a[1] - a[0]) - (b[1] - b[0]) || b[0] - a[0]);
+    return exactList[0][2];
+  }
+  if (exactSingle) return exactSingle;
+
+  const firstAcct = wins[0][2];
+  let allSame = true;
+  for (let i = 1; i < wins.length; i += 1) {
+    if (wins[i][2] !== firstAcct) { allSame = false; break; }
+  }
+  if (allSame) return firstAcct;
+
   let best = null;
   let bestDist = Infinity;
-  for (const w of wins) {
+  for (let i = 0; i < wins.length; i += 1) {
+    const w = wins[i];
     const dist = Math.min(Math.abs(tsMs - w[0]), Math.abs(tsMs - w[1]));
     if (dist < bestDist) {
       bestDist = dist;
@@ -760,38 +1062,233 @@ function matchCliWindow(windowsByConv, convId, tsMs) {
   return best && bestDist <= 12 * 3600 * 1000 ? best[2] : '';
 }
 
-function matchIdeTimeline(timeline, tsMs) {
-  if (!timeline || !Array.isArray(timeline.events) || !tsMs) return '';
-  const ideEvents = timeline.events.filter((e) => e.kind === 'ide' && ACCOUNT_KEY_RE.test(e.accountKey || ''));
+function extractIdeEvents(timeline) {
+  if (!timeline || !Array.isArray(timeline.events)) return [];
+  const out = [];
+  for (let i = 0; i < timeline.events.length; i += 1) {
+    const e = timeline.events[i];
+    if (e && e.kind === 'ide' && ACCOUNT_KEY_RE.test(e.accountKey || '')) out.push(e);
+  }
+  return out;
+}
+
+function matchIdeTimeline(timeline, tsMs, prefilteredIdeEvents) {
+  if (!timeline || !tsMs) return '';
+  const ideEvents = prefilteredIdeEvents || extractIdeEvents(timeline);
   if (ideEvents.length === 0) return '';
   // Only attribute IDE generations at or after tracking began (with 5-minute startup grace)
   if (tsMs < (timeline.trackingSinceMs || 0) - 300_000) return '';
   let chosen = '';
-  for (const ev of ideEvents) {
+  for (let i = 0; i < ideEvents.length; i += 1) {
+    const ev = ideEvents[i];
     if (ev.tsMs <= tsMs + 120_000) chosen = ev.accountKey;
     else break;
   }
   return chosen || ideEvents[0].accountKey;
 }
 
+// --- Lossless v2 cache helpers ---
+function internModel(cache, modelIndex, model) {
+  const m = String(model || 'unknown').slice(0, 160);
+  let idx = modelIndex.get(m);
+  if (idx === undefined) {
+    idx = cache.models.length;
+    cache.models.push(m);
+    modelIndex.set(m, idx);
+  }
+  return idx;
+}
+
+function encodeDbCacheEntry(cache, modelIndex, records, stamp) {
+  let sharedRoot = undefined;
+  let uniformRoot = true;
+  for (let i = 0; i < records.length; i += 1) {
+    const rRoot = records[i][3] || '';
+    if (sharedRoot === undefined) sharedRoot = rRoot;
+    else if (rRoot !== sharedRoot) { uniformRoot = false; break; }
+  }
+  const hoistedRoot = uniformRoot ? (sharedRoot || '') : null;
+  const compact = new Array(records.length);
+  for (let i = 0; i < records.length; i += 1) {
+    const [respId, tsMs, model, rootId, isCli, input, output, cacheRead, cacheWrite] = records[i];
+    const respHash = compactRespId(respId);
+    const tsSec = tsMs ? Math.round(tsMs / 1000) : 0;
+    const mIdx = internModel(cache, modelIndex, model);
+    if (hoistedRoot === null) {
+      compact[i] = [respHash, tsSec, mIdx, isCli ? 1 : 0, input, output, cacheRead, cacheWrite, rootId || ''];
+    } else {
+      compact[i] = [respHash, tsSec, mIdx, isCli ? 1 : 0, input, output, cacheRead, cacheWrite];
+    }
+  }
+  return { stamp, rootId: hoistedRoot, records: compact };
+}
+
+function encodeIdeCacheEntry(cache, modelIndex, records, mtimeMs, size, filePath) {
+  const base = path.basename(filePath);
+  const cm = UUID_RE.exec(base);
+  const convId = cm ? cm[0].toLowerCase() : base;
+  const compact = new Array(records.length);
+  for (let i = 0; i < records.length; i += 1) {
+    const [respId, tsMs, model, , , input, output, cacheRead, cacheWrite] = records[i];
+    const respHash = compactRespId(respId);
+    const tsSec = tsMs ? Math.round(tsMs / 1000) : 0;
+    const mIdx = internModel(cache, modelIndex, model);
+    compact[i] = [respHash, tsSec, mIdx, input, output, cacheRead, cacheWrite];
+  }
+  return { mtimeMs, size, convId, records: compact };
+}
+
+function loadOrCreateCache(stateDir, mem) {
+  const cacheFile = path.join(stateDir, 'agy-account-cache.json');
+  const diskStamp = fileStamp(cacheFile);
+  if (mem.cache && mem.cacheFileStamp === diskStamp) {
+    return { cache: mem.cache, modelIndex: mem.modelIndex, cacheFile };
+  }
+  let cache = diskStamp ? readJsonSafe(cacheFile, null) : null;
+  if (!cache || cache.version !== CACHE_VERSION || !Array.isArray(cache.models)
+    || !cache.logs || !cache.dbs || !cache.ide) {
+    cache = { version: CACHE_VERSION, models: [], logs: {}, dbs: {}, ide: {} };
+  }
+  const modelIndex = new Map();
+  for (let i = 0; i < cache.models.length; i += 1) {
+    modelIndex.set(cache.models[i], i);
+  }
+  mem.cache = cache;
+  mem.modelIndex = modelIndex;
+  mem.cacheFileStamp = diskStamp;
+  mem.cacheGen += 1;
+  return { cache, modelIndex, cacheFile };
+}
+
 function scanAgyAccounts(options = {}) {
+  const nowMs = options.nowMs ?? Date.now();
   const timeZone = options.timeZone || process.env.TZ || DEFAULT_TIME_ZONE;
   const sources = options.sources || discoverAgySources(options);
   const stateDir = defaultStateDir(options);
-  const timeline = sampleAuthSources({ ...options, sources });
+  const mem = getMemState(stateDir);
+  const timeline = sampleAuthSources({ ...options, sources, nowMs });
 
-  const cacheFile = path.join(stateDir, 'agy-account-cache.json');
-  const cache = readJsonSafe(cacheFile, null) || { version: CACHE_VERSION, logs: {}, dbs: {}, ide: {} };
-  if (cache.version !== CACHE_VERSION) {
-    cache.version = CACHE_VERSION;
-    cache.logs = {};
-    cache.dbs = {};
-    cache.ide = {};
-  }
+  const { cache, modelIndex, cacheFile } = loadOrCreateCache(stateDir, mem);
   let cacheDirty = false;
 
-  // 1. Scan CLI logs incrementally
+  // 1. Validate & incrementally update CLI logs
   const liveLogs = new Set();
+  for (const dir of sources.cliLogDirs) {
+    let entries;
+    try { entries = fs.readdirSync(dir); } catch { continue; }
+    for (let i = 0; i < entries.length; i += 1) {
+      const name = entries[i];
+      if (!CLI_LOG_FILE_RE.test(name)) continue;
+      const fp = path.join(dir, name);
+      let stat;
+      try { stat = fs.statSync(fp); } catch { continue; }
+      liveLogs.add(fp);
+      let cached = cache.logs[fp];
+      if (!cached || cached.mtimeMs !== stat.mtimeMs || cached.size !== stat.size) {
+        const parsed = parseCliLogFile(fp);
+        cached = { mtimeMs: stat.mtimeMs, size: stat.size, ...parsed };
+        cache.logs[fp] = cached;
+        cacheDirty = true;
+      }
+    }
+  }
+  for (const fp of Object.keys(cache.logs)) {
+    if (!liveLogs.has(fp)) { delete cache.logs[fp]; cacheDirty = true; }
+  }
+
+  // 2. Validate & incrementally update CLI .db files (WAL-aware + non-poisoning)
+  const liveDbs = new Set();
+  const liveDbList = []; // [fp, convId]
+  for (const dir of sources.cliConvDirs) {
+    let entries;
+    try { entries = fs.readdirSync(dir); } catch { continue; }
+    for (let i = 0; i < entries.length; i += 1) {
+      const name = entries[i];
+      if (!name.endsWith('.db')) continue;
+      const fp = path.join(dir, name);
+      const stamp = databaseStamp(fp);
+      if (!stamp) continue;
+      liveDbs.add(fp);
+      liveDbList.push([fp, name.slice(0, -3).toLowerCase()]);
+      const cached = cache.dbs[fp];
+      if (!cached || cached.stamp !== stamp) {
+        const records = parseConversationDb(fp);
+        if (records !== null) {
+          cache.dbs[fp] = encodeDbCacheEntry(cache, modelIndex, records, stamp);
+          cacheDirty = true;
+        }
+        // On SQLite transient/read error (records === null), NEVER poison cache with []!
+      }
+    }
+  }
+  for (const fp of Object.keys(cache.dbs)) {
+    if (!liveDbs.has(fp)) { delete cache.dbs[fp]; cacheDirty = true; }
+  }
+
+  // 3. Validate & incrementally update IDE tokscale cache sessions
+  const liveIde = new Set();
+  const liveIdeList = [];
+  for (const dir of sources.ideCacheDirs) {
+    let entries;
+    try { entries = fs.readdirSync(dir); } catch { continue; }
+    for (let i = 0; i < entries.length; i += 1) {
+      const name = entries[i];
+      if (!name.endsWith('.jsonl')) continue;
+      const fp = path.join(dir, name);
+      let stat;
+      try { stat = fs.statSync(fp); } catch { continue; }
+      liveIde.add(fp);
+      liveIdeList.push(fp);
+      const cached = cache.ide[fp];
+      if (!cached || cached.mtimeMs !== stat.mtimeMs || cached.size !== stat.size) {
+        const records = parseIdeCacheFile(fp);
+        if (records !== null) {
+          cache.ide[fp] = encodeIdeCacheEntry(cache, modelIndex, records, stat.mtimeMs, stat.size, fp);
+          cacheDirty = true;
+        }
+      }
+    }
+  }
+  for (const fp of Object.keys(cache.ide)) {
+    if (!liveIde.has(fp)) { delete cache.ide[fp]; cacheDirty = true; }
+  }
+
+  if (cacheDirty) {
+    mem.cacheGen += 1;
+    if (options.persist !== false) {
+      try {
+        writeJsonAtomic(cacheFile, cache);
+        mem.cacheFileStamp = fileStamp(cacheFile);
+      } catch {}
+    }
+  }
+
+  // 15s scan memoization when zero files, timeline, timezone, or source dirs changed
+  const sourcesKey = [
+    ...sources.cliLogDirs, '|',
+    ...sources.cliConvDirs, '|',
+    ...sources.ideCacheDirs
+  ].join(';');
+  const tlSig = timelineSignature(timeline);
+  const prevScan = mem.lastScan;
+  if (
+    !cacheDirty
+    && prevScan
+    && nowMs >= prevScan.atMs
+    && (nowMs - prevScan.atMs) < SCAN_MEMO_TTL_MS
+    && prevScan.cacheGen === mem.cacheGen
+    && prevScan.timeZone === timeZone
+    && prevScan.sourcesKey === sourcesKey
+    && prevScan.tlSig === tlSig
+    && prevScan.logCount === liveLogs.size
+    && prevScan.dbCount === liveDbs.size
+    && prevScan.ideCount === liveIde.size
+  ) {
+    return prevScan.result;
+  }
+
+  // 4. Aggregate from v2 cache
+  const models = cache.models;
   const windowsByConv = new Map();
   const accountsMeta = {};
 
@@ -807,40 +1304,24 @@ function scanAgyAccounts(options = {}) {
   for (const ev of timeline.events || []) recordMeta(ev.accountKey, ev.hint, ev.tsMs);
   for (const src of Object.values(timeline.sources || {})) recordMeta(src.accountKey, src.hint, src.observedAtMs);
 
-  for (const dir of sources.cliLogDirs) {
-    let entries;
-    try { entries = fs.readdirSync(dir); } catch { continue; }
-    for (const name of entries) {
-      if (!CLI_LOG_FILE_RE.test(name)) continue;
-      const fp = path.join(dir, name);
-      let stat;
-      try { stat = fs.statSync(fp); } catch { continue; }
-      liveLogs.add(fp);
-      let cached = cache.logs[fp];
-      if (!cached || cached.mtimeMs !== stat.mtimeMs || cached.size !== stat.size) {
-        const parsed = parseCliLogFile(fp);
-        cached = { mtimeMs: stat.mtimeMs, size: stat.size, ...parsed };
-        cache.logs[fp] = cached;
-        cacheDirty = true;
-      }
-      for (const [key, meta] of Object.entries(cached.accounts || {})) {
-        recordMeta(key, meta.hint, meta.lastSeenMs);
-      }
-      for (const [convId, startTs, endTs, accountKey] of cached.windows || []) {
-        let list = windowsByConv.get(convId);
-        if (!list) { list = []; windowsByConv.set(convId, list); }
-        list.push([startTs, endTs, accountKey]);
-      }
+  for (const fp of liveLogs) {
+    const cached = cache.logs[fp];
+    if (!cached) continue;
+    for (const [key, meta] of Object.entries(cached.accounts || {})) {
+      recordMeta(key, meta.hint, meta.lastSeenMs);
+    }
+    const wins = cached.windows || [];
+    for (let i = 0; i < wins.length; i += 1) {
+      const w = wins[i];
+      let list = windowsByConv.get(w[0]);
+      if (!list) { list = []; windowsByConv.set(w[0], list); }
+      list.push([w[1], w[2], w[3]]);
     }
   }
-  for (const fp of Object.keys(cache.logs)) {
-    if (!liveLogs.has(fp)) { delete cache.logs[fp]; cacheDirty = true; }
-  }
 
-  // 2. Scan CLI .db files incrementally
-  const liveDbs = new Set();
+  const ideEvents = extractIdeEvents(timeline);
   const seenResponseIds = new Set();
-  const dailyMap = new Map(); // date -> Map(accountKey -> { tokens, messages, cacheReadTokens, cacheWriteTokens, outputTokens, inputTokens, perModel })
+  const dailyMap = new Map();
 
   const addGen = (date, accountKey, model, input, output, cacheRead, cacheWrite) => {
     const total = input + output + cacheRead + cacheWrite;
@@ -859,95 +1340,95 @@ function scanAgyAccounts(options = {}) {
     bucket.cacheWriteTokens += cacheWrite;
     bucket.messages += 1;
     const mKey = String(model || 'unknown').slice(0, 160);
-    const m = bucket.perModel[mKey] || { tokens: 0, inputTokens: 0, outputTokens: 0, cacheReadTokens: 0, cacheWriteTokens: 0, messages: 0 };
+    let m = bucket.perModel[mKey];
+    if (!m) {
+      m = { tokens: 0, inputTokens: 0, outputTokens: 0, cacheReadTokens: 0, cacheWriteTokens: 0, messages: 0 };
+      bucket.perModel[mKey] = m;
+    }
     m.tokens += total;
     m.inputTokens += input;
     m.outputTokens += output;
     m.cacheReadTokens += cacheRead;
     m.cacheWriteTokens += cacheWrite;
     m.messages += 1;
-    bucket.perModel[mKey] = m;
   };
 
-  for (const dir of sources.cliConvDirs) {
-    let entries;
-    try { entries = fs.readdirSync(dir); } catch { continue; }
-    for (const name of entries) {
-      if (!name.endsWith('.db')) continue;
-      const fp = path.join(dir, name);
-      const convId = name.slice(0, -3).toLowerCase();
-      let stat;
-      try { stat = fs.statSync(fp); } catch { continue; }
-      liveDbs.add(fp);
-      let cached = cache.dbs[fp];
-      if (!cached || cached.mtimeMs !== stat.mtimeMs || cached.size !== stat.size) {
-        const records = parseConversationDb(fp);
-        cached = { mtimeMs: stat.mtimeMs, size: stat.size, records };
-        cache.dbs[fp] = cached;
-        cacheDirty = true;
+  for (let d = 0; d < liveDbList.length; d += 1) {
+    const [fp, convId] = liveDbList[d];
+    const cached = cache.dbs[fp];
+    if (!cached || !Array.isArray(cached.records)) continue;
+    const hoistedRoot = cached.rootId;
+    const recs = cached.records;
+    for (let i = 0; i < recs.length; i += 1) {
+      const rec = recs[i];
+      const respHash = rec[0];
+      if (respHash) {
+        if (seenResponseIds.has(respHash)) continue;
+        seenResponseIds.add(respHash);
       }
-      for (const rec of cached.records || []) {
-        const [respId, tsMs, model, rootId, isCli, input, output, cacheRead, cacheWrite] = rec;
-        if (respId) {
-          if (seenResponseIds.has(respId)) continue;
-          seenResponseIds.add(respId);
-        }
-        if (!tsMs) continue;
-        let accountKey = matchCliWindow(windowsByConv, convId, tsMs);
-        if (!accountKey && rootId) accountKey = matchCliWindow(windowsByConv, rootId, tsMs);
-        if (!accountKey && !isCli) accountKey = matchIdeTimeline(timeline, tsMs);
-        if (!accountKey) accountKey = 'unattributed';
-        const date = localDateKey(tsMs, timeZone);
-        addGen(date, accountKey, model, input, output, cacheRead, cacheWrite);
-      }
+      const tsSec = rec[1];
+      if (!tsSec) continue;
+      const tsMs = tsSec * 1000;
+      const model = models[rec[2]] || 'unknown';
+      const isCli = rec[3];
+      const input = rec[4];
+      const output = rec[5];
+      const cacheRead = rec[6];
+      const cacheWrite = rec[7];
+      const rootId = hoistedRoot === null ? (rec[8] || '') : hoistedRoot;
+
+      let accountKey = matchCliWindow(windowsByConv, convId, tsMs);
+      if (!accountKey && rootId) accountKey = matchCliWindow(windowsByConv, rootId, tsMs);
+      if (!accountKey && !isCli) accountKey = matchIdeTimeline(timeline, tsMs, ideEvents);
+      if (!accountKey) accountKey = 'unattributed';
+      const date = localDateKey(tsMs, timeZone);
+      addGen(date, accountKey, model, input, output, cacheRead, cacheWrite);
     }
   }
-  for (const fp of Object.keys(cache.dbs)) {
-    if (!liveDbs.has(fp)) { delete cache.dbs[fp]; cacheDirty = true; }
-  }
 
-  // 3. Scan IDE tokscale cache sessions incrementally
-  const liveIde = new Set();
-  for (const dir of sources.ideCacheDirs) {
-    let entries;
-    try { entries = fs.readdirSync(dir); } catch { continue; }
-    for (const name of entries) {
-      if (!name.endsWith('.jsonl')) continue;
-      const fp = path.join(dir, name);
-      let stat;
-      try { stat = fs.statSync(fp); } catch { continue; }
-      liveIde.add(fp);
-      let cached = cache.ide[fp];
-      if (!cached || cached.mtimeMs !== stat.mtimeMs || cached.size !== stat.size) {
-        const records = parseIdeCacheFile(fp);
-        cached = { mtimeMs: stat.mtimeMs, size: stat.size, records };
-        cache.ide[fp] = cached;
-        cacheDirty = true;
+  for (let f = 0; f < liveIdeList.length; f += 1) {
+    const fp = liveIdeList[f];
+    const cached = cache.ide[fp];
+    if (!cached || !Array.isArray(cached.records)) continue;
+    const convId = cached.convId || '';
+    const recs = cached.records;
+    for (let i = 0; i < recs.length; i += 1) {
+      const rec = recs[i];
+      const respHash = rec[0];
+      if (respHash) {
+        if (seenResponseIds.has(respHash)) continue;
+        seenResponseIds.add(respHash);
       }
-      for (const rec of cached.records || []) {
-        const [respId, tsMs, model, , , input, output, cacheRead, cacheWrite, convId] = rec;
-        if (respId) {
-          if (seenResponseIds.has(respId)) continue;
-          seenResponseIds.add(respId);
-        }
-        if (!tsMs) continue;
-        let accountKey = matchCliWindow(windowsByConv, convId, tsMs);
-        if (!accountKey) accountKey = matchIdeTimeline(timeline, tsMs);
-        if (!accountKey) accountKey = 'unattributed';
-        const date = localDateKey(tsMs, timeZone);
-        addGen(date, accountKey, model, input, output, cacheRead, cacheWrite);
-      }
+      const tsSec = rec[1];
+      if (!tsSec) continue;
+      const tsMs = tsSec * 1000;
+      const model = models[rec[2]] || 'unknown';
+      const input = rec[3];
+      const output = rec[4];
+      const cacheRead = rec[5];
+      const cacheWrite = rec[6];
+
+      let accountKey = matchCliWindow(windowsByConv, convId, tsMs);
+      if (!accountKey) accountKey = matchIdeTimeline(timeline, tsMs, ideEvents);
+      if (!accountKey) accountKey = 'unattributed';
+      const date = localDateKey(tsMs, timeZone);
+      addGen(date, accountKey, model, input, output, cacheRead, cacheWrite);
     }
   }
-  for (const fp of Object.keys(cache.ide)) {
-    if (!liveIde.has(fp)) { delete cache.ide[fp]; cacheDirty = true; }
-  }
 
-  if (cacheDirty && options.persist !== false) {
-    try { writeJsonAtomic(cacheFile, cache); } catch {}
-  }
-
-  return { accountsMeta, dailyMap };
+  const result = { accountsMeta, dailyMap };
+  mem.lastScan = {
+    atMs: nowMs,
+    cacheGen: mem.cacheGen,
+    timeZone,
+    sourcesKey,
+    tlSig,
+    logCount: liveLogs.size,
+    dbCount: liveDbs.size,
+    ideCount: liveIde.size,
+    result
+  };
+  return result;
 }
 
 function weightedUnits(entry) {
@@ -958,6 +1439,20 @@ function weightedUnits(entry) {
     + (entry.outputTokens || 0) * 5.0;
 }
 
+function hashDayEntry(dayEntry) {
+  return crypto.createHash('sha256').update(JSON.stringify(dayEntry)).digest('base64url').slice(0, 16);
+}
+
+function hashAccountsMeta(accounts) {
+  const pairs = Object.keys(accounts).sort().map((k) => [k, accounts[k]?.hint || '']);
+  return JSON.stringify(pairs);
+}
+
+function getAckedHash(ackedDayHashes, date) {
+  if (!ackedDayHashes) return undefined;
+  return ackedDayHashes instanceof Map ? ackedDayHashes.get(date) : ackedDayHashes[date];
+}
+
 function buildAgyAccountsPayload(ingestPayload, options = {}) {
   const { accountsMeta, dailyMap } = scanAgyAccounts(options);
   const dailyRows = Array.isArray(ingestPayload?.history?.daily) ? ingestPayload.history.daily : [];
@@ -965,6 +1460,8 @@ function buildAgyAccountsPayload(ingestPayload, options = {}) {
   const dates = [...dailyMap.keys()].sort();
   const usedAccounts = new Set();
   const daily = [];
+  const ackedDayHashes = options.ackedDayHashes || null;
+  const collectDayHashes = options.collectDayHashes instanceof Map ? options.collectDayHashes : null;
 
   for (const date of dates) {
     const byAcct = dailyMap.get(date);
@@ -973,7 +1470,6 @@ function buildAgyAccountsPayload(ingestPayload, options = {}) {
     const agyClient = tsDay?.perClient?.antigravity || null;
     const tsModels = tsDay?.perModel || {};
 
-    // Compute per-model weighted sum across all accounts on this day so costs reconcile cleanly
     const modelWeightTotals = new Map();
     const modelTokenTotals = new Map();
     let dayWeightTotal = 0;
@@ -986,7 +1482,6 @@ function buildAgyAccountsPayload(ingestPayload, options = {}) {
       }
     }
 
-    // First estimate each account's model costs from tokscale's daily perModel cost rate
     const rawAccountEntries = {};
     let rawDayCostSum = 0;
     for (const [accountKey, bucket] of byAcct.entries()) {
@@ -998,7 +1493,6 @@ function buildAgyAccountsPayload(ingestPayload, options = {}) {
         if (tsModel && tsModel.cost > 0 && tsModel.tokens > 0) {
           const totalMWeight = modelWeightTotals.get(model) || 1;
           const totalMTokens = modelTokenTotals.get(model) || 1;
-          // If this model is used by multiple clients on the same day, cap to our AGY share of model tokens
           const agyModelCost = tsModel.tokens > totalMTokens
             ? tsModel.cost * (totalMTokens / tsModel.tokens)
             : tsModel.cost;
@@ -1031,7 +1525,6 @@ function buildAgyAccountsPayload(ingestPayload, options = {}) {
       };
     }
 
-    // Scale gently to match tokscale's authoritative daily antigravity cost when available
     if (agyClient && agyClient.cost > 0 && rawDayCostSum > 0) {
       const scale = agyClient.cost / rawDayCostSum;
       for (const entry of Object.values(rawAccountEntries)) {
@@ -1052,7 +1545,16 @@ function buildAgyAccountsPayload(ingestPayload, options = {}) {
     for (const key of Object.keys(rawAccountEntries)) {
       if (ACCOUNT_KEY_RE.test(key)) usedAccounts.add(key);
     }
-    daily.push({ date, accounts: rawAccountEntries });
+
+    const dayEntry = { date, accounts: rawAccountEntries };
+    if (ackedDayHashes || collectDayHashes) {
+      const digest = hashDayEntry(dayEntry);
+      if (ackedDayHashes && getAckedHash(ackedDayHashes, date) === digest) {
+        continue;
+      }
+      if (collectDayHashes) collectDayHashes.set(date, digest);
+    }
+    daily.push(dayEntry);
   }
 
   const accounts = {};
@@ -1065,7 +1567,46 @@ function buildAgyAccountsPayload(ingestPayload, options = {}) {
     };
   }
 
+  const accountsKey = hashAccountsMeta(accounts);
+  if (typeof options.onAccountsKey === 'function') options.onAccountsKey(accountsKey);
+
+  // When doing incremental delta filtering and neither daily rows nor account roster/hints changed,
+  // emit an empty envelope so callers skip attaching agyAccounts on idle ticks.
+  if (ackedDayHashes && daily.length === 0 && options.ackedAccountsKey === accountsKey) {
+    return { version: 1, accounts: {}, daily: [] };
+  }
+
   return { version: 1, accounts, daily };
+}
+
+function trimAgyAccountsSinglePass(agyAccounts, maxBytes, collectDayHashes) {
+  const headerBytes = Buffer.byteLength(JSON.stringify({
+    version: agyAccounts.version,
+    accounts: agyAccounts.accounts,
+    daily: []
+  }), 'utf8');
+  if (headerBytes > maxBytes) return null;
+  const daily = agyAccounts.daily;
+  if (daily.length === 0) return agyAccounts;
+
+  const budget = maxBytes - headerBytes;
+  let used = 0;
+  let keepFrom = daily.length;
+  for (let i = daily.length - 1; i >= 0; i -= 1) {
+    const rowBytes = Buffer.byteLength(JSON.stringify(daily[i]), 'utf8') + (keepFrom < daily.length ? 1 : 0);
+    if (used + rowBytes > budget) break;
+    used += rowBytes;
+    keepFrom = i;
+  }
+  if (keepFrom === 0) return agyAccounts;
+  if (collectDayHashes instanceof Map) {
+    for (let i = 0; i < keepFrom; i += 1) {
+      collectDayHashes.delete(daily[i].date);
+    }
+  }
+  if (keepFrom >= daily.length) return null;
+  agyAccounts.daily = daily.slice(keepFrom);
+  return agyAccounts;
 }
 
 function enrichIngestPayload(payload, options = {}) {
@@ -1076,23 +1617,32 @@ function enrichIngestPayload(payload, options = {}) {
   const agyAccounts = buildAgyAccountsPayload(payload, options);
   if (Object.keys(agyAccounts.accounts).length === 0 && agyAccounts.daily.length === 0) return payload;
   const maxBytes = options.maxBytes ?? 512 * 1024;
-  if (Buffer.byteLength(JSON.stringify(agyAccounts)) > maxBytes && agyAccounts.daily.length > 90) {
-    agyAccounts.daily = agyAccounts.daily.slice(-180);
-    while (agyAccounts.daily.length > 31 && Buffer.byteLength(JSON.stringify(agyAccounts)) > maxBytes) {
-      agyAccounts.daily = agyAccounts.daily.slice(Math.ceil(agyAccounts.daily.length / 4));
-    }
-  }
-  return { ...payload, agyAccounts };
+  const trimmed = trimAgyAccountsSinglePass(agyAccounts, maxBytes, options.collectDayHashes);
+  if (!trimmed || (Object.keys(trimmed.accounts).length === 0 && trimmed.daily.length === 0)) return payload;
+  return { ...payload, agyAccounts: trimmed };
 }
 
 function startAuthWatcher(options = {}) {
   if (String(options.env?.TOKEN_MONITOR_AGY_ACCOUNTS_ENABLED ?? process.env.TOKEN_MONITOR_AGY_ACCOUNTS_ENABLED ?? '1') === '0') {
     return { stop() {} };
   }
-  try { sampleAuthSources(options); } catch {}
+  const rediscoverMs = options.rediscoverIntervalMs ?? SOURCE_REDISCOVER_INTERVAL_MS;
+  let cachedSources = options.sources || null;
+  let lastDiscoverAt = cachedSources ? Date.now() : 0;
+
+  const tick = () => {
+    const now = Date.now();
+    if (!options.sources && (!cachedSources || now - lastDiscoverAt >= rediscoverMs)) {
+      cachedSources = discoverAgySources(options);
+      lastDiscoverAt = now;
+    }
+    sampleAuthSources({ ...options, sources: cachedSources || discoverAgySources(options), nowMs: now });
+  };
+
+  try { tick(); } catch {}
   const intervalMs = options.intervalMs ?? AUTH_WATCH_INTERVAL_MS;
   const timer = setInterval(() => {
-    try { sampleAuthSources(options); } catch {}
+    try { tick(); } catch {}
   }, intervalMs);
   if (typeof timer.unref === 'function') timer.unref();
   return { stop() { clearInterval(timer); } };
@@ -1119,19 +1669,29 @@ function summarizeLocalAccounts(options = {}) {
   return [...totals.values()].sort((a, b) => b.tokens - a.tokens || a.accountKey.localeCompare(b.accountKey));
 }
 
+function resetMemoryCaches(stateDir) {
+  if (stateDir) memStateByDir.delete(path.resolve(stateDir));
+  else memStateByDir.clear();
+}
+
 module.exports = {
   ACCOUNT_KEY_RE,
+  CACHE_VERSION,
   normalizeEmail,
   accountKeyForEmail,
   maskEmailHint,
+  compactRespId,
+  databaseStamp,
   discoverAgySources,
   sampleAuthSources,
   parseCliLogFile,
   parseConversationDb,
   parseIdeCacheFile,
+  localDateKey,
   scanAgyAccounts,
   buildAgyAccountsPayload,
   enrichIngestPayload,
   startAuthWatcher,
-  summarizeLocalAccounts
+  summarizeLocalAccounts,
+  resetMemoryCaches
 };

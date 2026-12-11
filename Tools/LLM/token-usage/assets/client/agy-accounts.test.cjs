@@ -49,13 +49,14 @@ function pbGenMetadata({ stepIndex, responseId, modelId, rootCascadeId, input, o
   ]);
 }
 
-function createConvDb(filePath, steps, gens) {
+function createConvDb(filePath, steps, gens, { wal = false } = {}) {
   fs.mkdirSync(path.dirname(filePath), { recursive: true });
   const db = new DatabaseSync(filePath);
-  db.exec('CREATE TABLE steps (idx INTEGER PRIMARY KEY, metadata BLOB); CREATE TABLE gen_metadata (idx INTEGER PRIMARY KEY, data BLOB);');
-  const insStep = db.prepare('INSERT INTO steps (idx, metadata) VALUES (?, ?)');
+  if (wal) db.exec('PRAGMA journal_mode=WAL;');
+  db.exec('CREATE TABLE IF NOT EXISTS steps (idx INTEGER PRIMARY KEY, metadata BLOB); CREATE TABLE IF NOT EXISTS gen_metadata (idx INTEGER PRIMARY KEY, data BLOB);');
+  const insStep = db.prepare('INSERT OR REPLACE INTO steps (idx, metadata) VALUES (?, ?)');
   for (const [idx, tsSec] of steps) insStep.run(idx, pbStepMetadata(tsSec));
-  const insGen = db.prepare('INSERT INTO gen_metadata (idx, data) VALUES (?, ?)');
+  const insGen = db.prepare('INSERT OR REPLACE INTO gen_metadata (idx, data) VALUES (?, ?)');
   gens.forEach((g, i) => insGen.run(i, pbGenMetadata(g)));
   db.close();
 }
@@ -201,4 +202,241 @@ test('tracks Antigravity IDE state.vscdb account switches across time without mi
   assert.equal(dec8.accounts.unattributed.tokens, 1200);
   assert.equal(dec10.accounts[key1].tokens, 10000);
   assert.equal(dec10.accounts[key2].tokens, 20000);
+});
+
+test('Lossless v2 cache round-trip, WAL stamp detection, and SQLite error non-poisoning', (t) => {
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), 'agy-v2-test-'));
+  const stateDir = path.join(home, 'agent-state');
+  t.after(() => {
+    agy.resetMemoryCaches(stateDir);
+    fs.rmSync(home, { recursive: true, force: true });
+  });
+
+  const email = 'cache.v2@gmail.com';
+  const key = agy.accountKeyForEmail(email);
+  const convId = '44444444-4444-4444-8444-444444444444';
+  const subId = '55555555-5555-4555-8555-555555555555';
+  const brokenId = '66666666-6666-4666-8666-666666666666';
+
+  const logDir = path.join(home, '.gemini', 'antigravity-cli', 'log');
+  fs.mkdirSync(logDir, { recursive: true });
+  fs.writeFileSync(path.join(logDir, 'cli-20261210_110000.log'), [
+    `I1210 11:00:01.000 1 server.go:10] applyAuthResult: email=${email}`,
+    `I1210 11:00:02.000 1 server.go:20] Resuming conversation ${convId}`
+  ].join('\n'));
+
+  const convDir = path.join(home, '.gemini', 'antigravity-cli', 'conversations');
+  const t1 = Math.floor(new Date(2026, 11, 10, 11, 1, 0).getTime() / 1000);
+  const mainDbPath = path.join(convDir, `${convId}.db`);
+  const subDbPath = path.join(convDir, `${subId}.db`);
+  const brokenDbPath = path.join(convDir, `${brokenId}.db`);
+
+  createConvDb(mainDbPath, [[1, t1]], [
+    { stepIndex: 1, responseId: 'very-long-response-id-for-v2-hashing', modelId: 'gemini-4-neon', input: 1000, output: 500, cacheRead: 2500, cacheWrite: 0 }
+  ], { wal: true });
+  createConvDb(subDbPath, [[1, t1 + 5]], [
+    { stepIndex: 1, responseId: 'subagent-response-id', modelId: 'gemini-4-neon', rootCascadeId: convId, input: 400, output: 100, cacheRead: 500, cacheWrite: 0 }
+  ]);
+  // Corrupt/unreadable DB file -> parseConversationDb must return null and NEVER poison cache with []
+  fs.writeFileSync(brokenDbPath, 'not-a-valid-sqlite-database-file');
+  assert.equal(agy.parseConversationDb(brokenDbPath), null);
+
+  const opts = { homeDir: home, stateDir, env: {}, platform: 'linux', timeZone: 'Asia/Shanghai' };
+  const first = agy.buildAgyAccountsPayload({ history: { daily: [] } }, opts);
+  assert.equal(first.daily.length, 1);
+  assert.equal(first.daily[0].accounts[key].tokens, 5000);
+
+  // Verify v2 cache structure on disk
+  const cacheFile = path.join(stateDir, 'agy-account-cache.json');
+  const rawCache = JSON.parse(fs.readFileSync(cacheFile, 'utf8'));
+  assert.equal(rawCache.version, 2);
+  assert.deepEqual(rawCache.models, ['gemini-4-neon']);
+  assert.equal(rawCache.dbs[subDbPath].rootId, convId, 'rootCascadeId must be hoisted per DB');
+  assert.equal(rawCache.dbs[mainDbPath].records[0][0].length, 10, 'respId must be hashed to 10-char base64url');
+  assert.equal(rawCache.dbs[mainDbPath].records[0][1], t1, 'timestamp must be stored in integer epoch seconds');
+  assert.equal(rawCache.dbs[mainDbPath].records[0][2], 0, 'model must reference shared string table index');
+  assert.equal(Object.hasOwn(rawCache.dbs, brokenDbPath), false, 'failed SQLite read must NOT be cached as []');
+
+  // Replace broken DB with a valid DB while preserving exact same mtime -> must now be picked up (never poisoned!)
+  const oldStat = fs.statSync(brokenDbPath);
+  fs.unlinkSync(brokenDbPath);
+  createConvDb(brokenDbPath, [[1, t1 + 10]], [
+    { stepIndex: 1, responseId: 'recovered-response', modelId: 'gemini-4-carbon', rootCascadeId: convId, input: 200, output: 300, cacheRead: 0, cacheWrite: 0 }
+  ]);
+  fs.utimesSync(brokenDbPath, oldStat.atimeMs / 1000, oldStat.mtimeMs / 1000);
+  const recovered = agy.buildAgyAccountsPayload({ history: { daily: [] } }, { ...opts, nowMs: Date.now() + 20_000 });
+  assert.equal(recovered.daily[0].accounts[key].tokens, 5500);
+
+  // Verify WAL-only write (without modifying main .db mtime/size) triggers cache refresh via databaseStamp
+  const walDb = new DatabaseSync(mainDbPath);
+  walDb.exec('PRAGMA wal_autocheckpoint = 0;');
+  const mainStatBefore = fs.statSync(mainDbPath);
+  walDb.prepare('INSERT INTO steps (idx, metadata) VALUES (?, ?)').run(2, pbStepMetadata(t1 + 20));
+  walDb.prepare('INSERT INTO gen_metadata (idx, data) VALUES (?, ?)').run(1, pbGenMetadata({
+    stepIndex: 2, responseId: 'wal-live-turn', modelId: 'gemini-4-neon', input: 700, output: 300, cacheRead: 0, cacheWrite: 0
+  }));
+  const walStampDuring = agy.databaseStamp(mainDbPath);
+  assert.match(walStampDuring, /\|/, 'non-empty -wal must appear in databaseStamp');
+  assert.equal(fs.statSync(mainDbPath).size, mainStatBefore.size);
+  const afterWal = agy.buildAgyAccountsPayload({ history: { daily: [] } }, { ...opts, nowMs: Date.now() + 40_000 });
+  assert.equal(afterWal.daily[0].accounts[key].tokens, 6500);
+  walDb.close();
+
+  // Verify fresh disk reload (reset memory caches) yields identical v2 round-trip output
+  agy.resetMemoryCaches(stateDir);
+  const reloaded = agy.buildAgyAccountsPayload({ history: { daily: [] } }, { ...opts, nowMs: Date.now() + 60_000 });
+  assert.deepEqual(reloaded, afterWal);
+
+  // Verify 0-byte -wal file is ignored by databaseStamp (prevents readOnly sidecar churn)
+  const zeroWalDb = path.join(convDir, '77777777-7777-4777-8777-777777777777.db');
+  createConvDb(zeroWalDb, [[1, t1]], [], { wal: true });
+  const baseStamp = agy.databaseStamp(zeroWalDb);
+  fs.writeFileSync(`${zeroWalDb}-wal`, Buffer.alloc(0));
+  assert.equal(agy.databaseStamp(zeroWalDb), baseStamp);
+});
+
+test('incremental ackedDayHashes filter emits only changed days and single-pass maxBytes trims oldest days', (t) => {
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), 'agy-incr-test-'));
+  const stateDir = path.join(home, 'agent-state');
+  t.after(() => {
+    agy.resetMemoryCaches(stateDir);
+    fs.rmSync(home, { recursive: true, force: true });
+  });
+
+  const email = 'delta.user@gmail.com';
+  const key = agy.accountKeyForEmail(email);
+  const convId = '88888888-8888-4888-8888-888888888888';
+
+  const logDir = path.join(home, '.gemini', 'antigravity-cli', 'log');
+  fs.mkdirSync(logDir, { recursive: true });
+  fs.writeFileSync(path.join(logDir, 'cli-20261209_100000.log'), [
+    `I1209 10:00:00.000 1 a.go:1] applyAuthResult: email=${email}`,
+    `I1209 10:00:01.000 1 a.go:2] Resuming conversation ${convId}`,
+    `I1210 10:00:01.000 1 a.go:2] Resuming conversation ${convId}`
+  ].join('\n'));
+
+  const convDir = path.join(home, '.gemini', 'antigravity-cli', 'conversations');
+  const tDay1 = Math.floor(new Date(2026, 11, 9, 10, 5, 0).getTime() / 1000);
+  const tDay2 = Math.floor(new Date(2026, 11, 10, 10, 5, 0).getTime() / 1000);
+  const dbPath = path.join(convDir, `${convId}.db`);
+  createConvDb(dbPath, [[1, tDay1], [2, tDay2]], [
+    { stepIndex: 1, responseId: 'd1-r1', modelId: 'gemini-4-neon', input: 1000, output: 500, cacheRead: 0, cacheWrite: 0 },
+    { stepIndex: 2, responseId: 'd2-r1', modelId: 'gemini-4-neon', input: 2000, output: 500, cacheRead: 0, cacheWrite: 0 }
+  ]);
+
+  const baseOpts = { homeDir: home, stateDir, env: {}, platform: 'linux', timeZone: 'Asia/Shanghai' };
+  const ackedDayHashes = new Map();
+  let ackedAccountsKey = '';
+
+  // 1. Full build (no ackedDayHashes) returns both days and collects hashes
+  const full = agy.enrichIngestPayload({ deviceId: 'dev1', history: { daily: [] } }, {
+    ...baseOpts,
+    collectDayHashes: ackedDayHashes,
+    onAccountsKey: (k) => { ackedAccountsKey = k; }
+  });
+  assert.deepEqual(full.agyAccounts.daily.map((d) => d.date), ['2026-12-09', '2026-12-10']);
+  assert.equal(ackedDayHashes.size, 2);
+
+  // 2. Next build with ackedDayHashes + unchanged files returns payload untouched (zero agyAccounts!)
+  const idle = agy.enrichIngestPayload({ deviceId: 'dev1', history: { daily: [] } }, {
+    ...baseOpts,
+    ackedDayHashes,
+    ackedAccountsKey
+  });
+  assert.equal(Object.hasOwn(idle, 'agyAccounts'), false, 'unchanged days + accounts must omit agyAccounts');
+
+  // 3. Add a new turn on day 2 only -> only 2026-12-10 is emitted
+  const db = new DatabaseSync(dbPath);
+  db.prepare('INSERT INTO steps (idx, metadata) VALUES (?, ?)').run(3, pbStepMetadata(tDay2 + 60));
+  db.prepare('INSERT INTO gen_metadata (idx, data) VALUES (?, ?)').run(2, pbGenMetadata({
+    stepIndex: 3, responseId: 'd2-r2', modelId: 'gemini-4-neon', input: 3000, output: 500, cacheRead: 0, cacheWrite: 0
+  }));
+  db.close();
+  const bumped = (Date.now() + 5000) / 1000;
+  fs.utimesSync(dbPath, bumped, bumped);
+  const nextHashes = new Map();
+  const incr = agy.enrichIngestPayload({ deviceId: 'dev1', history: { daily: [] } }, {
+    ...baseOpts,
+    nowMs: Date.now() + 20_000,
+    ackedDayHashes,
+    ackedAccountsKey,
+    collectDayHashes: nextHashes
+  });
+  assert.deepEqual(incr.agyAccounts.daily.map((d) => d.date), ['2026-12-10']);
+  assert.equal(incr.agyAccounts.daily[0].accounts[key].tokens, 6000);
+  assert.equal(nextHashes.has('2026-12-10'), true);
+  assert.equal(nextHashes.has('2026-12-09'), false);
+
+  // 4. Single-pass maxBytes trim keeps newest day only and removes trimmed dates from collectDayHashes
+  const fullBytes = Buffer.byteLength(JSON.stringify(full.agyAccounts), 'utf8');
+  const oneDayBudget = Math.floor(fullBytes * 0.72);
+  const trimHashes = new Map();
+  const trimmed = agy.enrichIngestPayload({ deviceId: 'dev1', history: { daily: [] } }, {
+    ...baseOpts,
+    nowMs: Date.now() + 40_000,
+    maxBytes: oneDayBudget,
+    collectDayHashes: trimHashes
+  });
+  assert.ok(trimmed.agyAccounts);
+  assert.equal(trimmed.agyAccounts.daily.length, 1);
+  assert.equal(trimmed.agyAccounts.daily[0].date, '2026-12-10');
+  assert.ok(Buffer.byteLength(JSON.stringify(trimmed.agyAccounts), 'utf8') <= oneDayBudget);
+  assert.equal(trimHashes.has('2026-12-09'), false, 'trimmed day must not be marked acked');
+  assert.equal(trimHashes.has('2026-12-10'), true);
+});
+
+test('deduplicates --isolated TOKSCALE_CONFIG_DIR IDE sessions and avoids no-op auth timeline rewrites', (t) => {
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), 'agy-iso-test-'));
+  const stateDir = path.join(home, 'agent-state');
+  t.after(() => {
+    agy.resetMemoryCaches(stateDir);
+    fs.rmSync(home, { recursive: true, force: true });
+  });
+
+  const defaultIdeDir = path.join(home, '.config', 'tokscale', 'antigravity-cache', 'sessions');
+  const customTokscaleDir = path.join(home, 'isolated', 'tokscale-cfg');
+  const customIdeDir = path.join(customTokscaleDir, 'antigravity-cache', 'sessions');
+  fs.mkdirSync(defaultIdeDir, { recursive: true });
+  fs.mkdirSync(customIdeDir, { recursive: true });
+  fs.writeFileSync(path.join(defaultIdeDir, 'default.jsonl'), '{}\n');
+
+  // Empty custom dir falls back to default dir too
+  const beforePopulated = agy.discoverAgySources({
+    homeDir: home,
+    platform: 'linux',
+    env: { TOKSCALE_CONFIG_DIR: customTokscaleDir }
+  });
+  assert.equal(beforePopulated.ideCacheDirs.length, 2);
+
+  // Non-empty custom dir uses ONLY TOKSCALE_CONFIG_DIR (no double IDE scan!)
+  fs.writeFileSync(path.join(customIdeDir, 'isolated.jsonl'), '{}\n');
+  const afterPopulated = agy.discoverAgySources({
+    homeDir: home,
+    platform: 'linux',
+    env: { TOKSCALE_CONFIG_DIR: customTokscaleDir }
+  });
+  assert.deepEqual(afterPopulated.ideCacheDirs, [fs.realpathSync(customIdeDir)]);
+
+  // Auth-watcher no-op write suppression when token file refreshes with same email
+  const oauthFile = path.join(home, '.gemini', 'antigravity-cli', 'antigravity-oauth-token');
+  fs.mkdirSync(path.dirname(oauthFile), { recursive: true });
+  fs.writeFileSync(oauthFile, JSON.stringify({ id_token_email: 'same.user@gmail.com', access_token: 'tok-1' }));
+
+  const t0 = Date.UTC(2026, 11, 10, 1, 0, 0);
+  agy.sampleAuthSources({ homeDir: home, stateDir, env: {}, platform: 'linux', nowMs: t0 });
+  const timelineFile = path.join(stateDir, 'agy-auth-timeline.json');
+  const fixedMtime = new Date(t0 - 10_000);
+  fs.utimesSync(timelineFile, fixedMtime, fixedMtime);
+  const mtimeBefore = fs.statSync(timelineFile).mtimeMs;
+
+  // Refresh OAuth token with SAME email (changes size & mtime of oauth file)
+  fs.writeFileSync(oauthFile, JSON.stringify({ id_token_email: 'same.user@gmail.com', access_token: 'tok-2-refreshed-longer' }));
+  agy.sampleAuthSources({ homeDir: home, stateDir, env: {}, platform: 'linux', nowMs: t0 + 60_000 });
+  assert.equal(fs.statSync(timelineFile).mtimeMs, mtimeBefore, 'timeline file must NOT be rewritten when accountKey is unchanged');
+
+  // Switch to a different email -> MUST persist to disk
+  fs.writeFileSync(oauthFile, JSON.stringify({ id_token_email: 'other.user@gmail.com', access_token: 'tok-3' }));
+  agy.sampleAuthSources({ homeDir: home, stateDir, env: {}, platform: 'linux', nowMs: t0 + 120_000 });
+  const tl = JSON.parse(fs.readFileSync(timelineFile, 'utf8'));
+  assert.equal(tl.events.length, 2);
 });

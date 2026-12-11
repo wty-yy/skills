@@ -26,14 +26,14 @@ npm run preview
 
 安装从官方 GitHub 提交解析 `token-monitor` 依赖，并固定其兼容的 Tokscale 基础版本。`--omit=dev` 不安装 Electron。生成的 `package-lock.json` 留在客户端目录，不放入 skill。
 
-生成目录中的 `run.cjs` 从同目录 `.env` 加载配置，再运行官方采集器；无需手工导出密钥。默认开启历史与删除会话归档，关闭项目、会话标题和供应商额度采集。用户需要这些附加功能时再单独配置。
+生成目录中的 `run.cjs` 以**单进程模式**运行：加载同目录 `.env`（缺省回退 `TOKEN_MONITOR_WATCH=0`、`TOKEN_MONITOR_INTERVAL_MS=3600000`、`TOKEN_MONITOR_LIMITS_ENABLED=0`、`RAYON_NUM_THREADS=2`）并在进程内直接挂载官方 `agent.js`（不再常驻额外包装父进程，减少约 45 MiB RSS），同时在 `agent.js` 加载前注入 5 项运行时轻量补丁（无本地 Cursor 数据时静默跳过避免轮询风暴、定价目录按 `mtime/size` 跳过冗余重写、关闭未使用的原生范围扫描、`opencode.db` WAL 感知缓存，以及拦截 `syncPayload` 在增量上传时保留 `history.daily` 费用基准）。网络传输通过首次全量 `POST /api/ingest`（携带 `x-token-usage-agy-delta: 1`）的 200 ACK 动态协商服务端 `capabilities`（`gzip` / `heartbeat` / `agyDelta`）：后续变更走 gzip 压缩（`>= 1 KiB`）的 `POST /api/ingest/delta`（仅附带变更日的 `agyAccounts` 与变更时的 `displayName`），无数据变化时自动降级为 ~78 B 的 `POST /api/ingest/heartbeat`；上传后按需触发异步空闲堆回收。默认开启历史与删除会话归档，关闭项目、会话标题和供应商额度采集。用户需要这些附加功能时再单独配置。
 
 ### 多 Antigravity（AGY）账号自动识别（支持切号与同机双开）
 
 客户端内置 `agy-accounts.cjs`，随 `run.cjs` 自动启用（无需手动切号命令；如需关闭可在 `.env` 设置 `TOKEN_MONITOR_AGY_ACCOUNTS_ENABLED=0`）：
 - **AGY CLI 单号切换与同机多开（如 `agy` + `agy2`）**：自动读取主目录 `~/.gemini/antigravity-cli/log/cli-*.log`、自动发现 `~/.agy*-home/.gemini/antigravity-cli/log/`（亦可通过 `--agy-homes` 或 `.env` 中 `TOKEN_MONITOR_AGY_HOMES=路径1,路径2` 指定自定义多配置目录），结合对话 `.db` 中 `gen_metadata`、`steps.metadata` 时间戳与 `root_cascade_id`（子 Agent / Swarm 自动继承父会话归属），即使同一会话在不同时间切换不同 Gmail 也能按每次生成精准拆分。
-- **AGY IDE 跨平台切号**：自动每 30 秒轻量检测 `state.vscdb`（Linux `~/.config/Antigravity/...`、macOS `~/Library/Application Support/Antigravity/...`、Windows `%APPDATA%\Antigravity\...`）修改时间，仅在变更时读取 `antigravityAuthStatus` 记录本地切号时间线（`state/agy-auth-timeline.json`），将后续 IDE 会话自动归属到对应账号；启用追踪前的历史 IDE 会话诚实计入 `unattributed`，不误归当前账号。
-- **低开销与隐私脱敏**：本地在 `state/agy-account-cache.json` 做按文件 `mtime/size` 增量缓存，热扫描仅约百毫秒；上传时仅携带确定性哈希 ID（`agy_<12位sha256>`，同一 Gmail 在不同用户/不同电脑上生成相同 ID，便于服务端自动汇总共享号）和强脱敏提示（如 `w***1@g***`，仅存服务端私有文件供管理员辨认别名，绝不进入公开接口）。可运行 `npm run accounts` 查看本机识别到的脱敏账号 ID。
+- **AGY IDE 跨平台切号**：自动每 30 秒轻量检测 `state.vscdb`（Linux `~/.config/Antigravity/...`、macOS `~/Library/Application Support/Antigravity/...`、Windows `%APPDATA%\Antigravity\...`）主文件与 `-wal` 时间戳，仅在账号变更时原子更新本地切号时间线（`state/agy-auth-timeline.json`），将后续 IDE 会话自动归属到对应账号；启用追踪前的历史 IDE 会话诚实计入 `unattributed`，不误归当前账号。
+- **低开销与隐私脱敏**：本地在 `state/agy-account-cache.json` 使用**无损 v2 增量缓存**（模型索引表 + 提升 `rootCascadeId` + 秒级时间戳 + 内存态缓存 + WAL 感知 SQLite 校验与读取失败不投毒），缓存体积减半且热扫描低于 20 ms；上传时仅携带确定性哈希 ID（`agy_<12位sha256>`，同一 Gmail 在不同用户/不同电脑上生成相同 ID，便于服务端自动汇总共享号）和强脱敏提示（如 `w***1@g***`，仅存服务端私有文件供管理员辨认别名，绝不进入公开接口）。可运行 `npm run accounts` 查看本机识别到的脱敏账号 ID。
 
 首次安装未指定名称时，脚本在交互终端询问；非交互运行缺少名称时会停止，由 agent 询问用户后以 `--name` 重试。名称保存在 `.env` 的 `TOKEN_MONITOR_DEVICE_NAME`，上传时作为 `displayName` 附加到原生协议。
 
@@ -57,7 +57,7 @@ systemctl --user start token-usage-agent
 
 如果需要退出登录后继续运行，检查 `loginctl show-user "$USER" -p Linger`，按本次任务需要启用该用户的 linger。服务使用 `Restart=always`，因为官方 agent 在 SIGTERM/SIGHUP 后正常退出，`on-failure` 不会重新启动它。
 
-生成的用户级 systemd 单元默认写入温和的后台资源限制：`Nice=15`、`IOSchedulingClass=idle`、`IOWeight=10`、`CPUQuota=25%`、`MemoryHigh=512M`，且刻意**不设置**硬上限 `MemoryMax=`——因为 Tokscale 扫描大量历史日志时峰值常驻内存会短暂超过 `512M`，硬限制会触发 OOM 杀死采集器，而 `MemoryHigh` 仅做温和限速与回收。升级后的上游已复用 `source-message-cache-v2`（含 Antigravity CLI/IDE）并单次 `--window` 读取全周期，保持 `TOKEN_MONITOR_INTERVAL_MS=3600000` 与 `TOKEN_MONITOR_WATCH=0` 即可大幅降低磁盘写入；超大日志集可按需设置可选环境变量 `TOKEN_MONITOR_ALL_TIME_TIMEOUT_MS`（默认 `300000`），WSL 扫描 `TOKEN_MONITOR_WSL_SCAN` 默认已关闭（`0`）。
+生成的用户级 systemd 单元默认写入温和的后台资源限制：`Environment="RAYON_NUM_THREADS=2"`、`Nice=15`、`IOSchedulingClass=idle`、`IOWeight=10`、`CPUQuota=50%`、`MemoryHigh=512M`（确保无旧 `limits.conf` drop-in 覆盖为 `25%`），且刻意**不设置**硬上限 `MemoryMax=`——因为 Tokscale 扫描大量历史日志时峰值常驻内存会短暂超过 `512M`，硬限制会触发 OOM 杀死采集器，而 `MemoryHigh` 仅做温和限速与回收。升级后的上游已复用 `source-message-cache-v2`（含 Antigravity CLI/IDE）并单次 `--window` 读取全周期，保持 `TOKEN_MONITOR_INTERVAL_MS=3600000`、`TOKEN_MONITOR_WATCH=0` 与 `TOKEN_MONITOR_LIMITS_ENABLED=0` 即可大幅降低磁盘写入；超大日志集可按需设置可选环境变量 `TOKEN_MONITOR_ALL_TIME_TIMEOUT_MS`（默认 `300000`），WSL 扫描 `TOKEN_MONITOR_WSL_SCAN` 默认已关闭（`0`）。
 
 macOS/Windows 使用相同 npm 客户端与 `.env`，持续运行交给 launchd 或 Task Scheduler；生成的 systemd 单元只用于 Linux。Windows/macOS 后台配置二选一，严禁混用或无间隔循环：
 - **单常驻进程**：运行单个不带 `--once` 的 `node run.cjs`（依赖内置 `intervalMs` 定时上传）；若配置守护重启，重启退避延迟必须 `>= 60` 秒。
@@ -79,10 +79,11 @@ python3 "$SKILL/scripts/manage.py" client \
   --isolated --install
 ```
 
-`--isolated` 会自动完成三项隔离，确保两个 Hub 采集器完全互不干扰：
+`--isolated` 会自动完成四项隔离，确保两个 Hub 采集器完全互不干扰：
 1. 在 `.env` 中写入独立的 `TOKEN_MONITOR_SHARED_DIR=<root>/tm-shared`（隔离 `agent.pid`、会话归档与锚点，避免两进程互相判定冲突或踩踏状态）；
-2. 在 `.env` 中写入独立的 `TOKSCALE_CONFIG_DIR=<root>/tokscale-cfg`（隔离 Tokscale 缓存与文件锁，同时 `agy-accounts.cjs` 会自动读取该目录下的 IDE 缓存）；
-3. 若未显式传入 `--service`，自动按目标 Hub 域名生成独立服务名（如 `token-usage-agent-token-wty-yy-top.service`），不会覆盖原有的 `token-usage-agent.service`；macOS launchd / Windows Task Scheduler 也对应使用独立标签或任务名。
+2. 在 `.env` 中写入独立的 `TOKSCALE_CONFIG_DIR=<root>/tokscale-cfg`（隔离 Tokscale 缓存与文件锁，同时 `agy-accounts.cjs` 优先使用该自定义目录避免重复扫描默认 IDE 缓存）；
+3. 写入 `TOKEN_MONITOR_STARTUP_JITTER_MS=60000` 错开同机多采集器重启时的并发 Tokscale 扫描峰值；
+4. 若未显式传入 `--service`，自动按目标 Hub 域名生成独立服务名（如 `token-usage-agent-token-wty-yy-top.service`），不会覆盖原有的 `token-usage-agent.service`；macOS launchd / Windows Task Scheduler 也对应使用独立标签或任务名。
 
 两套采集器对本地 AI 日志目录（Antigravity / Codex / Claude 等）均只读，互不串数据；注意**不要**把两个采集器指向**同一个** Hub，否则会在同一 Hub 中重复计数。
 

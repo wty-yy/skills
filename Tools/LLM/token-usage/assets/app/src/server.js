@@ -5,29 +5,42 @@ const path = require('node:path');
 const http = require('node:http');
 const https = require('node:https');
 const crypto = require('node:crypto');
+const util = require('node:util');
 const zlib = require('node:zlib');
 const { createHub } = require('../vendor/token-monitor/src/hub/server');
 const { currentHubBuild } = require('../vendor/token-monitor/src/shared/hubBuildIdentity');
-const { readJsonBody, MAX_JSON_BODY_BYTES } = require('../vendor/token-monitor/src/shared/http');
+const { MAX_JSON_BODY_BYTES } = require('../vendor/token-monitor/src/shared/http');
 const { readJson, writeJsonAtomic } = require('../vendor/token-monitor/src/shared/config');
-const { wantsMinimalResponse } = require('../vendor/token-monitor/src/shared/hubProtocol');
+const { wantsMinimalResponse, headerValue } = require('../vendor/token-monitor/src/shared/hubProtocol');
+const { UPLOAD_HEADER, UPLOAD_VERSION } = require('../vendor/token-monitor/src/shared/uploadDelta');
+const { applyStatsPatch } = require('../vendor/token-monitor/src/shared/hubDelta');
+const { isPeriodExpired, stripSessionTextFromDeviceRecord } = require('../vendor/token-monitor/src/shared/usage');
 const {
   ACCOUNT_KEY_RE,
   cleanLabel,
   publicUser,
   publicDeviceId,
   combinePeriods,
+  projectPublicStats,
   buildPublicAccounts,
   normalizeGroupsConfig,
+  currentMonthInTimeZone,
   buildMonthlyShareSnapshot
 } = require('./public-data');
 const { HistoryArchive } = require('./archive');
 
+const gunzipAsync = util.promisify(zlib.gunzip);
 const ROOT = path.resolve(__dirname, '..');
 const deploymentFile = path.join(ROOT, 'config/deployment.json');
 const deployment = fs.existsSync(deploymentFile) ? JSON.parse(fs.readFileSync(deploymentFile, 'utf8')) : {};
 const PUBLIC_URL = deployment.publicUrl || 'https://usage.example.com';
 const TIME_ZONE = deployment.timeZone || 'Asia/Shanghai';
+const STALE_AFTER_MS = 2 * 60 * 60 * 1000;
+const DEFAULT_USER_UPLOAD_LIMIT_BYTES = 500 * 1024 * 1024;
+const MAX_DELTA_PATCH_OPS = 5000;
+const MAX_DELTA_POINTER_DEPTH = 32;
+const PUBLIC_CACHE_CONTROL = 'public, max-age=60, s-maxage=300, stale-while-revalidate=60';
+const SERVER_CAPABILITIES = Object.freeze({ gzip: 1, heartbeat: 1, agyDelta: 1 });
 const STATIC_FILES = new Map([
   ['/', ['index.html', 'text/html; charset=utf-8']],
   ['/app.js', ['app.js', 'text/javascript; charset=utf-8']],
@@ -37,16 +50,207 @@ const STATIC_FILES = new Map([
   ['/figtree-OFL.txt', ['figtree-OFL.txt', 'text/plain; charset=utf-8']]
 ]);
 
-function json(res, status, value, cache = 'no-store') {
+function json(res, status, value, cache = 'no-store', extraHeaders = {}, onEnd) {
   const raw = Buffer.from(JSON.stringify(value));
   const compressed = /\bgzip\b/.test(res.req.headers['accept-encoding'] || '') && raw.length > 1024;
   const body = compressed ? zlib.gzipSync(raw, { level: 1 }) : raw;
   res.writeHead(status, {
-    'content-type': 'application/json; charset=utf-8', 'cache-control': cache,
-    'content-length': body.length, 'x-content-type-options': 'nosniff',
-    ...(compressed ? { 'content-encoding': 'gzip', vary: 'Accept-Encoding' } : {})
+    'content-type': 'application/json; charset=utf-8',
+    'cache-control': cache,
+    'content-length': body.length,
+    'x-content-type-options': 'nosniff',
+    ...(compressed ? { 'content-encoding': 'gzip', vary: 'Accept-Encoding' } : {}),
+    ...extraHeaders
+  });
+  res.end(body, onEnd);
+}
+
+function etagMatches(ifNoneMatch, etag) {
+  if (!ifNoneMatch || !etag) return false;
+  const stripWeak = (v) => v.trim().replace(/^W\//, '');
+  const target = stripWeak(etag);
+  return String(ifNoneMatch).split(',').some((part) => {
+    const trimmed = part.trim();
+    return trimmed === '*' || trimmed === etag || stripWeak(trimmed) === target;
+  });
+}
+
+function sendCachedJson(req, res, entry, cacheControl = PUBLIC_CACHE_CONTROL) {
+  res.setHeader('etag', entry.etag);
+  res.setHeader('vary', 'Accept-Encoding');
+  if (etagMatches(req.headers['if-none-match'], entry.etag)) {
+    res.writeHead(304, { 'cache-control': cacheControl });
+    return res.end();
+  }
+  const wantsGzip = Boolean(entry.gzipBuf) && /\bgzip\b/.test(req.headers['accept-encoding'] || '');
+  const body = wantsGzip ? entry.gzipBuf : entry.rawBuf;
+  res.writeHead(200, {
+    'content-type': 'application/json; charset=utf-8',
+    'cache-control': cacheControl,
+    'content-length': body.length,
+    'x-content-type-options': 'nosniff',
+    ...(wantsGzip ? { 'content-encoding': 'gzip' } : {})
   });
   res.end(body);
+}
+
+function computeContentEtag(rawStr, generatedAt) {
+  const token = `"generatedAt":${JSON.stringify(generatedAt)},`;
+  const stable = rawStr.replace(token, '');
+  return 'W/"' + crypto.createHash('sha256').update(stable).digest('hex').slice(0, 24) + '"';
+}
+
+function uploadError(code, status, message = code) {
+  return Object.assign(new Error(message), { code, status });
+}
+
+function createGzipUploadBaselines({ maxEntries = 256, maxBytes = 8 * 1024 * 1024 } = {}) {
+  const entries = new Map();
+  let totalBytes = 0;
+
+  function forget(key) {
+    const prev = entries.get(key);
+    if (prev) {
+      totalBytes -= prev.bytes;
+      entries.delete(key);
+    }
+  }
+
+  function matches(key, revision) {
+    const prev = entries.get(key);
+    if (!prev || prev.revision !== revision) return false;
+    entries.delete(key);
+    entries.set(key, prev);
+    return true;
+  }
+
+  function commit(key, payload) {
+    forget(key);
+    if (maxEntries < 1) return undefined;
+    const rawBuf = Buffer.from(JSON.stringify(payload), 'utf8');
+    if (rawBuf.byteLength > MAX_JSON_BODY_BYTES) return undefined;
+    const gzipBuf = zlib.gzipSync(rawBuf, { level: zlib.constants.Z_BEST_SPEED });
+    const size = gzipBuf.byteLength;
+    if (size > maxBytes) return undefined;
+    while (entries.size >= maxEntries || totalBytes + size > maxBytes) {
+      const oldest = entries.keys().next().value;
+      if (oldest === undefined) break;
+      forget(oldest);
+    }
+    const revision = crypto.randomUUID();
+    entries.set(key, { gzipBuf, bytes: size, revision });
+    totalBytes += size;
+    return { version: 1, revision };
+  }
+
+  async function prepare(key, incoming) {
+    if (!incoming || typeof incoming.deviceId !== 'string' || !incoming.deviceId
+      || typeof incoming.baseRevision !== 'string' || !incoming.baseRevision
+      || !Array.isArray(incoming.patch) || incoming.patch.length > MAX_DELTA_PATCH_OPS) {
+      throw uploadError('invalid_upload_delta', 400);
+    }
+    for (const op of incoming.patch) {
+      if (!op || typeof op.path !== 'string') throw uploadError('invalid_upload_delta', 400);
+      if (op.path !== '') {
+        let depth = 0;
+        for (let i = 0; i < op.path.length; i++) {
+          if (op.path.charCodeAt(i) === 47) {
+            depth += 1;
+            if (depth > MAX_DELTA_POINTER_DEPTH) throw uploadError('invalid_upload_delta', 400);
+          }
+        }
+      }
+    }
+    const prev = entries.get(key);
+    if (!prev || incoming.baseRevision !== prev.revision) {
+      throw uploadError('upload_baseline_mismatch', 409);
+    }
+    const baseBuf = await gunzipAsync(prev.gzipBuf, { maxOutputLength: MAX_JSON_BODY_BYTES });
+    let next;
+    try {
+      next = applyStatsPatch(JSON.parse(baseBuf.toString('utf8')), incoming.patch);
+    } catch {
+      throw uploadError('invalid_upload_delta', 400);
+    }
+    if (!next || Array.isArray(next) || typeof next !== 'object'
+      || String(next.deviceId || next.id || '') !== incoming.deviceId) {
+      throw uploadError('invalid_upload_delta', 400);
+    }
+    if (Buffer.byteLength(JSON.stringify(next), 'utf8') > MAX_JSON_BODY_BYTES) {
+      throw uploadError('payload_too_large', 413);
+    }
+    return next;
+  }
+
+  return {
+    prepare,
+    commit,
+    forget,
+    matches,
+    clear() { entries.clear(); totalBytes = 0; }
+  };
+}
+
+function parseContentEncoding(req) {
+  const raw = req.headers['content-encoding'];
+  if (raw === undefined || raw === null) return { ok: true, encoding: 'identity' };
+  const parts = (Array.isArray(raw) ? raw.join(',') : String(raw))
+    .split(',')
+    .map((segment) => segment.trim().toLowerCase())
+    .filter(Boolean);
+  if (parts.length === 0) return { ok: true, encoding: 'identity' };
+  if (parts.length === 1 && (parts[0] === 'identity' || parts[0] === 'gzip')) {
+    return { ok: true, encoding: parts[0] };
+  }
+  return { ok: false, encoding: parts.join(', ') };
+}
+
+function readRawBody(req, maxBytes, onChunkBytes) {
+  return new Promise((resolve, reject) => {
+    const chunks = [];
+    let bytes = 0;
+    let settled = false;
+    const fail = (error) => {
+      if (settled) return;
+      settled = true;
+      chunks.length = 0;
+      reject(error);
+    };
+    req.on('data', (chunk) => {
+      const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
+      bytes += buf.length;
+      if (onChunkBytes) onChunkBytes(buf.length);
+      if (settled) return;
+      if (bytes > maxBytes) {
+        const error = new Error('Request body too large');
+        error.code = 'payload_too_large';
+        req.pause();
+        fail(error);
+        return;
+      }
+      chunks.push(buf);
+    });
+    req.once('end', () => {
+      if (settled) return;
+      settled = true;
+      resolve(chunks.length === 1 ? chunks[0] : Buffer.concat(chunks, bytes));
+    });
+    req.once('aborted', () => {
+      const error = new Error('Request aborted');
+      error.code = 'request_aborted';
+      fail(error);
+    });
+    req.once('error', fail);
+  });
+}
+
+function stripWrapperFields(payload) {
+  if (!payload || typeof payload !== 'object') return payload;
+  if (!Object.hasOwn(payload, 'displayName') && !Object.hasOwn(payload, 'agyAccounts')) return payload;
+  const copy = { ...payload };
+  delete copy.displayName;
+  delete copy.agyAccounts;
+  return copy;
 }
 
 function readConfig(filename) {
@@ -68,58 +272,111 @@ async function createApp(options = {}) {
   const dailyUploadLimitBytes = options.dailyUploadLimitBytes
     ?? (process.env.DAILY_UPLOAD_LIMIT_BYTES ? Number(process.env.DAILY_UPLOAD_LIMIT_BYTES) : 5_000_000_000);
   if (!Number.isSafeInteger(dailyUploadLimitBytes) || dailyUploadLimitBytes <= 0) throw new Error('Daily upload limit must be a positive integer');
+  const dailyUserUploadLimitBytes = options.dailyUserUploadLimitBytes
+    ?? (process.env.DAILY_USER_UPLOAD_LIMIT_BYTES
+      ? Number(process.env.DAILY_USER_UPLOAD_LIMIT_BYTES)
+      : Math.min(dailyUploadLimitBytes, DEFAULT_USER_UPLOAD_LIMIT_BYTES));
+  if (!Number.isSafeInteger(dailyUserUploadLimitBytes) || dailyUserUploadLimitBytes <= 0) throw new Error('Daily per-user upload limit must be a positive integer');
+  const persistIntervalMs = options.persistIntervalMs
+    ?? (process.env.HUB_PERSIST_INTERVAL_MS !== undefined && process.env.HUB_PERSIST_INTERVAL_MS !== ''
+      ? Number(process.env.HUB_PERSIST_INTERVAL_MS)
+      : 0);
+  if (!Number.isFinite(persistIntervalMs) || persistIntervalMs < 0 || persistIntervalMs > 2147483647) {
+    throw new RangeError('persistIntervalMs must be a finite number between 0 and 2147483647 milliseconds');
+  }
+  const publicStatsSchema = Number(options.publicStatsSchema ?? process.env.PUBLIC_STATS_SCHEMA ?? 1) === 2 ? 2 : 1;
+
   const dataDir = options.dataDir || path.join(ROOT, 'data');
   fs.mkdirSync(dataDir, { recursive: true, mode: 0o700 });
   const users = options.users || readConfig(options.configFile || process.env.TOKEN_USAGE_CONFIG || path.join(ROOT, 'config/users.json'));
+  const userTokenDigests = users.map((user) => ({
+    user,
+    digest: crypto.createHash('sha256').update(user.token).digest()
+  }));
+
   const archive = new HistoryArchive(path.join(dataDir, 'history.sqlite'));
-  const currentTime = () => options.now ? options.now() : Date.now();
+  const currentTime = () => (options.now ? options.now() : Date.now());
   archive.startUploadTracking(currentTime());
   const namesFile = path.join(dataDir, 'device-names.json');
   const deviceNames = readJson(namesFile, {});
   const privateAccountsFile = path.join(dataDir, 'agy-accounts-private.json');
   const privateAccounts = readJson(privateAccountsFile, {});
   const groupsFile = options.groupsFile || process.env.TOKEN_USAGE_GROUPS || path.join(ROOT, 'config/groups.json');
-  let cachedGroups = { mtimeMs: -1, value: options.groupsConfig || { accounts: {}, groups: [] } };
+  let cachedGroups = { mtimeMs: -1, checkedAt: -Infinity, value: options.groupsConfig || { accounts: {}, groups: [] } };
   const nameKey = (userId, deviceId) => `${userId}\u0000${deviceId}`;
   const hubs = new Map();
-  const listeners = [];
+  const heartbeats = new Map();
+  const uploadBaselines = createGzipUploadBaselines({ maxEntries: 256, maxBytes: 8 * 1024 * 1024 });
+  const staticAssetCache = new Map();
+  let cachedIndexHtml = null;
   let publicCache = null;
   let stopping = false;
 
+  function invalidatePublicCache() {
+    publicCache = null;
+  }
+
   function loadGroupsConfig() {
     if (options.groupsConfig) return options.groupsConfig;
+    const nowWall = Date.now();
+    if (nowWall - cachedGroups.checkedAt < 5000) return cachedGroups.value;
+    cachedGroups.checkedAt = nowWall;
     try {
       const stat = fs.statSync(groupsFile);
       if (stat.mtimeMs !== cachedGroups.mtimeMs) {
-        cachedGroups = { mtimeMs: stat.mtimeMs, value: JSON.parse(fs.readFileSync(groupsFile, 'utf8')) || {} };
-        publicCache = null;
+        cachedGroups = { mtimeMs: stat.mtimeMs, checkedAt: nowWall, value: JSON.parse(fs.readFileSync(groupsFile, 'utf8')) || {} };
+        invalidatePublicCache();
       }
     } catch {
       if (cachedGroups.mtimeMs !== 0) {
-        cachedGroups = { mtimeMs: 0, value: { accounts: {}, groups: [] } };
-        publicCache = null;
+        cachedGroups = { mtimeMs: 0, checkedAt: nowWall, value: { accounts: {}, groups: [] } };
+        invalidatePublicCache();
       }
     }
     return cachedGroups.value;
   }
 
+  function readStaticAsset(filename) {
+    const fullPath = path.join(ROOT, 'public', filename);
+    const stat = fs.statSync(fullPath);
+    const cached = staticAssetCache.get(filename);
+    if (cached && cached.mtimeMs === stat.mtimeMs && cached.size === stat.size) return cached;
+    const buf = fs.readFileSync(fullPath);
+    const hash = crypto.createHash('sha256').update(buf).digest('hex').slice(0, 12);
+    const entry = { mtimeMs: stat.mtimeMs, size: stat.size, buf, hash };
+    staticAssetCache.set(filename, entry);
+    return entry;
+  }
+
+  function readStaticResponseBody(filename) {
+    if (filename !== 'index.html') return readStaticAsset(filename).buf;
+    const idx = readStaticAsset('index.html');
+    const appJs = readStaticAsset('app.js');
+    const styleCss = readStaticAsset('style.css');
+    const key = `${idx.mtimeMs}:${idx.size}:${appJs.hash}:${styleCss.hash}`;
+    if (cachedIndexHtml && cachedIndexHtml.key === key) return cachedIndexHtml.buf;
+    const html = idx.buf.toString('utf8')
+      .replace('/app.js', '/app.js?v=' + appJs.hash)
+      .replace('/style.css', '/style.css?v=' + styleCss.hash);
+    const buf = Buffer.from(html);
+    cachedIndexHtml = { key, buf };
+    return buf;
+  }
+
   try {
     for (const user of users) {
-      const hub = createHub({ host: '127.0.0.1', port: 0, secret: user.token,
-        dataFile: path.join(dataDir, `${user.id}.json`), syncSessionTitles: false, staleAfterMs: 2 * 60 * 60 * 1000 });
+      const hub = createHub({
+        host: '127.0.0.1',
+        port: 0,
+        secret: user.token,
+        dataFile: path.join(dataDir, `${user.id}.json`),
+        syncSessionTitles: false,
+        staleAfterMs: STALE_AFTER_MS,
+        persistIntervalMs
+      });
       await hub.start();
       hubs.set(user.id, hub);
       archive.capture(user.id, hub.getDevices());
-      listeners.push(hub.onStats(() => {
-        publicCache = null;
-        archive.capture(user.id, hub.getDevices());
-        const ids = new Set(hub.getDevices().map((device) => nameKey(user.id, device.deviceId)));
-        let changed = false;
-        for (const key of Object.keys(deviceNames)) {
-          if (key.startsWith(user.id + '\u0000') && !ids.has(key)) { delete deviceNames[key]; changed = true; }
-        }
-        if (changed) writeJsonAtomic(namesFile, deviceNames);
-      }));
     }
   } catch (error) {
     await Promise.all([...hubs.values()].map((hub) => hub.stop()));
@@ -127,44 +384,98 @@ async function createApp(options = {}) {
     throw error;
   }
 
-  function publicSnapshot() {
+  function getPublicCache() {
     const groupsConfig = loadGroupsConfig();
-    if (publicCache && Date.now() - publicCache.cachedAt < 5000) return publicCache.value;
-    const accounts = buildPublicAccounts(archive.listAccountKeys(), groupsConfig, privateAccounts);
+    const now = currentTime();
+    if (publicCache && now < publicCache.nextExpiryAt) return publicCache;
+
+    const bulk = archive.readAllSnapshotData();
+    const accounts = buildPublicAccounts(bulk.accountKeys, groupsConfig, privateAccounts);
     const groups = normalizeGroupsConfig(groupsConfig, users, accounts);
+    let nextExpiryAt = Infinity;
+    const trackExpiry = (ts) => {
+      if (ts < nextExpiryAt) nextExpiryAt = ts;
+    };
+
     const people = users.map((user) => publicUser(
       user,
       hubs.get(user.id),
       (deviceId) => deviceNames[nameKey(user.id, deviceId)],
-      (deviceId) => ({
-        daily: archive.read(user.id, 'daily', deviceId),
-        monthly: archive.read(user.id, 'monthly', deviceId)
-      }),
-      (deviceId) => archive.readAccounts(user.id, 'monthly', deviceId)
+      (deviceId) => bulk.deviceHistory[user.id]?.[deviceId] || { daily: [], monthly: [] },
+      (deviceId) => bulk.deviceAccountHistory[user.id]?.[deviceId] || {},
+      {
+        now,
+        staleAfterMs: STALE_AFTER_MS,
+        heartbeats: (deviceId) => heartbeats.get(nameKey(user.id, deviceId)),
+        onDeviceExpiry: trackExpiry
+      }
     ));
-    const value = {
-      generatedAt: new Date().toISOString(), timeZone: TIME_ZONE, users: people, accounts, groups,
+
+    const generatedAt = new Date(now).toISOString();
+    const internal = {
+      generatedAt,
+      timeZone: TIME_ZONE,
+      users: people,
+      accounts,
+      groups,
       periods: Object.fromEntries(['today', 'month', 'allTime'].map((period) => [period, combinePeriods(people.map((person) => person.periods[period]))])),
       history: Object.fromEntries(users.map((user) => {
-        const acctDaily = archive.readAccounts(user.id, 'daily');
-        const acctMonthly = archive.readAccounts(user.id, 'monthly');
-        const hasAccounts = Object.keys(acctDaily).length > 0 || Object.keys(acctMonthly).length > 0;
+        const uHist = bulk.userHistory[user.id] || { daily: [], monthly: [] };
+        const uAcct = bulk.userAccountHistory[user.id] || { daily: {}, monthly: {} };
+        const hasAccounts = Object.keys(uAcct.daily).length > 0 || Object.keys(uAcct.monthly).length > 0;
         return [user.id, {
-          daily: archive.read(user.id),
-          monthly: archive.read(user.id, 'monthly'),
-          ...(hasAccounts ? { accounts: { daily: acctDaily, monthly: acctMonthly } } : {})
+          daily: uHist.daily,
+          monthly: uHist.monthly,
+          ...(hasAccounts ? { accounts: { daily: uAcct.daily, monthly: uAcct.monthly } } : {})
         }];
       }))
     };
-    publicCache = { cachedAt: Date.now(), value };
-    return value;
+
+    const value = projectPublicStats(internal, publicStatsSchema);
+    const rawStr = JSON.stringify(value);
+    const etag = computeContentEtag(rawStr, value.generatedAt);
+    const rawBuf = Buffer.from(rawStr);
+    const gzipBuf = rawBuf.length > 1024 ? zlib.gzipSync(rawBuf, { level: 1 }) : null;
+
+    publicCache = {
+      internal,
+      value,
+      rawBuf,
+      gzipBuf,
+      etag,
+      defaultMonthlyShare: null,
+      nextExpiryAt
+    };
+    return publicCache;
+  }
+
+  function getDefaultMonthlyShareEntry(cacheEntry, now) {
+    const currentMonth = currentMonthInTimeZone(now, TIME_ZONE);
+    if (cacheEntry.defaultMonthlyShare && cacheEntry.defaultMonthlyShare.currentMonth === currentMonth) {
+      return cacheEntry.defaultMonthlyShare;
+    }
+    const value = buildMonthlyShareSnapshot(cacheEntry.internal, { now });
+    const rawStr = JSON.stringify(value);
+    const etag = computeContentEtag(rawStr, value.generatedAt);
+    const rawBuf = Buffer.from(rawStr);
+    const gzipBuf = rawBuf.length > 1024 ? zlib.gzipSync(rawBuf, { level: 1 }) : null;
+    cacheEntry.defaultMonthlyShare = { currentMonth, value, etag, rawBuf, gzipBuf };
+    return cacheEntry.defaultMonthlyShare;
+  }
+
+  function publicSnapshot() {
+    return getPublicCache().value;
   }
 
   function authorizedUser(req) {
     const auth = req.headers.authorization || '';
     const token = /^bearer /i.test(auth) ? auth.slice(7).trim() : String(req.headers['x-token-monitor-secret'] || '').trim();
+    if (!token) return undefined;
     const digest = crypto.createHash('sha256').update(token).digest();
-    return users.find((user) => crypto.timingSafeEqual(digest, crypto.createHash('sha256').update(user.token).digest()));
+    for (const entry of userTokenDigests) {
+      if (crypto.timingSafeEqual(digest, entry.digest)) return entry.user;
+    }
+    return undefined;
   }
 
   function uploadSnapshot() {
@@ -178,9 +489,10 @@ async function createApp(options = {}) {
       remainingBytes: Math.max(0, dailyUploadLimitBytes - totals.todayBytes),
       users: users.map((user) => {
         const rows = details.filter((row) => row.user_id === user.id);
+        const devices = hubs.get(user.id).getDevices().sort((a, b) => String(a.deviceId || '').localeCompare(String(b.deviceId || '')));
         return {
           id: user.id, name: user.name, ...sum(rows),
-          devices: hubs.get(user.id).getDevices().map((device, index) => ({
+          devices: devices.map((device, index) => ({
             id: publicDeviceId(user.id, device.deviceId),
             name: user.devices?.[device.deviceId] || deviceNames[nameKey(user.id, device.deviceId)] || `设备 ${String(index + 1).padStart(2, '0')}`,
             ...sum(rows.filter((row) => row.device_id === device.deviceId))
@@ -191,8 +503,11 @@ async function createApp(options = {}) {
   }
 
   function proxyToHub(req, res, user) {
-    const upstream = http.request({ host: '127.0.0.1', port: hubs.get(user.id).server.address().port,
-      method: req.method, path: req.url,
+    const upstream = http.request({
+      host: '127.0.0.1',
+      port: hubs.get(user.id).server.address().port,
+      method: req.method,
+      path: req.url,
       headers: { ...req.headers, host: 'localhost', authorization: `Bearer ${user.token}` }
     }, (incoming) => {
       res.writeHead(incoming.statusCode, incoming.headers);
@@ -207,24 +522,111 @@ async function createApp(options = {}) {
     req.pipe(upstream);
   }
 
-  async function ingest(req, res, user) {
+  function applyDeviceSidecars(user, targetDeviceId, incoming, now) {
+    const key = nameKey(user.id, targetDeviceId);
+    if (Object.hasOwn(incoming, 'displayName')) {
+      const name = cleanLabel(incoming.displayName, 80);
+      const prev = deviceNames[key];
+      if (name) {
+        if (prev !== name) {
+          deviceNames[key] = name;
+          writeJsonAtomic(namesFile, deviceNames);
+        }
+      } else if (Object.hasOwn(deviceNames, key)) {
+        delete deviceNames[key];
+        writeJsonAtomic(namesFile, deviceNames);
+      }
+    }
+    const agyAccounts = incoming.agyAccounts || null;
+    if (agyAccounts) {
+      archive.captureAccounts(user.id, targetDeviceId, agyAccounts);
+      let metaChanged = false;
+      const nowIso = new Date(now).toISOString();
+      for (const [rawKey, meta] of Object.entries(agyAccounts.accounts || {})) {
+        const acctKey = String(rawKey || '').trim().toLowerCase();
+        if (!ACCOUNT_KEY_RE.test(acctKey)) continue;
+        const prev = privateAccounts[acctKey] || { hint: '', firstSeen: nowIso, lastSeen: nowIso, seenBy: {} };
+        const nextHint = cleanLabel(meta?.hint || '', 40) || prev.hint || '';
+        const nextLast = (typeof meta?.lastSeen === 'string' && meta.lastSeen) || nowIso;
+        const prevSeenBy = prev.seenBy?.[user.id];
+        if (nextHint !== prev.hint || nextLast !== prev.lastSeen || prevSeenBy !== nextLast || !privateAccounts[acctKey]) {
+          privateAccounts[acctKey] = {
+            hint: nextHint,
+            firstSeen: prev.firstSeen || nowIso,
+            lastSeen: nextLast > (prev.lastSeen || '') ? nextLast : (prev.lastSeen || nextLast),
+            seenBy: { ...(prev.seenBy || {}), [user.id]: nextLast }
+          };
+          metaChanged = true;
+        }
+      }
+      if (metaChanged) {
+        writeJsonAtomic(privateAccountsFile, privateAccounts);
+        try { fs.chmodSync(privateAccountsFile, 0o600); } catch {}
+      }
+    }
+  }
+
+  function validateSidecars(incoming) {
+    if (Object.hasOwn(incoming, 'displayName') && typeof incoming.displayName !== 'string') {
+      throw new Error('displayName must be a string');
+    }
+    if (Object.hasOwn(incoming, 'agyAccounts') && (typeof incoming.agyAccounts !== 'object' || incoming.agyAccounts === null || Array.isArray(incoming.agyAccounts))) {
+      throw new Error('agyAccounts must be an object');
+    }
+  }
+
+  async function ingest(req, res, user, pathname) {
+    const enc = parseContentEncoding(req);
+    if (!enc.ok) {
+      res.shouldKeepAlive = false;
+      return json(res, 415, { error: 'unsupported_media_encoding', encoding: enc.encoding }, 'no-store', { connection: 'close' }, () => {
+        if (!req.complete) req.destroy();
+      });
+    }
+
+    const rawLength = req.headers['content-length'];
+    let reserved;
+    if (rawLength === undefined) {
+      reserved = MAX_JSON_BODY_BYTES;
+    } else {
+      const trimmed = String(rawLength).trim();
+      if (!/^\d+$/.test(trimmed)) {
+        return json(res, 400, { error: 'bad_request', message: 'Invalid Content-Length' });
+      }
+      reserved = Number(trimmed);
+      if (!Number.isSafeInteger(reserved) || reserved < 0) {
+        return json(res, 400, { error: 'bad_request', message: 'Invalid Content-Length' });
+      }
+    }
+    if (reserved > MAX_JSON_BODY_BYTES) {
+      res.shouldKeepAlive = false;
+      return json(res, 413, { error: 'payload_too_large' }, 'no-store', { connection: 'close' }, () => {
+        if (!req.complete) req.destroy();
+      });
+    }
+
     const now = currentTime();
     const shanghaiTime = now + 8 * 60 * 60 * 1000;
     const day = new Date(shanghaiTime).toISOString().slice(0, 10);
     // Reserve before reading, including concurrent requests. Chunked requests reserve
     // the per-request maximum and return unused bytes when the stream closes.
-    const reserved = Number(req.headers['content-length'] ?? MAX_JSON_BODY_BYTES);
-    if (reserved > MAX_JSON_BODY_BYTES) return json(res, 413, { error: 'payload_too_large' });
-    if (!archive.reserveUpload(day, reserved, dailyUploadLimitBytes)) {
+    const reservation = archive.reserveUploadForUser(day, user.id, reserved, dailyUploadLimitBytes, dailyUserUploadLimitBytes);
+    if (!reservation.ok) {
       res.setHeader('retry-after', String(Math.ceil((86400000 - shanghaiTime % 86400000) / 1000)));
-      return json(res, 429, { error: 'daily_upload_limit', limitBytes: dailyUploadLimitBytes, day, timeZone: 'Asia/Shanghai' });
+      return json(res, 429, {
+        error: 'daily_upload_limit',
+        scope: reservation.scope,
+        limitBytes: reservation.limitBytes,
+        day,
+        timeZone: 'Asia/Shanghai'
+      });
     }
+
     let received = 0;
     let settled = false;
     let finished = false;
     let recorded = false;
     let deviceId = '';
-    req.on('data', (chunk) => { received += Buffer.byteLength(chunk); });
     const recordTraffic = () => {
       if (!settled || !finished || recorded) return;
       recorded = true;
@@ -233,7 +635,7 @@ async function createApp(options = {}) {
     const settle = () => {
       if (settled) return;
       settled = true;
-      archive.releaseUpload(day, Math.max(0, reserved - received));
+      archive.releaseUploadForUser(day, user.id, Math.max(0, reserved - received));
       recordTraffic();
     };
     req.once('end', settle);
@@ -242,123 +644,206 @@ async function createApp(options = {}) {
       settle();
       recordTraffic();
     });
+
     try {
-      const payload = await readJsonBody(req);
-      if (Object.hasOwn(payload, 'displayName') && typeof payload.displayName !== 'string') throw new Error('displayName must be a string');
-      if (Object.hasOwn(payload, 'agyAccounts') && (typeof payload.agyAccounts !== 'object' || payload.agyAccounts === null || Array.isArray(payload.agyAccounts))) {
-        throw new Error('agyAccounts must be an object');
-      }
-      const agyAccounts = payload.agyAccounts || null;
-      const hubPayload = agyAccounts ? { ...payload, agyAccounts: undefined } : payload;
-      const hub = hubs.get(user.id);
-      const record = hub.ingest(hubPayload);
-      deviceId = record.deviceId;
-      if (Object.hasOwn(payload, 'displayName')) {
-        const name = Array.from(payload.displayName.replace(/[\x00-\x1f\x7f]/g, ' ').trim()).slice(0, 80).join('');
-        const key = nameKey(user.id, record.deviceId);
-        if (name) deviceNames[key] = name;
-        else delete deviceNames[key];
-        writeJsonAtomic(namesFile, deviceNames);
-        publicCache = null;
-      }
-      if (agyAccounts) {
-        const wrote = archive.captureAccounts(user.id, record.deviceId, agyAccounts);
-        let metaChanged = false;
-        const nowIso = new Date(now).toISOString();
-        for (const [rawKey, meta] of Object.entries(agyAccounts.accounts || {})) {
-          const acctKey = String(rawKey || '').trim().toLowerCase();
-          if (!ACCOUNT_KEY_RE.test(acctKey)) continue;
-          const prev = privateAccounts[acctKey] || { hint: '', firstSeen: nowIso, lastSeen: nowIso, seenBy: {} };
-          const nextHint = cleanLabel(meta?.hint || '', 40) || prev.hint || '';
-          const nextLast = (typeof meta?.lastSeen === 'string' && meta.lastSeen) || nowIso;
-          const prevSeenBy = prev.seenBy?.[user.id];
-          if (nextHint !== prev.hint || nextLast !== prev.lastSeen || prevSeenBy !== nextLast || !privateAccounts[acctKey]) {
-            privateAccounts[acctKey] = {
-              hint: nextHint,
-              firstSeen: prev.firstSeen || nowIso,
-              lastSeen: nextLast > (prev.lastSeen || '') ? nextLast : (prev.lastSeen || nextLast),
-              seenBy: { ...(prev.seenBy || {}), [user.id]: nextLast }
-            };
-            metaChanged = true;
+      const rawBuf = await readRawBody(req, MAX_JSON_BODY_BYTES, (n) => { received += n; });
+      let jsonBuf = rawBuf;
+      if (enc.encoding === 'gzip') {
+        try {
+          jsonBuf = await gunzipAsync(rawBuf, { maxOutputLength: MAX_JSON_BODY_BYTES });
+        } catch (error) {
+          if (error.code === 'ERR_BUFFER_TOO_LARGE' || error.code === 'ERR_OUT_OF_RANGE') {
+            throw uploadError('payload_too_large', 413, 'Request body too large');
           }
+          throw uploadError('invalid_gzip', 400, `Invalid gzip body: ${error.message}`);
         }
-        if (metaChanged) {
-          writeJsonAtomic(privateAccountsFile, privateAccounts);
-          try { fs.chmodSync(privateAccountsFile, 0o600); } catch {}
-        }
-        if (wrote || metaChanged) publicCache = null;
       }
-      const response = { ok: true, deviceId: record.deviceId };
+
+      const text = jsonBuf.toString('utf8');
+      let incoming;
+      if (!text.trim()) {
+        incoming = {};
+      } else {
+        try {
+          incoming = JSON.parse(text);
+        } catch (error) {
+          throw new Error(`Invalid JSON body: ${error.message}`);
+        }
+      }
+      if (!incoming || typeof incoming !== 'object' || Array.isArray(incoming)) {
+        throw new Error('JSON body must be an object');
+      }
+
+      const hub = hubs.get(user.id);
+
+      if (pathname === '/api/ingest/heartbeat') {
+        if (typeof incoming.deviceId !== 'string' || !incoming.deviceId.trim()) {
+          throw new Error('deviceId_required');
+        }
+        if (typeof incoming.baseRevision !== 'string' || !incoming.baseRevision || incoming.baseRevision.length > 128) {
+          throw new Error('baseRevision_required');
+        }
+        const targetId = incoming.deviceId;
+        const key = nameKey(user.id, targetId);
+        const record = hub.getDevices().find((entry) => entry.deviceId === targetId);
+        if (!record
+          || isPeriodExpired(record, 'today', now)
+          || isPeriodExpired(record, 'month', now)
+          || !uploadBaselines.matches(key, incoming.baseRevision)) {
+          throw uploadError('upload_baseline_mismatch', 409);
+        }
+        deviceId = targetId;
+        heartbeats.set(key, new Date(now).toISOString());
+        invalidatePublicCache();
+        return json(res, 200, {
+          ok: true,
+          deviceId: targetId,
+          upload: { version: 1, revision: incoming.baseRevision },
+          capabilities: SERVER_CAPABILITIES
+        });
+      }
+
+      validateSidecars(incoming);
+      const isDelta = pathname === '/api/ingest/delta';
+      let basePayload;
+      if (isDelta) {
+        const deltaKey = typeof incoming.deviceId === 'string' && incoming.deviceId ? nameKey(user.id, incoming.deviceId) : '';
+        const reconstructed = await uploadBaselines.prepare(deltaKey, incoming);
+        basePayload = stripWrapperFields(reconstructed);
+      } else {
+        basePayload = stripWrapperFields(incoming);
+      }
+
+      const record = hub.ingest(basePayload);
+      deviceId = record.deviceId;
+      const key = nameKey(user.id, record.deviceId);
+      heartbeats.delete(key);
+      archive.captureDevice(user.id, record);
+
+      const wantsAgyDelta = headerValue(req, 'x-token-usage-agy-delta') === '1';
+      const wantsUploadDelta = headerValue(req, UPLOAD_HEADER) === UPLOAD_VERSION;
+      const hasWrapperFields = Object.hasOwn(incoming, 'displayName') || Object.hasOwn(incoming, 'agyAccounts');
+      const allowDeltaBaseline = isDelta || wantsAgyDelta || (wantsUploadDelta && !hasWrapperFields);
+      let upload;
+      if (allowDeltaBaseline) {
+        const cleanBaseline = stripSessionTextFromDeviceRecord(basePayload, { preserveSessionTitles: false });
+        upload = uploadBaselines.commit(key, cleanBaseline);
+      } else {
+        uploadBaselines.forget(key);
+      }
+
+      applyDeviceSidecars(user, record.deviceId, incoming, now);
+      invalidatePublicCache();
+
+      const response = {
+        ok: true,
+        deviceId: record.deviceId,
+        ...(upload ? { upload } : {}),
+        capabilities: SERVER_CAPABILITIES
+      };
       return json(res, 200, wantsMinimalResponse(req) ? response : { ...response, stats: hub.getStats() });
     } catch (error) {
-      return json(res, error.code === 'payload_too_large' ? 413 : 400, { error: 'bad_request', message: error.message });
+      if (error.code === 'request_aborted' || res.writableEnded || res.destroyed) return;
+      if (error.status === 413 || error.code === 'payload_too_large' || error.code === 'ERR_BUFFER_TOO_LARGE') {
+        res.shouldKeepAlive = false;
+        return json(res, 413, { error: 'payload_too_large', message: error.message }, 'no-store', { connection: 'close' }, () => {
+          if (!req.complete) req.destroy();
+        });
+      }
+      if (error.status) {
+        return json(res, error.status, { error: error.code || 'bad_request', message: error.message });
+      }
+      return json(res, 400, { error: 'bad_request', message: error.message });
     } finally {
       finished = true;
       recordTraffic();
     }
   }
 
+  function deleteDevice(req, res, user, pathname) {
+    let targetDeviceId;
+    try {
+      targetDeviceId = decodeURIComponent(pathname.slice('/api/devices/'.length));
+    } catch {
+      return json(res, 400, { error: 'bad_request', message: 'Invalid device ID' });
+    }
+    if (!targetDeviceId) return json(res, 400, { error: 'bad_request', message: 'deviceId_required' });
+    const key = nameKey(user.id, targetDeviceId);
+    uploadBaselines.forget(key);
+    heartbeats.delete(key);
+    hubs.get(user.id).deleteDevice(targetDeviceId);
+    archive.deleteDevice(user.id, targetDeviceId);
+    if (Object.hasOwn(deviceNames, key)) {
+      delete deviceNames[key];
+      writeJsonAtomic(namesFile, deviceNames);
+    }
+    invalidatePublicCache();
+    return json(res, 200, { ok: true, deviceId: targetDeviceId });
+  }
+
   function handle(req, res) {
     if (stopping) return json(res, 503, { error: 'service_stopping' });
     let url;
     try { url = new URL(req.url, 'http://localhost'); } catch { return json(res, 400, { error: 'bad_request' }); }
-    if (url.pathname === '/api/health' && req.method === 'GET') return json(res, 200, {
-      ok: true, role: 'hub', runtime: 'node-hub', version: 1, hubBuild: currentHubBuild('node-hub'),
-      secretRequired: true, now: new Date().toISOString()
-    });
+    if (url.pathname === '/api/health' && req.method === 'GET') {
+      return json(res, 200, {
+        ok: true, role: 'hub', runtime: 'node-hub', version: 1, hubBuild: currentHubBuild('node-hub'),
+        secretRequired: true, now: new Date().toISOString()
+      });
+    }
     if (url.pathname === '/api/public/stats' && req.method === 'GET') {
-      const value = publicSnapshot();
-      const etag = 'W/"' + crypto.createHash('sha256').update(JSON.stringify({ ...value, generatedAt: undefined })).digest('hex').slice(0, 24) + '"';
-      const cache = 'public, max-age=60, s-maxage=300, stale-while-revalidate=60';
-      res.setHeader('etag', etag);
-      res.setHeader('vary', 'Accept-Encoding');
-      if (req.headers['if-none-match'] === etag) {
-        res.writeHead(304, { 'cache-control': cache });
-        return res.end();
-      }
-      return json(res, 200, value, cache);
+      return sendCachedJson(req, res, getPublicCache(), PUBLIC_CACHE_CONTROL);
     }
     if (url.pathname === '/api/public/monthly-share' && req.method === 'GET') {
-      const value = buildMonthlyShareSnapshot(publicSnapshot(), {
-        group: url.searchParams.get('group') || '',
-        account: url.searchParams.get('account') || '',
-        users: url.searchParams.get('users') || '',
-        clients: url.searchParams.get('clients') || '',
-        month: url.searchParams.get('month') || '',
-        now: currentTime()
+      const group = url.searchParams.get('group') || '';
+      const account = url.searchParams.get('account') || '';
+      const usersParam = url.searchParams.get('users') || '';
+      const clients = url.searchParams.get('clients') || '';
+      const month = url.searchParams.get('month') || '';
+      const cacheEntry = getPublicCache();
+      const now = currentTime();
+      if (!group && !account && !usersParam && !clients && !month) {
+        return sendCachedJson(req, res, getDefaultMonthlyShareEntry(cacheEntry, now), PUBLIC_CACHE_CONTROL);
+      }
+      const value = buildMonthlyShareSnapshot(cacheEntry.internal, {
+        group,
+        account,
+        users: usersParam,
+        clients,
+        month,
+        now
       });
       if (!value) return json(res, 404, { error: 'not_found' });
-      const etag = 'W/"' + crypto.createHash('sha256').update(JSON.stringify({ ...value, generatedAt: undefined })).digest('hex').slice(0, 24) + '"';
-      const cache = 'public, max-age=60, s-maxage=300, stale-while-revalidate=60';
-      res.setHeader('etag', etag);
-      res.setHeader('vary', 'Accept-Encoding');
-      if (req.headers['if-none-match'] === etag) {
-        res.writeHead(304, { 'cache-control': cache });
-        return res.end();
-      }
-      return json(res, 200, value, cache);
+      const rawStr = JSON.stringify(value);
+      const etag = computeContentEtag(rawStr, value.generatedAt);
+      const rawBuf = Buffer.from(rawStr);
+      const gzipBuf = rawBuf.length > 1024 ? zlib.gzipSync(rawBuf, { level: 1 }) : null;
+      return sendCachedJson(req, res, { etag, rawBuf, gzipBuf }, PUBLIC_CACHE_CONTROL);
     }
     if (url.pathname === '/api/public/uploads' && req.method === 'GET') return json(res, 200, uploadSnapshot());
     if (url.pathname.startsWith('/api/')) {
       const user = authorizedUser(req);
       if (!user) return json(res, 401, { error: 'unauthorized' });
-      if (url.pathname === '/api/ingest' && req.method === 'POST') return ingest(req, res, user);
+      if (url.pathname === '/api/ingest/compact'
+        || (req.method === 'PUT' && (url.pathname === '/api/fixed-ranges' || url.pathname === '/api/all-time-projects'))) {
+        return json(res, 404, { error: 'not_found' });
+      }
+      if (req.method === 'POST' && (url.pathname === '/api/ingest' || url.pathname === '/api/ingest/delta' || url.pathname === '/api/ingest/heartbeat')) {
+        return ingest(req, res, user, url.pathname);
+      }
+      if (req.method === 'DELETE' && url.pathname.startsWith('/api/devices/')) {
+        return deleteDevice(req, res, user, url.pathname);
+      }
       return proxyToHub(req, res, user);
     }
     const file = STATIC_FILES.get(url.pathname);
     if (!file || !['GET', 'HEAD'].includes(req.method)) return json(res, 404, { error: 'not_found' });
-    let body = fs.readFileSync(path.join(ROOT, 'public', file[0]));
-    if (file[0] === 'index.html') {
-      let html = body.toString('utf8');
-      for (const asset of ['app.js', 'style.css']) {
-        const version = crypto.createHash('sha256').update(fs.readFileSync(path.join(ROOT, 'public', asset))).digest('hex').slice(0, 12);
-        html = html.replace('/' + asset, '/' + asset + '?v=' + version);
-      }
-      body = Buffer.from(html);
-    }
+    const body = readStaticResponseBody(file[0]);
     res.writeHead(200, {
-      'content-type': file[1], 'content-length': body.length,
-      'cache-control': file[0] === 'index.html' ? 'no-cache' : url.searchParams.has('v') ? 'public, max-age=31536000, immutable' : 'public, max-age=86400', 'x-content-type-options': 'nosniff',
+      'content-type': file[1],
+      'content-length': body.length,
+      'cache-control': file[0] === 'index.html' ? 'no-cache' : url.searchParams.has('v') ? 'public, max-age=31536000, immutable' : 'public, max-age=86400',
+      'x-content-type-options': 'nosniff',
       'referrer-policy': 'strict-origin-when-cross-origin',
       'content-security-policy': "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; connect-src 'self'; font-src 'self'; base-uri 'none'; frame-ancestors 'none'"
     });
@@ -396,7 +881,6 @@ async function createApp(options = {}) {
       stopping = true;
       const close = (instance) => new Promise((resolve) => { instance.closeAllConnections(); instance.close(resolve); });
       await Promise.all([close(server), ...externalServers.map(close)]);
-      listeners.forEach((unsubscribe) => unsubscribe());
       await Promise.all([...hubs.values()].map((hub) => hub.stop()));
       archive.close();
     }
@@ -405,7 +889,10 @@ async function createApp(options = {}) {
 
 if (require.main === module) {
   process.umask(0o077);
-  createApp().then(async (app) => {
+  const cliPersistIntervalMs = process.env.HUB_PERSIST_INTERVAL_MS !== undefined && process.env.HUB_PERSIST_INTERVAL_MS !== ''
+    ? Number(process.env.HUB_PERSIST_INTERVAL_MS)
+    : 30000;
+  createApp({ persistIntervalMs: cliPersistIntervalMs }).then(async (app) => {
     await app.start(Number(process.env.PORT || 17320));
     if (process.env.TLS_CERT && process.env.TLS_KEY) await app.enableTls(process.env.TLS_CERT, process.env.TLS_KEY, Number(process.env.TLS_PORT || 9443), Number(process.env.HTTP_PORT || 80));
     console.log('Token Usage is ready');

@@ -57,6 +57,49 @@ class PublishTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, 'Email address'):
             push.assert_public({'alias': 'leak@gmail.com'})
 
+    def test_uses_origin_etag_and_reads_deployment_once(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            (root / 'config').mkdir()
+            (root / 'config/deployment.json').write_text(json.dumps({'port': 18421}))
+
+            def fake_urlopen(url, timeout=25):
+                resp = MagicMock()
+                if url.endswith('/api/public/stats'):
+                    resp.__enter__.return_value.read.return_value = b'{"generatedAt":"2026-12-11T00:00:00Z","users":[]}'
+                    resp.__enter__.return_value.headers = {'content-type': 'application/json', 'etag': 'W/"stableorigin1234567890ab"'}
+                elif '/api/' in url:
+                    resp.__enter__.return_value.read.return_value = b'{"ok":true}'
+                    resp.__enter__.return_value.headers = {'content-type': 'application/json'}
+                else:
+                    resp.__enter__.return_value.read.return_value = b'asset-bytes'
+                    resp.__enter__.return_value.headers = {'content-type': 'text/plain'}
+                return resp
+
+            original_read_text = Path.read_text
+            deploy_reads = []
+
+            def tracking_read_text(path_obj, *args, **kwargs):
+                if path_obj.name == 'deployment.json':
+                    deploy_reads.append(path_obj)
+                return original_read_text(path_obj, *args, **kwargs)
+
+            with patch.object(push, 'ROOT', root), \
+                 patch.object(push, 'urlopen', side_effect=fake_urlopen), \
+                 patch.object(Path, 'read_text', tracking_read_text), \
+                 patch.dict(push.os.environ, {'CF_KV_NAMESPACE_ID': 'ns-etag'}), \
+                 patch.object(push, 'put') as put:
+                push.main()
+
+            self.assertEqual(len(deploy_reads), 1)
+            snapshot_call = [call for call in put.call_args_list if call.args[0] == 'snapshot'][0]
+            snapshot = json.loads(snapshot_call.args[1])
+            self.assertEqual(snapshot['responses']['/api/public/stats']['etag'], '"stableorigin1234567890ab"')
+            self.assertEqual(
+                snapshot['responses']['/api/health']['etag'],
+                '"' + push.digest(b'{"ok":true}')[:32] + '"'
+            )
+
 
 if __name__ == '__main__':
     unittest.main()

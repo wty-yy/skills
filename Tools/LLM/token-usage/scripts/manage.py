@@ -122,6 +122,7 @@ def server(args):
             f'TOKEN_MONITOR_SECRET={user["token"]}\n'
             'TOKEN_MONITOR_PROJECTS_ENABLED=0\n'
             'TOKEN_MONITOR_SYNC_SESSION_TITLES=0\n'
+            'TOKEN_MONITOR_LIMITS_ENABLED=0\n'
             'TOKEN_MONITOR_INTERVAL_MS=3600000\n'
             'TOKEN_MONITOR_WATCH=0\n'
         )
@@ -133,6 +134,7 @@ def server(args):
     settings = [
         ('Type', 'simple'), ('WorkingDirectory', str(root).replace('%', '%%')),
         ('Environment', quoted('TZ=' + args.timezone)), ('Environment', 'NODE_ENV=production'),
+        ('Environment', quoted('HUB_PERSIST_INTERVAL_MS=30000')),
         ('Environment', f'PORT={args.port}'), ('Environment', f'TLS_PORT={args.tls_port}'),
         ('Environment', f'HTTP_PORT={args.http_port}'),
         ('Environment', quoted(f'TLS_CERT={root}/deploy/tls/fullchain.pem')),
@@ -142,7 +144,7 @@ def server(args):
         ('TimeoutStopSec', '15'), ('UMask', '0077'), ('NoNewPrivileges', 'true'),
         ('PrivateTmp', 'true'), ('ProtectSystem', 'strict'), ('ProtectHome', 'read-only'),
         ('ReadWritePaths', f'{quoted(root / "data")} {quoted(root / "logs")}'),
-        ('MemoryMax', '180M'), ('TasksMax', '64')
+        ('MemoryMax', '256M'), ('TasksMax', '64')
     ]
     unit = unit_section('Unit', [('Description', 'Token Usage dashboard and isolated hubs'), ('After', 'network-online.target'), ('Wants', 'network-online.target')])
     unit += unit_section('Service', settings) + unit_section('Install', [('WantedBy', 'multi-user.target')])
@@ -225,6 +227,8 @@ def client(args):
         lines = [line for line in lines if not line.startswith(('TOKEN_MONITOR_SHARED_DIR=', 'TOKSCALE_CONFIG_DIR='))]
         lines.append('TOKEN_MONITOR_SHARED_DIR=' + str(shared_dir))
         lines.append('TOKSCALE_CONFIG_DIR=' + str(tokscale_dir))
+        if not any(line.startswith('TOKEN_MONITOR_STARTUP_JITTER_MS=') for line in lines):
+            lines.append('TOKEN_MONITOR_STARTUP_JITTER_MS=60000')
     if getattr(args, 'agy_homes', None) is not None:
         lines = [line for line in lines if not line.startswith('TOKEN_MONITOR_AGY_HOMES=')]
         if args.agy_homes.strip():
@@ -253,10 +257,11 @@ def client(args):
     unit += unit_section('Service', [
         ('Type', 'simple'), ('WorkingDirectory', str(root).replace('%', '%%')),
         ('Environment', quoted('PATH=' + environment_path)), ('Environment', quoted('TZ=' + args.timezone)),
+        ('Environment', quoted('RAYON_NUM_THREADS=2')),
         ('ExecStart', f'{quoted(node)} {quoted(root / "run.cjs")}'), ('Restart', 'always'),
         ('RestartSec', '15'), ('TimeoutStopSec', '15'), ('UMask', '0077'), ('NoNewPrivileges', 'true'),
         ('Nice', '15'), ('IOSchedulingClass', 'idle'), ('IOWeight', '10'),
-        ('CPUQuota', '25%'), ('MemoryHigh', '512M')
+        ('CPUQuota', '50%'), ('MemoryHigh', '512M')
     ])
     unit += unit_section('Install', [('WantedBy', 'default.target')])
     write(root / f'{name}.service', unit)

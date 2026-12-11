@@ -1,7 +1,8 @@
 'use strict';
 
 const crypto = require('node:crypto');
-const { aggregateDevices } = require('../vendor/token-monitor/src/shared/usage');
+const { isPeriodExpired } = require('../vendor/token-monitor/src/shared/usage');
+const { staleAfterMsForSyncUpload } = require('../vendor/token-monitor/src/shared/syncUploadInterval');
 
 const PERIODS = ['today', 'month', 'allTime'];
 const COUNTERS = ['totalTokens', 'costUsd', 'cacheReadTokens', 'cacheWriteTokens', 'outputTokens', 'unclassifiedTokens', 'unpricedTokens'];
@@ -9,9 +10,19 @@ const MAPS = ['clients', 'clientCosts', 'models', 'modelCosts', 'modelCacheReads
 const ACCOUNT_KEY_RE = /^agy_[0-9a-f]{12}$/;
 const STORED_ACCOUNT_KEY_RE = /^(?:agy_[0-9a-f]{12}|unattributed)$/;
 const GROUP_ID_RE = /^[a-z0-9-]{1,40}$/;
+const DATE_RE = /^\d{4}-\d{2}-\d{2}$/;
+const MONTH_RE = /^\d{4}-\d{2}$/;
+const EXPIRED_PERIOD_INPUT = Object.freeze({ capabilities: { tokenComponents: true } });
+const DEFAULT_STALE_AFTER_MS = 2 * 60 * 60 * 1000;
+const MONTH_FORMATTERS = new Map();
 
 function number(value) {
   return typeof value === 'number' && Number.isFinite(value) ? Math.max(0, value) : 0;
+}
+
+function roundCost(value) {
+  const n = number(value);
+  return n === 0 ? 0 : Math.round(n * 10000) / 10000;
 }
 
 function cleanLabel(value, maxLen = 80) {
@@ -19,46 +30,53 @@ function cleanLabel(value, maxLen = 80) {
 }
 
 function numericMap(value) {
-  return Object.fromEntries(Object.entries(value || {}).filter(([, count]) => typeof count === 'number' && Number.isFinite(count)).map(([key, count]) => [key.slice(0, 160), number(count)]));
+  const out = Object.create(null);
+  if (!value || typeof value !== 'object') return out;
+  for (const key of Object.keys(value)) {
+    const count = value[key];
+    if (typeof count === 'number' && Number.isFinite(count)) {
+      out[key.slice(0, 160)] = Math.max(0, count);
+    }
+  }
+  return out;
 }
 
 function publicPeriod(value = {}) {
-  return {
-    componentsAvailable: value.capabilities?.tokenComponents === true,
-    ...Object.fromEntries(COUNTERS.map((key) => [key, number(value[key])])),
-    ...Object.fromEntries(MAPS.map((key) => [key, numericMap(value[key])]))
+  const out = {
+    componentsAvailable: value.capabilities?.tokenComponents === true
   };
+  for (const key of COUNTERS) out[key] = number(value[key]);
+  for (const key of MAPS) out[key] = numericMap(value[key]);
+  return out;
 }
 
 function publicDeviceId(userId, deviceId) {
   return crypto.createHash('sha256').update(`${userId}:${deviceId}`).digest('hex').slice(0, 16);
 }
 
-function publicUser(user, hub, deviceName = () => '', deviceHistory = () => undefined, deviceAccountHistory = () => undefined) {
-  const stats = hub.getStats();
-  const records = hub.getDevices();
-  return {
-    id: user.id,
-    name: user.name,
-    periods: Object.fromEntries(PERIODS.map((period) => [period, publicPeriod(stats.periods[period])])),
-    devices: stats.devices.map((device, index) => {
-      const record = records.find((entry) => entry.deviceId === device.deviceId);
-      const periods = aggregateDevices([record]).periods;
-      const acctHist = deviceAccountHistory(device.deviceId);
-      return {
-        id: publicDeviceId(user.id, device.deviceId),
-        name: user.devices?.[device.deviceId] || deviceName(device.deviceId) || `设备 ${String(index + 1).padStart(2, '0')}`,
-        platform: String(device.platform || 'unknown').slice(0, 40),
-        updatedAt: device.receivedAt || device.updatedAt || null,
-        stale: device.stale,
-        historyAvailable: record?.historyAvailable === true,
-        activeDays: (record.history?.daily || []).filter((day) => day.tokens > 0).length,
-        history: deviceHistory(device.deviceId),
-        ...(acctHist && Object.keys(acctHist).length > 0 ? { accountHistory: acctHist } : {}),
-        periods: Object.fromEntries(PERIODS.map((period) => [period, publicPeriod(periods[period])]))
-      };
-    })
-  };
+function nextDeviceExpiryAt(record, effectiveUpdatedAt, staleAfterMs = DEFAULT_STALE_AFTER_MS, now = Date.now()) {
+  let next = Infinity;
+  const lastSeenMs = Date.parse(effectiveUpdatedAt || 0);
+  const deviceStaleAfterMs = staleAfterMsForSyncUpload(record?.syncUploadIntervalMs, staleAfterMs);
+  if (Number.isFinite(lastSeenMs) && deviceStaleAfterMs > 0) {
+    const staleAt = lastSeenMs + deviceStaleAfterMs + 1;
+    if (staleAt > now && staleAt < next) next = staleAt;
+  }
+  for (const periodName of ['today', 'month']) {
+    if (isPeriodExpired(record, periodName, now)) continue;
+    const endsAt = record?.periodWindows?.[periodName]?.endsAt;
+    if (endsAt) {
+      const endMs = Date.parse(endsAt);
+      if (Number.isFinite(endMs) && endMs > now && endMs < next) next = endMs;
+      continue;
+    }
+    const nowDate = new Date(now);
+    const boundary = periodName === 'today'
+      ? Date.UTC(nowDate.getUTCFullYear(), nowDate.getUTCMonth(), nowDate.getUTCDate() + 1)
+      : Date.UTC(nowDate.getUTCFullYear(), nowDate.getUTCMonth() + 1, 1);
+    if (boundary > now && boundary < next) next = boundary;
+  }
+  return next;
 }
 
 function combinePeriods(values) {
@@ -67,40 +85,121 @@ function combinePeriods(values) {
   for (const value of values) {
     for (const key of COUNTERS) result[key] += number(value[key]);
     for (const key of MAPS) {
-      const entries = new Map(Object.entries(result[key]));
-      for (const [label, count] of Object.entries(value[key])) entries.set(label, (entries.get(label) || 0) + count);
-      result[key] = Object.fromEntries(entries);
+      const dst = result[key];
+      const src = value[key];
+      if (!src) continue;
+      for (const label of Object.keys(src)) {
+        dst[label] = (dst[label] || 0) + src[label];
+      }
     }
   }
   return result;
 }
 
+function publicUser(user, hub, deviceName = () => '', deviceHistory = () => undefined, deviceAccountHistory = () => undefined, options = {}) {
+  const now = options.now ?? Date.now();
+  const staleAfterMs = options.staleAfterMs ?? DEFAULT_STALE_AFTER_MS;
+  const heartbeats = options.heartbeats;
+  const onDeviceExpiry = typeof options.onDeviceExpiry === 'function' ? options.onDeviceExpiry : null;
+  const records = hub.getDevices().sort((a, b) => String(a.deviceId || '').localeCompare(String(b.deviceId || '')));
+  const devices = records.map((record, index) => {
+    const hbAt = typeof heartbeats === 'function'
+      ? heartbeats(record.deviceId)
+      : heartbeats?.get?.(record.deviceId);
+    const updatedAt = hbAt || record.receivedAt || record.updatedAt || null;
+    const lastSeenMs = Date.parse(updatedAt || 0);
+    const ageMs = now - lastSeenMs;
+    const deviceStaleAfterMs = staleAfterMsForSyncUpload(record.syncUploadIntervalMs, staleAfterMs);
+    const stale = Number.isFinite(ageMs) && deviceStaleAfterMs > 0 ? ageMs > deviceStaleAfterMs : false;
+    if (onDeviceExpiry) onDeviceExpiry(nextDeviceExpiryAt(record, updatedAt, staleAfterMs, now));
+
+    const periods = {};
+    for (const period of PERIODS) {
+      const expired = isPeriodExpired(record, period, now);
+      const source = expired ? EXPIRED_PERIOD_INPUT : (record.periods?.[period] || record[period] || EXPIRED_PERIOD_INPUT);
+      periods[period] = publicPeriod(source);
+    }
+
+    const acctHist = deviceAccountHistory(record.deviceId);
+    let activeDays = 0;
+    for (const day of record.history?.daily || []) {
+      if (day.tokens > 0) activeDays += 1;
+    }
+
+    return {
+      id: publicDeviceId(user.id, record.deviceId),
+      name: user.devices?.[record.deviceId] || deviceName(record.deviceId) || `设备 ${String(index + 1).padStart(2, '0')}`,
+      platform: String(record.platform || 'unknown').slice(0, 40),
+      updatedAt,
+      stale,
+      historyAvailable: record?.historyAvailable === true,
+      activeDays,
+      history: deviceHistory(record.deviceId),
+      ...(acctHist && Object.keys(acctHist).length > 0 ? { accountHistory: acctHist } : {}),
+      periods
+    };
+  });
+
+  const userPeriods = {};
+  for (const period of PERIODS) {
+    userPeriods[period] = combinePeriods(devices.map((device) => device.periods[period]));
+  }
+
+  return {
+    id: user.id,
+    name: user.name,
+    periods: userPeriods,
+    devices
+  };
+}
+
 function breakdownMap(value, tokenComponentsAvailable = false) {
-  return Object.fromEntries(Object.entries(value || {}).map(([name, counters]) => [name.slice(0, 160), {
-    tokens: number(counters?.tokens), cost: number(counters?.cost),
-    cacheReadTokens: number(counters?.cacheReadTokens), cacheWriteTokens: number(counters?.cacheWriteTokens), outputTokens: number(counters?.outputTokens),
-    unclassifiedTokens: typeof counters?.unclassifiedTokens === 'number' ? number(counters.unclassifiedTokens)
-      : tokenComponentsAvailable === true ? 0 : Math.max(0, number(counters?.tokens) - number(counters?.cacheReadTokens) - number(counters?.cacheWriteTokens) - number(counters?.outputTokens))
-  }]));
+  const out = Object.create(null);
+  if (!value || typeof value !== 'object') return out;
+  for (const name of Object.keys(value)) {
+    const counters = value[name];
+    out[name.slice(0, 160)] = {
+      tokens: number(counters?.tokens),
+      cost: number(counters?.cost),
+      cacheReadTokens: number(counters?.cacheReadTokens),
+      cacheWriteTokens: number(counters?.cacheWriteTokens),
+      outputTokens: number(counters?.outputTokens),
+      unclassifiedTokens: typeof counters?.unclassifiedTokens === 'number'
+        ? number(counters.unclassifiedTokens)
+        : tokenComponentsAvailable === true
+          ? 0
+          : Math.max(0, number(counters?.tokens) - number(counters?.cacheReadTokens) - number(counters?.cacheWriteTokens) - number(counters?.outputTokens))
+    };
+  }
+  return out;
 }
 
 function historyRow(row, key = 'date') {
-  if (!row || !new RegExp(key === 'date' ? '^\\d{4}-\\d{2}-\\d{2}$' : '^\\d{4}-\\d{2}$').test(row[key])) return null;
+  const re = key === 'date' ? DATE_RE : MONTH_RE;
+  if (!row || !re.test(row[key])) return null;
   const available = row.tokenComponentsAvailable === true;
   return {
-    [key]: row[key], tokens: number(row.tokens), cost: number(row.cost),
+    [key]: row[key],
+    tokens: number(row.tokens),
+    cost: number(row.cost),
     unpricedTokens: number(row.unpricedTokens),
     messages: number(row.messages),
-    cacheReadTokens: number(row.cacheReadTokens), cacheWriteTokens: number(row.cacheWriteTokens),
+    cacheReadTokens: number(row.cacheReadTokens),
+    cacheWriteTokens: number(row.cacheWriteTokens),
     outputTokens: number(row.outputTokens),
-    unclassifiedTokens: typeof row.unclassifiedTokens === 'number' ? number(row.unclassifiedTokens)
-      : available ? 0 : Math.max(0, number(row.tokens) - number(row.cacheReadTokens) - number(row.cacheWriteTokens) - number(row.outputTokens)),
-    perClient: breakdownMap(row.perClient, available), perModel: breakdownMap(row.perModel, available)
+    unclassifiedTokens: typeof row.unclassifiedTokens === 'number'
+      ? number(row.unclassifiedTokens)
+      : available
+        ? 0
+        : Math.max(0, number(row.tokens) - number(row.cacheReadTokens) - number(row.cacheWriteTokens) - number(row.outputTokens)),
+    perClient: breakdownMap(row.perClient, available),
+    perModel: breakdownMap(row.perModel, available)
   };
 }
 
 function accountHistoryRow(row, key = 'date') {
-  if (!row || !new RegExp(key === 'date' ? '^\\d{4}-\\d{2}-\\d{2}$' : '^\\d{4}-\\d{2}$').test(row[key])) return null;
+  const re = key === 'date' ? DATE_RE : MONTH_RE;
+  if (!row || !re.test(row[key])) return null;
   return {
     [key]: row[key],
     tokens: number(row.tokens),
@@ -111,6 +210,171 @@ function accountHistoryRow(row, key = 'date') {
     outputTokens: number(row.outputTokens),
     unclassifiedTokens: typeof row.unclassifiedTokens === 'number' ? number(row.unclassifiedTokens) : 0,
     perModel: breakdownMap(row.perModel, true)
+  };
+}
+
+function roundCostMap(map) {
+  const out = Object.create(null);
+  if (!map || typeof map !== 'object') return out;
+  for (const key of Object.keys(map)) {
+    out[key] = roundCost(map[key]);
+  }
+  return out;
+}
+
+function projectPeriod(period) {
+  if (!period) return period;
+  return {
+    ...period,
+    costUsd: roundCost(period.costUsd),
+    clientCosts: roundCostMap(period.clientCosts),
+    modelCosts: roundCostMap(period.modelCosts)
+  };
+}
+
+function projectPeriodsMap(periods) {
+  const out = {};
+  for (const p of PERIODS) {
+    if (periods?.[p]) out[p] = projectPeriod(periods[p]);
+  }
+  return out;
+}
+
+function projectBreakdownEntry(entry, omitZeroUnclassified) {
+  const tokens = number(entry?.tokens);
+  const out = { tokens };
+  const cost = roundCost(entry?.cost);
+  if (cost !== 0) out.cost = cost;
+  const cr = number(entry?.cacheReadTokens);
+  if (cr !== 0) out.cacheReadTokens = cr;
+  const cw = number(entry?.cacheWriteTokens);
+  if (cw !== 0) out.cacheWriteTokens = cw;
+  const output = number(entry?.outputTokens);
+  if (output !== 0) out.outputTokens = output;
+  const uncl = typeof entry?.unclassifiedTokens === 'number' ? number(entry.unclassifiedTokens) : tokens;
+  if (!omitZeroUnclassified || uncl !== 0) out.unclassifiedTokens = uncl;
+  return out;
+}
+
+function projectBreakdownMap(map, omitZeroUnclassified) {
+  const out = Object.create(null);
+  if (!map || typeof map !== 'object') return out;
+  for (const name of Object.keys(map)) {
+    out[name] = projectBreakdownEntry(map[name], omitZeroUnclassified);
+  }
+  return out;
+}
+
+function projectHistoryRow(row, key, omitZeroUnclassified) {
+  const tokens = number(row?.tokens);
+  const out = { [key]: row[key], tokens };
+  const cost = roundCost(row?.cost);
+  if (cost !== 0) out.cost = cost;
+  const unpriced = number(row?.unpricedTokens);
+  if (unpriced !== 0) out.unpricedTokens = unpriced;
+  const messages = number(row?.messages);
+  if (messages !== 0) out.messages = messages;
+  const cr = number(row?.cacheReadTokens);
+  if (cr !== 0) out.cacheReadTokens = cr;
+  const cw = number(row?.cacheWriteTokens);
+  if (cw !== 0) out.cacheWriteTokens = cw;
+  const output = number(row?.outputTokens);
+  if (output !== 0) out.outputTokens = output;
+  const uncl = typeof row?.unclassifiedTokens === 'number' ? number(row.unclassifiedTokens) : tokens;
+  if (!omitZeroUnclassified || uncl !== 0) out.unclassifiedTokens = uncl;
+  const perClient = projectBreakdownMap(row?.perClient, omitZeroUnclassified);
+  if (!omitZeroUnclassified || Object.keys(perClient).length > 0) out.perClient = perClient;
+  const perModel = projectBreakdownMap(row?.perModel, omitZeroUnclassified);
+  if (!omitZeroUnclassified || Object.keys(perModel).length > 0) out.perModel = perModel;
+  return out;
+}
+
+function projectAccountRow(row, key, omitZeroUnclassified) {
+  const tokens = number(row?.tokens);
+  const out = { [key]: row[key], tokens };
+  const cost = roundCost(row?.cost);
+  if (cost !== 0) out.cost = cost;
+  const messages = number(row?.messages);
+  if (messages !== 0) out.messages = messages;
+  const cr = number(row?.cacheReadTokens);
+  if (cr !== 0) out.cacheReadTokens = cr;
+  const cw = number(row?.cacheWriteTokens);
+  if (cw !== 0) out.cacheWriteTokens = cw;
+  const output = number(row?.outputTokens);
+  if (output !== 0) out.outputTokens = output;
+  const uncl = typeof row?.unclassifiedTokens === 'number' ? number(row.unclassifiedTokens) : 0;
+  if (!omitZeroUnclassified || uncl !== 0) out.unclassifiedTokens = uncl;
+  const perModel = projectBreakdownMap(row?.perModel, omitZeroUnclassified);
+  if (!omitZeroUnclassified || Object.keys(perModel).length > 0) out.perModel = perModel;
+  return out;
+}
+
+function projectAccountMap(acctMap, key, omitZeroUnclassified) {
+  const out = {};
+  for (const [acctKey, rows] of Object.entries(acctMap || {})) {
+    out[acctKey] = (rows || []).map((row) => projectAccountRow(row, key, omitZeroUnclassified));
+  }
+  return out;
+}
+
+function projectPublicStats(snapshot, schemaVersion = 1) {
+  const v2 = Number(schemaVersion) === 2;
+  const users = (snapshot.users || []).map((user) => ({
+    id: user.id,
+    name: user.name,
+    periods: projectPeriodsMap(user.periods),
+    devices: (user.devices || []).map((dev) => {
+      const devHistory = {
+        daily: (dev.history?.daily || []).map((row) => projectHistoryRow(row, 'date', v2)),
+        ...(!v2 ? { monthly: (dev.history?.monthly || []).map((row) => projectHistoryRow(row, 'month', false)) } : {})
+      };
+      const projected = {
+        id: dev.id,
+        name: dev.name,
+        platform: dev.platform,
+        updatedAt: dev.updatedAt,
+        stale: dev.stale,
+        historyAvailable: dev.historyAvailable,
+        activeDays: dev.activeDays,
+        history: devHistory,
+        periods: projectPeriodsMap(dev.periods)
+      };
+      if (dev.accountHistory && Object.keys(dev.accountHistory).length > 0) {
+        projected.accountHistory = projectAccountMap(dev.accountHistory, 'month', v2);
+      }
+      return projected;
+    })
+  }));
+
+  const history = {};
+  for (const [uid, entry] of Object.entries(snapshot.history || {})) {
+    const acctDaily = entry?.accounts?.daily;
+    const hasAcctDaily = acctDaily && Object.keys(acctDaily).length > 0;
+    history[uid] = {
+      ...(!v2 ? { daily: (entry?.daily || []).map((row) => projectHistoryRow(row, 'date', false)) } : {}),
+      ...(hasAcctDaily ? { accounts: { daily: projectAccountMap(acctDaily, 'date', v2) } } : {})
+    };
+  }
+
+  if (v2) {
+    return {
+      schemaVersion: 2,
+      generatedAt: snapshot.generatedAt,
+      timeZone: snapshot.timeZone,
+      users,
+      accounts: snapshot.accounts,
+      groups: snapshot.groups,
+      history
+    };
+  }
+  return {
+    generatedAt: snapshot.generatedAt,
+    timeZone: snapshot.timeZone,
+    users,
+    accounts: snapshot.accounts,
+    groups: snapshot.groups,
+    periods: projectPeriodsMap(snapshot.periods),
+    history
   };
 }
 
@@ -173,21 +437,95 @@ function normalizeGroupsConfig(rawConfig, users = [], publicAccounts = []) {
 }
 
 function currentMonthInTimeZone(now = Date.now(), timeZone = 'Asia/Shanghai') {
-  const parts = new Intl.DateTimeFormat('en-CA', { timeZone, year: 'numeric', month: '2-digit' }).formatToParts(new Date(now));
-  const map = Object.fromEntries(parts.map((part) => [part.type, part.value]));
-  return `${map.year}-${map.month}`;
+  let formatter = MONTH_FORMATTERS.get(timeZone);
+  if (!formatter) {
+    formatter = new Intl.DateTimeFormat('en-CA', { timeZone, year: 'numeric', month: '2-digit' });
+    MONTH_FORMATTERS.set(timeZone, formatter);
+  }
+  const parts = formatter.formatToParts(new Date(now));
+  let year = '';
+  let month = '';
+  for (const part of parts) {
+    if (part.type === 'year') year = part.value;
+    else if (part.type === 'month') month = part.value;
+  }
+  return `${year}-${month}`;
+}
+
+function deriveDeviceMonthlyRow(dev, month, omitZeroUnclassified = false) {
+  if (Array.isArray(dev.history?.monthly)) {
+    return dev.history.monthly.find((r) => r.month === month) || null;
+  }
+  const prefix = month + '-';
+  let acc = null;
+  for (const row of dev.history?.daily || []) {
+    if (typeof row?.date !== 'string' || !row.date.startsWith(prefix)) continue;
+    if (!acc) {
+      acc = {
+        month,
+        tokens: 0,
+        cost: 0,
+        messages: 0,
+        cacheReadTokens: 0,
+        cacheWriteTokens: 0,
+        outputTokens: 0,
+        unclassifiedTokens: 0,
+        perClient: Object.create(null),
+        perModel: Object.create(null)
+      };
+    }
+    const tokens = number(row.tokens);
+    acc.tokens += tokens;
+    acc.cost += number(row.cost);
+    acc.messages += number(row.messages);
+    acc.cacheReadTokens += number(row.cacheReadTokens);
+    acc.cacheWriteTokens += number(row.cacheWriteTokens);
+    acc.outputTokens += number(row.outputTokens);
+    acc.unclassifiedTokens += typeof row.unclassifiedTokens === 'number'
+      ? number(row.unclassifiedTokens)
+      : (omitZeroUnclassified ? 0 : tokens);
+    for (const mapName of ['perClient', 'perModel']) {
+      const src = row[mapName];
+      if (!src || typeof src !== 'object') continue;
+      const dst = acc[mapName];
+      for (const name of Object.keys(src)) {
+        const stats = src[name];
+        let old = dst[name];
+        if (!old) {
+          old = { tokens: 0, cost: 0, cacheReadTokens: 0, cacheWriteTokens: 0, outputTokens: 0, unclassifiedTokens: 0 };
+          dst[name] = old;
+        }
+        const t = number(stats?.tokens);
+        old.tokens += t;
+        old.cost += number(stats?.cost);
+        old.cacheReadTokens += number(stats?.cacheReadTokens);
+        old.cacheWriteTokens += number(stats?.cacheWriteTokens);
+        old.outputTokens += number(stats?.outputTokens);
+        old.unclassifiedTokens += typeof stats?.unclassifiedTokens === 'number'
+          ? number(stats.unclassifiedTokens)
+          : (omitZeroUnclassified ? 0 : t);
+      }
+    }
+  }
+  return acc;
 }
 
 function collectAvailableMonths(snapshot, currentMonth) {
   const months = new Set([currentMonth]);
   for (const user of snapshot.users || []) {
     for (const dev of user.devices || []) {
-      for (const row of dev.history?.monthly || []) {
-        if (/^\d{4}-\d{2}$/.test(row.month) && row.tokens > 0) months.add(row.month);
+      if (Array.isArray(dev.history?.monthly)) {
+        for (const row of dev.history.monthly) {
+          if (MONTH_RE.test(row.month) && row.tokens > 0) months.add(row.month);
+        }
+      } else {
+        for (const row of dev.history?.daily || []) {
+          if (DATE_RE.test(row.date) && row.tokens > 0) months.add(row.date.slice(0, 7));
+        }
       }
       for (const rows of Object.values(dev.accountHistory || {})) {
         for (const row of rows || []) {
-          if (/^\d{4}-\d{2}$/.test(row.month) && row.tokens > 0) months.add(row.month);
+          if (MONTH_RE.test(row.month) && row.tokens > 0) months.add(row.month);
         }
       }
     }
@@ -260,6 +598,7 @@ function computeShareForAccounts(snapshot, accountIds, month, scopeInfo) {
 function computeShareForUsers(snapshot, userIds, clients, month, scopeInfo) {
   const userSet = userIds && userIds.length > 0 ? new Set(userIds) : null;
   const clientSet = clients && clients.length > 0 ? new Set(clients.map((c) => c.toLowerCase())) : null;
+  const omitZeroUnclassified = Number(snapshot?.schemaVersion) === 2;
   const members = [];
   let deviceCount = 0;
 
@@ -274,7 +613,7 @@ function computeShareForUsers(snapshot, userIds, clients, month, scopeInfo) {
     const devices = user.devices || [];
     deviceCount += devices.length;
     for (const dev of devices) {
-      const row = (dev.history?.monthly || []).find((r) => r.month === month);
+      const row = deriveDeviceMonthlyRow(dev, month, omitZeroUnclassified);
       let dTokens = 0, dCost = 0, dCr = 0, dCw = 0, dOut = 0, dUncl = 0;
       if (row) {
         if (!clientSet) {
@@ -338,7 +677,7 @@ function buildMonthlyShareSnapshot(snapshot, options = {}) {
   const now = options.now ?? Date.now();
   const currentMonth = currentMonthInTimeZone(now, timeZone);
   const availableMonths = collectAvailableMonths(snapshot, currentMonth);
-  const month = /^\d{4}-\d{2}$/.test(String(options.month || '')) ? String(options.month) : currentMonth;
+  const month = MONTH_RE.test(String(options.month || '')) ? String(options.month) : currentMonth;
   const groups = snapshot.groups || [];
   const accounts = snapshot.accounts || [];
 
@@ -391,10 +730,13 @@ module.exports = {
   publicPeriod,
   publicUser,
   publicDeviceId,
+  nextDeviceExpiryAt,
   combinePeriods,
   historyRow,
   accountHistoryRow,
+  projectPublicStats,
   buildPublicAccounts,
   normalizeGroupsConfig,
+  currentMonthInTimeZone,
   buildMonthlyShareSnapshot
 };

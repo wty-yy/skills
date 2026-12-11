@@ -154,13 +154,18 @@ const t = (value) => state.lang === 'zh' ? ZH[value] || value : value;
 
 const $ = (id) => document.getElementById(id);
 const esc = (value) => String(value ?? '').replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
-const compact = (value) => new Intl.NumberFormat('en-US', { notation: 'compact', maximumFractionDigits: 1 }).format(value || 0);
-const exact = (value) => new Intl.NumberFormat('en-US', { maximumFractionDigits: 0 }).format(value || 0);
-const money = (value) => new Intl.NumberFormat('en-US', { style: 'currency', currency: 'USD', notation: value >= 1000 ? 'compact' : 'standard', maximumFractionDigits: 2 }).format(value || 0);
+const FMT_COMPACT = new Intl.NumberFormat('en-US', { notation: 'compact', maximumFractionDigits: 1 });
+const FMT_EXACT = new Intl.NumberFormat('en-US', { maximumFractionDigits: 0 });
+const FMT_MONEY_STD = new Intl.NumberFormat('en-US', { style: 'currency', currency: 'USD', notation: 'standard', maximumFractionDigits: 2 });
+const FMT_MONEY_COMPACT = new Intl.NumberFormat('en-US', { style: 'currency', currency: 'USD', notation: 'compact', maximumFractionDigits: 2 });
+const FMT_BYTES_DEC = new Intl.NumberFormat('en-US', { maximumFractionDigits: 2 });
+const compact = (value) => FMT_COMPACT.format(value || 0);
+const exact = (value) => FMT_EXACT.format(value || 0);
+const money = (value) => (value >= 1000 ? FMT_MONEY_COMPACT : FMT_MONEY_STD).format(value || 0);
 const bytes = (value) => {
   if (value === undefined) return '—';
   const unit = Math.min(4, Math.floor(Math.log10(Math.max(1, value)) / 3));
-  return new Intl.NumberFormat('en-US', { maximumFractionDigits: unit ? 2 : 0 }).format(value / 1000 ** unit) + ' ' + ['B', 'KB', 'MB', 'GB', 'TB'][unit];
+  return (unit ? FMT_BYTES_DEC : FMT_EXACT).format(value / 1000 ** unit) + ' ' + ['B', 'KB', 'MB', 'GB', 'TB'][unit];
 };
 const LABELS = { antigravity: 'Antigravity', codex: 'Codex CLI', claude: 'Claude Code', opencode: 'OpenCode', cursor: 'Cursor', openclaw: 'OpenClaw', copilot: 'Copilot', gemini: 'Gemini CLI', grok: 'Grok Build', commandcode: 'Command Code' };
 const PALETTES = {
@@ -211,6 +216,24 @@ let lastHeatScrollKey = '';
 let heatScrollWasOverflow = false;
 let lastTab = 'usage';
 let themeTransitionTimer = 0;
+let indicatorSnapRaf = 0;
+const pendingSnapIndicators = new Set();
+let chartRectCache = null;
+let lastChartRenderWidth = 0;
+let lastHoveredIndex = -1;
+let chartMoveRaf = 0;
+let pendingChartMoveX = null;
+let tipShowRaf = 0;
+let lastTipX = 0;
+let resizeRaf = 0;
+let lastStatsEtag = '';
+let lastRefreshAt = 0;
+let lastUploadEtag = '';
+let lastProviderSelectKey = '';
+let lastDeviceSelectKey = '';
+let lastHeatYearKey = '';
+const dirtyViews = { usage: true, models: true, share: true };
+const dirtyUsage = { heat: true, day: true, chart: true, details: true };
 
 function animateNumber(id, target, format, { key = '', duration = 380 } = {}) {
   const el = $(id);
@@ -247,20 +270,6 @@ function animateNumber(id, target, format, { key = '', duration = 380 } = {}) {
   entry.raf = requestAnimationFrame(step);
 }
 
-function scrollActiveTabIntoView(container, active, immediate = false) {
-  if (!container || !active || container.scrollWidth <= container.clientWidth + 1) return;
-  const pad = 16;
-  const left = active.offsetLeft;
-  const right = left + active.offsetWidth;
-  let nextScroll = container.scrollLeft;
-  if (left - pad < container.scrollLeft) nextScroll = Math.max(0, left - pad);
-  else if (right + pad > container.scrollLeft + container.clientWidth) nextScroll = Math.min(container.scrollWidth - container.clientWidth, right + pad - container.clientWidth);
-  if (nextScroll !== container.scrollLeft) {
-    if (immediate || reducedMotion() || !container.scrollTo) container.scrollLeft = nextScroll;
-    else container.scrollTo({ left: nextScroll, behavior: 'smooth' });
-  }
-}
-
 function scrollHeatToEnd() {
   const scroller = $('heatmap')?.closest('.heat-scroll');
   if (!scroller || state.heatView !== '2d') return;
@@ -269,39 +278,98 @@ function scrollHeatToEnd() {
   if (overflow) scroller.scrollLeft = scroller.scrollWidth;
 }
 
+function releaseSnappedIndicators() {
+  indicatorSnapRaf = 0;
+  for (const el of pendingSnapIndicators) el.classList.remove('no-transition');
+  pendingSnapIndicators.clear();
+}
+
+function syncIndicators(items) {
+  // Phase 1: READ all layout metrics before any DOM writes
+  const plans = [];
+  for (const { container, selector, indicatorClass, immediate } of items) {
+    if (!container) continue;
+    const active = container.querySelector(selector);
+    const indicator = container.querySelector('.' + indicatorClass);
+    if (!active) {
+      plans.push({ container, indicator, visible: false });
+      continue;
+    }
+    const width = active.offsetWidth;
+    if (width === 0) {
+      plans.push({ container, indicator, visible: false });
+      continue;
+    }
+    const height = active.offsetHeight;
+    const left = active.offsetLeft;
+    const top = active.offsetTop;
+    const hasIndicator = container.classList.contains('has-indicator');
+    let nextScroll = null;
+    if (container.id === 'user-tabs') {
+      const cw = container.clientWidth, sw = container.scrollWidth, sl = container.scrollLeft;
+      if (sw > cw + 1) {
+        const pad = 16, right = left + width;
+        let target = sl;
+        if (left - pad < sl) target = Math.max(0, left - pad);
+        else if (right + pad > sl + cw) target = Math.min(sw - cw, right + pad - cw);
+        if (target !== sl) nextScroll = target;
+      }
+    }
+    plans.push({ container, indicator, indicatorClass, visible: true, width, height, left, top, hasIndicator, immediate, nextScroll });
+  }
+
+  // Phase 2: WRITE all style/DOM updates
+  const rMotion = reducedMotion();
+  let anySnapped = false;
+  for (const plan of plans) {
+    const { container } = plan;
+    if (!plan.visible) {
+      container.classList.remove('has-indicator');
+      if (plan.indicator) plan.indicator.style.opacity = '0';
+      continue;
+    }
+    let indicator = plan.indicator;
+    const created = !indicator;
+    if (!indicator) {
+      indicator = document.createElement('span');
+      indicator.className = plan.indicatorClass;
+      indicator.setAttribute('aria-hidden', 'true');
+      container.prepend(indicator);
+    }
+    const snap = Boolean(plan.immediate || created || rMotion || !plan.hasIndicator);
+    if (snap) {
+      indicator.classList.add('no-transition');
+      pendingSnapIndicators.add(indicator);
+      anySnapped = true;
+    } else {
+      pendingSnapIndicators.delete(indicator);
+      indicator.classList.remove('no-transition');
+    }
+    indicator.style.width = plan.width + 'px';
+    indicator.style.height = plan.height + 'px';
+    indicator.style.transform = `translate3d(${plan.left}px, ${plan.top}px, 0)`;
+    indicator.style.opacity = '1';
+    container.classList.add('has-indicator');
+    if (plan.nextScroll !== null) {
+      if (snap || rMotion || !container.scrollTo) container.scrollLeft = plan.nextScroll;
+      else container.scrollTo({ left: plan.nextScroll, behavior: 'smooth' });
+    }
+  }
+  if (anySnapped && !indicatorSnapRaf) {
+    indicatorSnapRaf = requestAnimationFrame(() => {
+      indicatorSnapRaf = requestAnimationFrame(releaseSnappedIndicators);
+    });
+  }
+}
+
 function syncIndicator(container, selector, indicatorClass, immediate = false) {
-  if (!container) return;
-  const active = container.querySelector(selector);
-  let indicator = container.querySelector('.' + indicatorClass);
-  if (!active || active.offsetWidth === 0) {
-    container.classList.remove('has-indicator');
-    if (indicator) indicator.style.opacity = '0';
-    return;
-  }
-  const created = !indicator;
-  if (!indicator) {
-    indicator = document.createElement('span');
-    indicator.className = indicatorClass;
-    indicator.setAttribute('aria-hidden', 'true');
-    container.prepend(indicator);
-  }
-  const snap = immediate || created || reducedMotion() || !container.classList.contains('has-indicator');
-  if (snap) indicator.classList.add('no-transition');
-  indicator.style.width = active.offsetWidth + 'px';
-  indicator.style.height = active.offsetHeight + 'px';
-  indicator.style.transform = `translate3d(${active.offsetLeft}px, ${active.offsetTop}px, 0)`;
-  indicator.style.opacity = '1';
-  container.classList.add('has-indicator');
-  if (snap) {
-    void indicator.offsetWidth;
-    indicator.classList.remove('no-transition');
-  }
-  if (container.id === 'user-tabs') scrollActiveTabIntoView(container, active, snap);
+  syncIndicators([{ container, selector, indicatorClass, immediate }]);
 }
 
 function syncAllIndicators(immediate = false) {
-  syncIndicator($('user-tabs'), 'button.active', 'nav-indicator', immediate);
-  document.querySelectorAll('.segmented').forEach((seg) => syncIndicator(seg, 'button.active', 'seg-indicator', immediate));
+  const items = [{ container: $('user-tabs'), selector: 'button.active', indicatorClass: 'nav-indicator', immediate }];
+  document.querySelectorAll('.segmented').forEach((seg) => items.push({ container: seg, selector: 'button.active', indicatorClass: 'seg-indicator', immediate }));
+  syncIndicators(items);
 }
 
 function triggerInitialEntrance() {
@@ -327,8 +395,16 @@ function triggerInitialEntrance() {
 
 function triggerViewReveal(el) {
   if (!el || reducedMotion()) return;
-  el.classList.remove('view-enter');
-  void el.offsetWidth;
+  if (el.classList.contains('view-enter')) {
+    el.classList.remove('view-enter');
+    requestAnimationFrame(() => {
+      if (!el.hidden) {
+        el.classList.add('view-enter');
+        el.addEventListener('animationend', () => el.classList.remove('view-enter'), { once: true });
+      }
+    });
+    return;
+  }
   el.classList.add('view-enter');
   el.addEventListener('animationend', () => el.classList.remove('view-enter'), { once: true });
 }
@@ -337,20 +413,290 @@ const savedLanguage = localStorage.getItem('token-usage-language');
 const language = ['zh', 'en'].includes(savedLanguage) ? savedLanguage : /^zh/i.test(navigator.languages?.[0] || navigator.language) ? 'zh' : 'en';
 const initialTab = ['usage', 'models', 'share'].includes(query.get('tab')) ? query.get('tab') : 'usage';
 const initialShareUsers = (query.get('users') || '').split(',').map((s) => s.trim()).filter(Boolean);
-const state = { lang: language, theme: localStorage.getItem('token-usage-theme') === 'light' ? 'light' : 'dark', user: query.get('user') || 'all', device: query.get('device') || 'all', modelSort: 'tokens', modelOrder: 'desc', tab: initialTab, period: '30d', data: null, day: '', year: 'recent', heatView: '2d', color: 'Blue', metric: 'tokens', average: false, newest: false, provider: 'all', chartGroup: 'model', showAllLegend: false, hiddenSeries: new Set(), chartVisibleOrder: [], fetching: false, chartRows: [], chartPlot: { left: 50, width: 1 }, shareScope: query.get('shareScope') || (initialShareUsers.length ? 'custom' : ''), shareMonth: query.get('month') || '', shareClient: query.get('clients') || 'all', shareSelectedUsers: new Set(initialShareUsers), shareInitialized: false };
+const state = { lang: language, theme: localStorage.getItem('token-usage-theme') === 'light' ? 'light' : 'dark', user: query.get('user') || 'all', device: query.get('device') || 'all', modelSort: 'tokens', modelOrder: 'desc', tab: initialTab, period: '30d', data: null, day: '', year: 'recent', heatView: '2d', color: 'Blue', metric: 'tokens', average: false, newest: false, provider: 'all', chartGroup: 'model', showAllLegend: false, hiddenSeries: new Set(), chartVisibleOrder: [], chartVisibleSet: new Set(), fetching: false, chartRows: [], chartPlot: { left: 50, width: 1 }, chartVbWidth: 750, shareScope: query.get('shareScope') || (initialShareUsers.length ? 'custom' : ''), shareMonth: query.get('month') || '', shareClient: query.get('clients') || 'all', shareSelectedUsers: new Set(initialShareUsers), shareInitialized: false };
 let latestMonthlyShare = null;
+let dataVersion = 0;
+let userById = new Map();
+let userIndexById = new Map();
+let deviceById = new Map();
+let allDevicesList = [];
+let userDevicesMap = new Map();
+let deviceIndexByScope = new Map();
+let accountById = new Map();
+let accountIndexById = new Map();
+let usersCacheKey = '';
+let usersCacheVal = null;
+let mergeRowsCacheKey = '';
+let mergeRowsCacheVal = null;
+const periodSummaryCache = new Map();
+let chartDataCacheKey = '';
+let chartDataCacheVal = null;
+let cachedTodayTz = '';
+let cachedTodayFmt = null;
+let cachedDateLang = '';
+let cachedDateShortFmt = null;
+let cachedDateLongFmt = null;
+let cachedMonthShortFmt = null;
+const dateTimeFmtCache = new Map();
+
+function ensureDateFormats() {
+  if (cachedDateLang === state.lang && cachedDateShortFmt) return;
+  cachedDateLang = state.lang;
+  const loc = state.lang === 'zh' ? 'zh-CN' : 'en-US';
+  cachedDateShortFmt = new Intl.DateTimeFormat(loc, { month: 'short', day: 'numeric', year: 'numeric', timeZone: 'UTC' });
+  cachedDateLongFmt = new Intl.DateTimeFormat(loc, { weekday: 'long', year: 'numeric', month: 'long', day: 'numeric', timeZone: 'UTC' });
+  cachedMonthShortFmt = new Intl.DateTimeFormat(loc, { month: 'short', timeZone: 'UTC' });
+}
+
 const timezone = () => state.data?.timeZone || 'Asia/Shanghai';
-const today = () => new Intl.DateTimeFormat('sv-SE', { timeZone: timezone(), year: 'numeric', month: '2-digit', day: '2-digit' }).format(new Date());
+const today = () => {
+  const tz = timezone();
+  if (tz !== cachedTodayTz || !cachedTodayFmt) {
+    cachedTodayTz = tz;
+    cachedTodayFmt = new Intl.DateTimeFormat('sv-SE', { timeZone: tz, year: 'numeric', month: '2-digit', day: '2-digit' });
+  }
+  return cachedTodayFmt.format(new Date());
+};
 const shift = (day, delta) => new Date(Date.parse(day + 'T12:00:00Z') + delta * 86400000).toISOString().slice(0, 10);
-const dateLabel = (day, long = false) => new Date(day + 'T12:00:00Z').toLocaleDateString(state.lang === 'zh' ? 'zh-CN' : 'en-US', long ? { weekday: 'long', year: 'numeric', month: 'long', day: 'numeric', timeZone: 'UTC' } : { month: 'short', day: 'numeric', year: 'numeric', timeZone: 'UTC' });
-const availableUsers = () => state.data.users.filter((user) => state.user === 'all' || user.id === state.user);
-const availableDevices = () => availableUsers().flatMap((user) => user.devices.map((device) => ({ ...device, owner: user.name })));
+const dateLabel = (day, long = false) => {
+  ensureDateFormats();
+  return (long ? cachedDateLongFmt : cachedDateShortFmt).format(new Date(day + 'T12:00:00Z'));
+};
+const monthLabel = (day) => {
+  ensureDateFormats();
+  return cachedMonthShortFmt.format(new Date(day + 'T12:00:00Z'));
+};
+const formatDateTime = (iso, tz, hour12) => {
+  const key = `${state.lang}|${tz || ''}|${hour12 === undefined ? '' : hour12}`;
+  let fmt = dateTimeFmtCache.get(key);
+  if (!fmt) {
+    if (dateTimeFmtCache.size > 16) dateTimeFmtCache.clear();
+    const opts = { timeZone: tz, year: 'numeric', month: 'numeric', day: 'numeric', hour: 'numeric', minute: '2-digit', second: '2-digit' };
+    if (hour12 !== undefined) opts.hour12 = hour12;
+    fmt = new Intl.DateTimeFormat(state.lang === 'zh' ? 'zh-CN' : 'en-US', opts);
+    dateTimeFmtCache.set(key, fmt);
+  }
+  return fmt.format(new Date(iso));
+};
+
+function normalizeBreakdownInPlace(map) {
+  if (!map || typeof map !== 'object') return;
+  for (const entry of Object.values(map)) {
+    if (entry && entry.unclassifiedTokens === undefined) entry.unclassifiedTokens = 0;
+  }
+}
+
+function normalizeHistoryRowV2(row) {
+  if (!row || typeof row !== 'object') return;
+  if (row.unclassifiedTokens === undefined) row.unclassifiedTokens = 0;
+  if (row.perClient) normalizeBreakdownInPlace(row.perClient);
+  if (row.perModel) normalizeBreakdownInPlace(row.perModel);
+}
+
+function mergeHistoryBuckets(rowLists, key, bucketOf, isV2) {
+  const byBucket = Object.create(null);
+  const order = [];
+  for (const list of rowLists) {
+    for (const src of list || []) {
+      const bucket = bucketOf(src);
+      if (!bucket) continue;
+      let dst = byBucket[bucket];
+      if (!dst) {
+        dst = {
+          [key]: bucket,
+          tokens: 0, cost: 0, unpricedTokens: 0, messages: 0,
+          cacheReadTokens: 0, cacheWriteTokens: 0, outputTokens: 0, unclassifiedTokens: 0,
+          perClient: Object.create(null), perModel: Object.create(null)
+        };
+        byBucket[bucket] = dst;
+        order.push(bucket);
+      }
+      const tokens = src.tokens || 0;
+      dst.tokens += tokens;
+      dst.cost += src.cost || 0;
+      dst.unpricedTokens += src.unpricedTokens || 0;
+      dst.messages += src.messages || 0;
+      dst.cacheReadTokens += src.cacheReadTokens || 0;
+      dst.cacheWriteTokens += src.cacheWriteTokens || 0;
+      dst.outputTokens += src.outputTokens || 0;
+      dst.unclassifiedTokens += isV2 ? (src.unclassifiedTokens ?? 0) : (src.unclassifiedTokens ?? tokens);
+      for (const mapKey of ['perClient', 'perModel']) {
+        const srcMap = src[mapKey];
+        if (!srcMap) continue;
+        const dstMap = dst[mapKey];
+        for (const [label, entry] of Object.entries(srcMap)) {
+          if (!entry) continue;
+          let acc = dstMap[label];
+          if (!acc) {
+            acc = { tokens: 0, cost: 0, cacheReadTokens: 0, cacheWriteTokens: 0, outputTokens: 0, unclassifiedTokens: 0 };
+            dstMap[label] = acc;
+          }
+          const eTokens = entry.tokens || 0;
+          acc.tokens += eTokens;
+          acc.cost += entry.cost || 0;
+          acc.cacheReadTokens += entry.cacheReadTokens || 0;
+          acc.cacheWriteTokens += entry.cacheWriteTokens || 0;
+          acc.outputTokens += entry.outputTokens || 0;
+          acc.unclassifiedTokens += isV2 ? (entry.unclassifiedTokens ?? 0) : (entry.unclassifiedTokens ?? eTokens);
+        }
+      }
+    }
+  }
+  order.sort();
+  return order.map((b) => byBucket[b]);
+}
+
+function combineRawPeriods(sources) {
+  const result = emptyPeriod();
+  for (const source of sources) {
+    if (!source) continue;
+    result.componentsAvailable &&= (source.totalTokens || 0) === 0 || Boolean(source.componentsAvailable);
+    result.totalTokens += source.totalTokens || 0;
+    result.costUsd += source.costUsd || 0;
+    result.cacheReadTokens += source.cacheReadTokens || 0;
+    result.cacheWriteTokens += source.cacheWriteTokens || 0;
+    result.outputTokens += source.outputTokens || 0;
+    result.unclassifiedTokens += source.unclassifiedTokens || 0;
+    result.unpricedTokens += source.unpricedTokens || 0;
+    for (const mapKey of ['clients', 'clientCosts', 'models', 'modelCosts', 'modelCacheReads', 'modelCacheWrites', 'modelOutputs', 'modelUnclassifiedTokens']) {
+      const srcMap = source[mapKey];
+      if (!srcMap) continue;
+      const dstMap = result[mapKey];
+      for (const [label, count] of Object.entries(srcMap)) dstMap[label] = (dstMap[label] || 0) + count;
+    }
+  }
+  return result;
+}
+
+function normalizeStats(raw) {
+  if (!raw || typeof raw !== 'object') return raw;
+  const isV2 = raw.schemaVersion === 2;
+  if (!Array.isArray(raw.users)) raw.users = [];
+  if (!raw.history || typeof raw.history !== 'object') raw.history = {};
+  for (const user of raw.users) {
+    if (!Array.isArray(user.devices)) user.devices = [];
+    if (!user.periods || typeof user.periods !== 'object') user.periods = {};
+    if (!user.periods.allTime) user.periods.allTime = emptyPeriod();
+    if (!user.periods.month) user.periods.month = emptyPeriod();
+    for (const dev of user.devices) {
+      if (!dev.periods || typeof dev.periods !== 'object') dev.periods = {};
+      if (!dev.periods.allTime) dev.periods.allTime = emptyPeriod();
+      if (!dev.periods.month) dev.periods.month = emptyPeriod();
+      if (!dev.history || typeof dev.history !== 'object') dev.history = { daily: [], monthly: [] };
+      if (!Array.isArray(dev.history.daily)) dev.history.daily = [];
+      if (isV2) {
+        for (const row of dev.history.daily) normalizeHistoryRowV2(row);
+        if (dev.accountHistory && typeof dev.accountHistory === 'object') {
+          for (const rows of Object.values(dev.accountHistory)) {
+            for (const row of rows || []) normalizeHistoryRowV2(row);
+          }
+        }
+      }
+      if (!Array.isArray(dev.history.monthly)) {
+        dev.history.monthly = mergeHistoryBuckets([dev.history.daily], 'month', (r) => typeof r?.date === 'string' ? r.date.slice(0, 7) : '', isV2);
+      } else if (isV2) {
+        for (const row of dev.history.monthly) normalizeHistoryRowV2(row);
+      }
+    }
+    const uHist = raw.history[user.id] || (raw.history[user.id] = {});
+    if (!Array.isArray(uHist.daily)) {
+      if (user.devices.length === 0) uHist.daily = [];
+      else if (user.devices.length === 1) uHist.daily = user.devices[0].history.daily;
+      else uHist.daily = mergeHistoryBuckets(user.devices.map((d) => d.history.daily), 'date', (r) => r?.date || '', isV2);
+    } else if (isV2) {
+      for (const row of uHist.daily) normalizeHistoryRowV2(row);
+    }
+    if (isV2 && uHist.accounts?.daily && typeof uHist.accounts.daily === 'object') {
+      for (const rows of Object.values(uHist.accounts.daily)) {
+        for (const row of rows || []) normalizeHistoryRowV2(row);
+      }
+    }
+  }
+  if (!raw.periods || typeof raw.periods !== 'object') {
+    raw.periods = {
+      month: combineRawPeriods(raw.users.map((u) => u.periods?.month)),
+      allTime: combineRawPeriods(raw.users.map((u) => u.periods?.allTime))
+    };
+  }
+  return raw;
+}
+
+function setStatsData(raw) {
+  const prevTz = state.data?.timeZone || 'Asia/Shanghai';
+  state.data = normalizeStats(raw);
+  dataVersion++;
+  usersCacheKey = '';
+  usersCacheVal = null;
+  mergeRowsCacheKey = '';
+  mergeRowsCacheVal = null;
+  periodSummaryCache.clear();
+  chartDataCacheKey = '';
+  chartDataCacheVal = null;
+  lastProviderSelectKey = '';
+  lastDeviceSelectKey = '';
+  lastHeatYearKey = '';
+  if ((state.data?.timeZone || 'Asia/Shanghai') !== prevTz) {
+    cachedTodayTz = '';
+    cachedTodayFmt = null;
+    dateTimeFmtCache.clear();
+  }
+  userById = new Map();
+  userIndexById = new Map();
+  deviceById = new Map();
+  allDevicesList = [];
+  userDevicesMap = new Map();
+  deviceIndexByScope = new Map();
+  const allDevIdx = new Map();
+  deviceIndexByScope.set('all', allDevIdx);
+  const allUsers = state.data?.users || [];
+  for (let i = 0; i < allUsers.length; i++) {
+    const user = allUsers[i];
+    userById.set(user.id, user);
+    userIndexById.set(user.id, i);
+    const uDevs = [];
+    const uDevIdx = new Map();
+    for (let j = 0; j < (user.devices || []).length; j++) {
+      const dev = { ...user.devices[j], owner: user.name };
+      uDevs.push(dev);
+      uDevIdx.set(dev.id, j);
+      allDevIdx.set(dev.id, allDevicesList.length);
+      allDevicesList.push(dev);
+      deviceById.set(dev.id, dev);
+    }
+    userDevicesMap.set(user.id, uDevs);
+    deviceIndexByScope.set(user.id, uDevIdx);
+  }
+  accountById = new Map();
+  accountIndexById = new Map();
+  const allAccounts = state.data?.accounts || [];
+  for (let i = 0; i < allAccounts.length; i++) {
+    accountById.set(allAccounts[i].id, allAccounts[i]);
+    accountIndexById.set(allAccounts[i].id, i);
+  }
+}
+
+const availableUsers = () => {
+  if (state.user === 'all') return state.data.users;
+  const user = userById.get(state.user);
+  return user ? [user] : [];
+};
+const availableDevices = () => state.user === 'all' ? allDevicesList : (userDevicesMap.get(state.user) || []);
 function users() {
-  if (state.device === 'all') return availableUsers();
-  return availableUsers().flatMap((user) => {
-    const device = user.devices.find((entry) => entry.id === state.device);
-    return device ? [{ ...user, periods: device.periods, devices: [device] }] : [];
-  });
+  const key = `${dataVersion}|${state.user}|${state.device}`;
+  if (key === usersCacheKey && usersCacheVal) return usersCacheVal;
+  let result;
+  if (state.device === 'all') {
+    result = availableUsers();
+  } else {
+    result = [];
+    for (const user of availableUsers()) {
+      const device = user.devices.find((entry) => entry.id === state.device);
+      if (device) result.push({ ...user, periods: device.periods, devices: [device] });
+    }
+  }
+  usersCacheKey = key;
+  usersCacheVal = result;
+  return result;
 }
 const sorted = (map) => Object.entries(map || {}).filter(([, value]) => value > 0).sort((a, b) => b[1] - a[1]);
 
@@ -365,21 +711,21 @@ function color(name) {
 }
 
 const userColor = (id) => {
-  const index = state.data.users.findIndex((user) => user.id === id);
-  return USER_COLORS[(index < 0 ? 0 : index) % USER_COLORS.length];
+  const index = userIndexById.get(id) ?? 0;
+  return USER_COLORS[index % USER_COLORS.length];
 };
 const deviceColor = (id) => {
-  const index = availableDevices().findIndex((device) => device.id === id);
-  return USER_COLORS[(index < 0 ? 0 : index) % USER_COLORS.length];
+  const index = deviceIndexByScope.get(state.user)?.get(id) ?? 0;
+  return USER_COLORS[index % USER_COLORS.length];
 };
 const accountAlias = (id) => {
   if (id === 'unattributed') return t('Unattributed');
-  return state.data?.accounts?.find((acct) => acct.id === id)?.alias || id;
+  return accountById.get(id)?.alias || id;
 };
 const accountColor = (id) => {
   if (id === 'unattributed') return '#737e90';
-  const index = (state.data?.accounts || []).findIndex((acct) => acct.id === id);
-  return USER_COLORS[(index < 0 ? 0 : index) % USER_COLORS.length];
+  const index = accountIndexById.get(id) ?? 0;
+  return USER_COLORS[index % USER_COLORS.length];
 };
 const userHasAgyAccounts = (userId) => {
   if (!userId || userId === 'all') return false;
@@ -387,8 +733,8 @@ const userHasAgyAccounts = (userId) => {
   return Boolean(daily && Object.keys(daily).length > 0);
 };
 const chartLabel = (label) => {
-  if (state.user === 'all') return state.data.users.find((user) => user.id === label)?.name || label;
-  if (state.chartGroup === 'device') return availableDevices().find((device) => device.id === label)?.name || label;
+  if (state.user === 'all') return userById.get(label)?.name || label;
+  if (state.chartGroup === 'device') return deviceById.get(label)?.name || label;
   if (state.chartGroup === 'account') return accountAlias(label);
   return LABELS[label] || t(label);
 };
@@ -399,57 +745,120 @@ const chartColor = (label) => {
   return color(label);
 };
 
-function mergeRows(selectedUsers = users()) {
+function mergeRows(selectedUsers) {
+  const useCache = selectedUsers === undefined;
+  const key = useCache ? `${dataVersion}|${state.user}|${state.device}` : '';
+  if (useCache && key === mergeRowsCacheKey && mergeRowsCacheVal) return mergeRowsCacheVal;
+  const list = useCache ? users() : selectedUsers;
+  const isV2 = state.data?.schemaVersion === 2;
   const result = new Map();
-  for (const user of selectedUsers) for (const source of (state.device === 'all' ? state.data.history[user.id]?.daily : user.devices[0]?.history?.daily) || []) {
-    const row = result.get(source.date) || { date: source.date, tokens: 0, cost: 0, messages: 0, cacheReadTokens: 0, cacheWriteTokens: 0, outputTokens: 0, unclassifiedTokens: 0, perClient: Object.create(null), perModel: Object.create(null), perUser: Object.create(null) };
-    row.perUser[user.id] = source;
-    for (const key of ['tokens', 'cost', 'messages', 'cacheReadTokens', 'cacheWriteTokens', 'outputTokens']) row[key] += source[key] || 0;
-    row.unclassifiedTokens += source.unclassifiedTokens ?? source.tokens;
-    for (const key of ['perClient', 'perModel']) for (const [label, entry] of Object.entries(source[key] || {})) {
-      const old = row[key][label] || { tokens: 0, cost: 0, cacheReadTokens: 0, cacheWriteTokens: 0, outputTokens: 0, unclassifiedTokens: 0 };
-      for (const field of ['tokens', 'cost', 'cacheReadTokens', 'cacheWriteTokens', 'outputTokens']) old[field] += entry[field] || 0;
-      old.unclassifiedTokens += entry.unclassifiedTokens ?? entry.tokens;
-      row[key][label] = old;
+  for (const user of list) {
+    const daily = (state.device === 'all' ? state.data.history[user.id]?.daily : user.devices[0]?.history?.daily) || [];
+    for (const source of daily) {
+      let row = result.get(source.date);
+      if (!row) {
+        row = { date: source.date, tokens: 0, cost: 0, messages: 0, cacheReadTokens: 0, cacheWriteTokens: 0, outputTokens: 0, unclassifiedTokens: 0, perClient: Object.create(null), perModel: Object.create(null), perUser: Object.create(null) };
+        result.set(source.date, row);
+      }
+      row.perUser[user.id] = source;
+      const srcTokens = source.tokens || 0;
+      row.tokens += srcTokens;
+      row.cost += source.cost || 0;
+      row.messages += source.messages || 0;
+      row.cacheReadTokens += source.cacheReadTokens || 0;
+      row.cacheWriteTokens += source.cacheWriteTokens || 0;
+      row.outputTokens += source.outputTokens || 0;
+      row.unclassifiedTokens += isV2 ? (source.unclassifiedTokens ?? 0) : (source.unclassifiedTokens ?? srcTokens);
+      for (const mapKey of ['perClient', 'perModel']) {
+        const srcMap = source[mapKey];
+        if (!srcMap) continue;
+        const dstMap = row[mapKey];
+        for (const [label, entry] of Object.entries(srcMap)) {
+          let old = dstMap[label];
+          if (!old) {
+            old = { tokens: 0, cost: 0, cacheReadTokens: 0, cacheWriteTokens: 0, outputTokens: 0, unclassifiedTokens: 0 };
+            dstMap[label] = old;
+          }
+          const eTokens = entry.tokens || 0;
+          old.tokens += eTokens;
+          old.cost += entry.cost || 0;
+          old.cacheReadTokens += entry.cacheReadTokens || 0;
+          old.cacheWriteTokens += entry.cacheWriteTokens || 0;
+          old.outputTokens += entry.outputTokens || 0;
+          old.unclassifiedTokens += isV2 ? (entry.unclassifiedTokens ?? 0) : (entry.unclassifiedTokens ?? eTokens);
+        }
+      }
     }
-    result.set(source.date, row);
+  }
+  if (useCache) {
+    mergeRowsCacheKey = key;
+    mergeRowsCacheVal = result;
   }
   return result;
 }
 
-function bounds() {
+function bounds(mode = state.period) {
   const end = today();
-  if (state.period === '7d') return [shift(end, -6), end];
-  if (state.period === '30d') return [shift(end, -29), end];
-  if (state.period === 'month') return [end.slice(0, 7) + '-01', end];
-  if (state.period === 'last-month') { const last = shift(end.slice(0, 7) + '-01', -1); return [last.slice(0, 7) + '-01', last]; }
+  if (mode === '7d') return [shift(end, -6), end];
+  if (mode === '30d') return [shift(end, -29), end];
+  if (mode === 'month') return [end.slice(0, 7) + '-01', end];
+  if (mode === 'last-month') { const last = shift(end.slice(0, 7) + '-01', -1); return [last.slice(0, 7) + '-01', last]; }
   const dates = [...mergeRows().keys()].sort();
-  return [dates.length && dates[0] < shift(end, -365) ? dates[0] : shift(end, -365), end];
+  const cutoff = shift(end, -365);
+  return [dates.length && dates[0] < cutoff ? dates[0] : cutoff, end];
 }
 
 function emptyPeriod() { return { totalTokens: 0, costUsd: 0, cacheReadTokens: 0, cacheWriteTokens: 0, outputTokens: 0, unclassifiedTokens: 0, unpricedTokens: 0, componentsAvailable: true, clients: Object.create(null), clientCosts: Object.create(null), models: Object.create(null), modelCosts: Object.create(null), modelCacheReads: Object.create(null), modelCacheWrites: Object.create(null), modelOutputs: Object.create(null), modelUnclassifiedTokens: Object.create(null) }; }
 
 function periodSummary(mode = state.period) {
+  const key = `${dataVersion}|${state.user}|${state.device}|${mode}|${today()}`;
+  const cached = periodSummaryCache.get(key);
+  if (cached) return cached;
   const result = emptyPeriod();
   if (mode === 'lifetime' || mode === 'month') {
+    const pKey = mode === 'lifetime' ? 'allTime' : 'month';
     for (const user of users()) {
-      const source = user.periods[mode === 'lifetime' ? 'allTime' : 'month'];
-      result.componentsAvailable &&= source.totalTokens === 0 || source.componentsAvailable;
-      for (const key of ['totalTokens', 'costUsd', 'cacheReadTokens', 'cacheWriteTokens', 'outputTokens', 'unclassifiedTokens', 'unpricedTokens']) result[key] += source[key] || 0;
-      for (const key of ['clients', 'clientCosts', 'models', 'modelCosts', 'modelCacheReads', 'modelCacheWrites', 'modelOutputs', 'modelUnclassifiedTokens']) for (const [label, count] of Object.entries(source[key] || {})) result[key][label] = (result[key][label] || 0) + count;
+      const source = user.periods?.[pKey];
+      if (!source) continue;
+      result.componentsAvailable &&= (source.totalTokens || 0) === 0 || Boolean(source.componentsAvailable);
+      result.totalTokens += source.totalTokens || 0;
+      result.costUsd += source.costUsd || 0;
+      result.cacheReadTokens += source.cacheReadTokens || 0;
+      result.cacheWriteTokens += source.cacheWriteTokens || 0;
+      result.outputTokens += source.outputTokens || 0;
+      result.unclassifiedTokens += source.unclassifiedTokens || 0;
+      result.unpricedTokens += source.unpricedTokens || 0;
+      for (const mapKey of ['clients', 'clientCosts', 'models', 'modelCosts', 'modelCacheReads', 'modelCacheWrites', 'modelOutputs', 'modelUnclassifiedTokens']) {
+        const srcMap = source[mapKey];
+        if (!srcMap) continue;
+        const dstMap = result[mapKey];
+        for (const [label, count] of Object.entries(srcMap)) dstMap[label] = (dstMap[label] || 0) + count;
+      }
     }
   } else {
-    const [start, end] = bounds();
+    const [start, end] = bounds(mode);
     for (const [date, row] of mergeRows()) if (date >= start && date <= end) {
       result.totalTokens += row.tokens; result.costUsd += row.cost;
-      for (const key of ['cacheReadTokens', 'cacheWriteTokens', 'outputTokens', 'unclassifiedTokens']) result[key] += row[key] || 0;
-      for (const [source, countKey, costKey] of [['perClient', 'clients', 'clientCosts'], ['perModel', 'models', 'modelCosts']]) for (const [label, count] of Object.entries(row[source])) {
-        result[countKey][label] = (result[countKey][label] || 0) + count.tokens;
-        result[costKey][label] = (result[costKey][label] || 0) + count.cost;
-        if (source === 'perModel') for (const [field, target] of [['cacheReadTokens','modelCacheReads'],['cacheWriteTokens','modelCacheWrites'],['outputTokens','modelOutputs'],['unclassifiedTokens','modelUnclassifiedTokens']]) result[target][label] = (result[target][label] || 0) + (count[field] || 0);
+      result.cacheReadTokens += row.cacheReadTokens || 0;
+      result.cacheWriteTokens += row.cacheWriteTokens || 0;
+      result.outputTokens += row.outputTokens || 0;
+      result.unclassifiedTokens += row.unclassifiedTokens || 0;
+      for (const [label, count] of Object.entries(row.perClient)) {
+        result.clients[label] = (result.clients[label] || 0) + count.tokens;
+        result.clientCosts[label] = (result.clientCosts[label] || 0) + count.cost;
+      }
+      for (const [label, count] of Object.entries(row.perModel)) {
+        result.models[label] = (result.models[label] || 0) + count.tokens;
+        result.modelCosts[label] = (result.modelCosts[label] || 0) + count.cost;
+        result.modelCacheReads[label] = (result.modelCacheReads[label] || 0) + (count.cacheReadTokens || 0);
+        result.modelCacheWrites[label] = (result.modelCacheWrites[label] || 0) + (count.cacheWriteTokens || 0);
+        result.modelOutputs[label] = (result.modelOutputs[label] || 0) + (count.outputTokens || 0);
+        result.modelUnclassifiedTokens[label] = (result.modelUnclassifiedTokens[label] || 0) + (count.unclassifiedTokens || 0);
       }
     }
   }
+  if (periodSummaryCache.size > 32) periodSummaryCache.clear();
+  periodSummaryCache.set(key, result);
   return result;
 }
 
@@ -460,7 +869,7 @@ function relative(value) {
   return seconds < 60 ? 'just now' : seconds < 3600 ? Math.floor(seconds / 60) + 'm ago' : seconds < 86400 ? Math.floor(seconds / 3600) + 'h ago' : Math.floor(seconds / 86400) + 'd ago';
 }
 
-function renderProfile() {
+function renderProfile({ syncNav = true } = {}) {
   const selected = users(), all = periodSummary('lifetime'), people = state.user === 'all';
   const tabItems = [{ id: 'all', name: 'OVERVIEW' }, ...state.data.users];
   const tabsEl = $('user-tabs');
@@ -476,29 +885,37 @@ function renderProfile() {
   } else {
     tabsEl.innerHTML = tabItems.map((user) => `<button data-user="${esc(user.id)}" class="${state.user === user.id ? 'active' : ''}" aria-pressed="${state.user === user.id}">${esc(user.id === 'all' ? t(user.name) : user.name)}</button>`).join('');
   }
-  syncIndicator(tabsEl, 'button.active', 'nav-indicator', !sameUsers);
+  if (syncNav) syncIndicator(tabsEl, 'button.active', 'nav-indicator', !sameUsers);
   $('profile-name').textContent = people ? 'Token Usage' : selected[0].name;
   $('profile-avatar').textContent = people ? 'T' : Array.from(selected[0].name)[0].toUpperCase();
   $('profile-handle').textContent = people ? t('All users · AI usage tracker') : '@' + selected[0].name;
   const devices = selected.flatMap((user) => user.devices);
   $('profile-meta').textContent = `${selected.length} ${t(selected.length === 1 ? 'user' : 'users')} · ${devices.length} ${t(devices.length === 1 ? 'device' : 'devices')}`;
   const last = devices.map((device) => device.updatedAt).filter(Boolean).sort().at(-1);
-  $('updated-at').textContent = last ? t('Updated') + ' ' + new Date(last).toLocaleString(state.lang === 'zh' ? 'zh-CN' : 'en-US', { timeZone: timezone(), hour12: state.lang !== 'zh' }) : t('Waiting for first sync');
+  $('updated-at').textContent = last ? t('Updated') + ' ' + formatDateTime(last, timezone(), state.lang !== 'zh') : t('Waiting for first sync');
   animateNumber('summary-tokens', all.totalTokens, compact, { key: 'tokens' }); $('summary-tokens').title = exact(all.totalTokens);
   animateNumber('summary-cost', all.unpricedTokens && !all.costUsd ? null : all.costUsd, money, { key: 'cost' });
-  const activeDays1y = [...mergeRows()].filter(([date, row]) => date >= shift(today(), -364) && date <= today() && row.tokens > 0).length;
+  const nowDay = today(), cutoff1y = shift(nowDay, -364);
+  let activeDays1y = 0;
+  for (const [date, row] of mergeRows()) if (date >= cutoff1y && date <= nowDay && row.tokens > 0) activeDays1y++;
   animateNumber('summary-days', activeDays1y, (v) => String(Math.round(v)), { key: 'days' });
   animateNumber('summary-devices', devices.length, (v) => String(Math.round(v)), { key: 'devices' }); $('display-timezone').textContent = timezone();
   renderUploadSummary();
-  $('device-select').innerHTML = `<option value="all">${t('All devices')}</option>` + availableDevices().map((device) => `<option value="${esc(device.id)}">${esc((state.user === 'all' ? device.owner + ' · ' : '') + device.name)}</option>`).join('');
+  const devSelectKey = `${dataVersion}|${state.user}|${state.lang}`;
+  if (devSelectKey !== lastDeviceSelectKey) {
+    lastDeviceSelectKey = devSelectKey;
+    $('device-select').innerHTML = `<option value="all">${t('All devices')}</option>` + availableDevices().map((device) => `<option value="${esc(device.id)}">${esc((state.user === 'all' ? device.owner + ' · ' : '') + device.name)}</option>`).join('');
+  }
   $('device-select').value = state.device;
   $('device-select').setAttribute('aria-label', t('Device filter'));
   document.title = (people ? 'Overview' : selected[0].name) + ' · Token Usage';
+  return { sameUsers };
 }
 
 function heatDays() {
-  const start = state.year === 'recent' ? shift(today(), -364) : state.year + '-01-01';
-  const end = state.year === 'recent' || state.year === today().slice(0, 4) ? today() : state.year + '-12-31';
+  const nowDay = today();
+  const start = state.year === 'recent' ? shift(nowDay, -364) : state.year + '-01-01';
+  const end = state.year === 'recent' || state.year === nowDay.slice(0, 4) ? nowDay : state.year + '-12-31';
   const monday = shift(start, -(new Date(start + 'T12:00:00Z').getUTCDay() + 6) % 7);
   const count = Math.ceil((Date.parse(end) - Date.parse(monday) + 86400000) / (7 * 86400000)) * 7;
   return { start, end, days: Array.from({ length: count }, (_, index) => shift(monday, index)) };
@@ -537,8 +954,63 @@ function stopHeat3dMotion() {
   if (heat3dMotionRaf) { cancelAnimationFrame(heat3dMotionRaf); heat3dMotionRaf = 0; }
 }
 
+function reorderHeat3dBars(svg, baseEl, bars) {
+  const n = bars.length;
+  if (svg.childElementCount === 0) {
+    const frag = document.createDocumentFragment();
+    frag.appendChild(baseEl);
+    for (let i = 0; i < n; i++) {
+      bars[i].domIdx = i;
+      frag.appendChild(bars[i].g);
+    }
+    svg.appendChild(frag);
+    return;
+  }
+  if (svg.firstElementChild !== baseEl) svg.insertBefore(baseEl, svg.firstElementChild);
+
+  let sorted = true;
+  for (let i = 1; i < n; i++) {
+    if (bars[i].domIdx < bars[i - 1].domIdx) { sorted = false; break; }
+  }
+  if (sorted) return;
+
+  // Longest Increasing Subsequence gives the minimum possible SVG insertBefore moves
+  const tails = new Int32Array(n);
+  const prev = new Int32Array(n);
+  let lisLen = 0;
+  for (let i = 0; i < n; i++) {
+    const val = bars[i].domIdx;
+    let lo = 0, hi = lisLen;
+    while (lo < hi) {
+      const mid = (lo + hi) >> 1;
+      if (bars[tails[mid]].domIdx < val) lo = mid + 1;
+      else hi = mid;
+    }
+    prev[i] = lo > 0 ? tails[lo - 1] : -1;
+    tails[lo] = i;
+    if (lo === lisLen) lisLen++;
+  }
+  const inLis = new Uint8Array(n);
+  for (let k = tails[lisLen - 1]; k !== -1; k = prev[k]) inLis[k] = 1;
+  for (let i = n - 1; i >= 0; i--) {
+    if (!inLis[i]) svg.insertBefore(bars[i].g, i + 1 < n ? bars[i + 1].g : null);
+    bars[i].domIdx = i;
+  }
+}
+
+function setBarFace(bar, pathEl, dKey, fKey, nextD, nextFill) {
+  if (bar[dKey] !== nextD) {
+    bar[dKey] = nextD;
+    pathEl.setAttribute('d', nextD);
+  }
+  if (nextD && bar[fKey] !== nextFill) {
+    bar[fKey] = nextFill;
+    pathEl.setAttribute('fill', nextFill);
+  }
+}
+
 function drawHeat3D() {
-  if (!heat3dScene || state.heatView !== '3d') return;
+  if (!heat3dScene || state.heatView !== '3d' || state.tab !== 'usage') return;
   const svg = $('heat-3d');
   const { bars, baseEl, palette, rx, ry, halfSize } = heat3dScene;
   const vbW = 680, vbH = 260, cxMid = vbW / 2, cyMid = vbH / 2, focal = 720, tz = 22;
@@ -555,22 +1027,29 @@ function drawHeat3D() {
   const uX = -sinP * sinY, uY = -sinP * cosY, uZ = cosP;
   const fX = -cosP * sinY, fY = -cosP * cosY, fZ = -sinP;
 
-  // Camera-relative studio key light for smooth 360-degree directional shading
-  const lx = -0.40 * rX + 0.56 * uX - 0.72 * fX;
-  const ly = -0.40 * rY + 0.56 * uY - 0.72 * fY;
-  const lz = 0.56 * uZ - 0.72 * fZ;
-  const light = state.theme === 'light';
-  const shadeForDot = (d) => Math.max(0.58, Math.min(light ? 1.0 : 1.06, (light ? 0.80 : 0.76) + d * (light ? 0.18 : 0.24)));
-  const mTop = shadeForDot(lz);
-  const mPosX = shadeForDot(lx), mNegX = shadeForDot(-lx);
-  const mPosY = shadeForDot(ly), mNegY = shadeForDot(-ly);
-  const shades = palette.map((hex) => [
-    shadeHex(hex, mTop),
-    shadeHex(hex, mPosX),
-    shadeHex(hex, mNegX),
-    shadeHex(hex, mPosY),
-    shadeHex(hex, mNegY)
-  ]);
+  const camKey = `${heat3dCam.yaw.toFixed(3)}|${heat3dCam.pitch.toFixed(3)}|${heat3dCam.dist.toFixed(2)}|${heat3dCam.tx.toFixed(2)}|${heat3dCam.ty.toFixed(2)}|${state.theme}`;
+  const camChanged = camKey !== heat3dScene.lastCamKey;
+
+  let shades = heat3dScene.shades;
+  if (camChanged || !shades) {
+    // Camera-relative studio key light for smooth 360-degree directional shading
+    const lx = -0.40 * rX + 0.56 * uX - 0.72 * fX;
+    const ly = -0.40 * rY + 0.56 * uY - 0.72 * fY;
+    const lz = 0.56 * uZ - 0.72 * fZ;
+    const light = state.theme === 'light';
+    const shadeForDot = (d) => Math.max(0.58, Math.min(light ? 1.0 : 1.06, (light ? 0.80 : 0.76) + d * (light ? 0.18 : 0.24)));
+    const mTop = shadeForDot(lz);
+    const mPosX = shadeForDot(lx), mNegX = shadeForDot(-lx);
+    const mPosY = shadeForDot(ly), mNegY = shadeForDot(-ly);
+    shades = palette.map((hex) => [
+      shadeHex(hex, mTop),
+      shadeHex(hex, mPosX),
+      shadeHex(hex, mNegX),
+      shadeHex(hex, mPosY),
+      shadeHex(hex, mNegY)
+    ]);
+    heat3dScene.shades = shades;
+  }
 
   const projectPoint = (wx, wy, wz, clampNear = false) => {
     const dx = wx - camX, dy = wy - camY, dz = wz - camZ;
@@ -585,38 +1064,35 @@ function drawHeat3D() {
     return [cxMid + cxp * inv, cyMid - cyp * inv];
   };
 
-  // Update ground base plate behind all bars
-  const bx0 = -rx - 8, bx1 = rx + 8, by0 = -ry - 8, by1 = ry + 8;
-  const bp0 = projectPoint(bx0, by0, 0, true);
-  const bp1 = projectPoint(bx1, by0, 0, true);
-  const bp2 = projectPoint(bx1, by1, 0, true);
-  const bp3 = projectPoint(bx0, by1, 0, true);
-  baseEl.setAttribute('points', `${bp0[0].toFixed(1)},${bp0[1].toFixed(1)} ${bp1[0].toFixed(1)},${bp1[1].toFixed(1)} ${bp2[0].toFixed(1)},${bp2[1].toFixed(1)} ${bp3[0].toFixed(1)},${bp3[1].toFixed(1)}`);
-
-  // Exact Euclidean distance-based back-to-front Painter's sort on XY column plane
-  for (const bar of bars) {
-    const dx = camX - bar.wx, dy = camY - bar.wy;
-    bar.distSq = dx * dx + dy * dy;
-  }
-  bars.sort((a, b) => b.distSq - a.distSq);
-
-  let orderChanged = svg.children.length !== bars.length + 1 || svg.children[0] !== baseEl;
-  if (!orderChanged) {
-    for (let i = 0; i < bars.length; i++) {
-      if (svg.children[i + 1] !== bars[i].g) { orderChanged = true; break; }
+  if (camChanged) {
+    // Update ground base plate behind all bars
+    const bx0 = -rx - 8, bx1 = rx + 8, by0 = -ry - 8, by1 = ry + 8;
+    const bp0 = projectPoint(bx0, by0, 0, true);
+    const bp1 = projectPoint(bx1, by0, 0, true);
+    const bp2 = projectPoint(bx1, by1, 0, true);
+    const bp3 = projectPoint(bx0, by1, 0, true);
+    const nextPoints = `${bp0[0].toFixed(1)},${bp0[1].toFixed(1)} ${bp1[0].toFixed(1)},${bp1[1].toFixed(1)} ${bp2[0].toFixed(1)},${bp2[1].toFixed(1)} ${bp3[0].toFixed(1)},${bp3[1].toFixed(1)}`;
+    if (heat3dScene.basePoints !== nextPoints) {
+      heat3dScene.basePoints = nextPoints;
+      baseEl.setAttribute('points', nextPoints);
     }
-  }
-  if (orderChanged) {
-    const frag = document.createDocumentFragment();
-    frag.appendChild(baseEl);
-    for (const bar of bars) frag.appendChild(bar.g);
-    svg.appendChild(frag);
+
+    // Exact Euclidean distance-based back-to-front Painter's sort on XY column plane
+    for (const bar of bars) {
+      const dx = camX - bar.wx, dy = camY - bar.wy;
+      bar.distSq = dx * dx + dy * dy;
+    }
+    bars.sort((a, b) => b.distSq - a.distSq);
+    reorderHeat3dBars(svg, baseEl, bars);
   }
 
   for (const bar of bars) {
+    const h = bar.curH;
+    if (!camChanged && bar.lastDrawnH === h) continue;
+    bar.lastDrawnH = h;
+
     const x0 = bar.wx - halfSize, x1 = bar.wx + halfSize;
     const y0 = bar.wy - halfSize, y1 = bar.wy + halfSize;
-    const h = bar.curH;
 
     const b00 = projectPoint(x0, y0, 0), b10 = projectPoint(x1, y0, 0);
     const b11 = projectPoint(x1, y1, 0), b01 = projectPoint(x0, y1, 0);
@@ -624,46 +1100,47 @@ function drawHeat3D() {
     const t11 = projectPoint(x1, y1, h), t01 = projectPoint(x0, y1, h);
 
     if (!b00 || !b10 || !b11 || !b01 || !t00 || !t10 || !t11 || !t01) {
-      bar.g.style.display = 'none';
+      if (!bar.hidden) { bar.hidden = true; bar.g.style.display = 'none'; }
       continue;
     }
-    if (bar.g.style.display) bar.g.style.display = '';
+    if (bar.hidden) { bar.hidden = false; bar.g.style.display = ''; }
 
     const [topFill, posXFill, negXFill, posYFill, negYFill] = shades[bar.level];
 
-    // True per-bar perspective view-vector face culling
+    // True per-bar perspective view-vector face culling with incremental attribute diff
     if (camX > x1) {
-      bar.pX.setAttribute('d', `M${b10[0].toFixed(1)},${b10[1].toFixed(1)}L${b11[0].toFixed(1)},${b11[1].toFixed(1)}L${t11[0].toFixed(1)},${t11[1].toFixed(1)}L${t10[0].toFixed(1)},${t10[1].toFixed(1)}Z`);
-      bar.pX.setAttribute('fill', posXFill);
+      setBarFace(bar, bar.pX, 'dX', 'fX', `M${b10[0].toFixed(1)},${b10[1].toFixed(1)}L${b11[0].toFixed(1)},${b11[1].toFixed(1)}L${t11[0].toFixed(1)},${t11[1].toFixed(1)}L${t10[0].toFixed(1)},${t10[1].toFixed(1)}Z`, posXFill);
     } else if (camX < x0) {
-      bar.pX.setAttribute('d', `M${b01[0].toFixed(1)},${b01[1].toFixed(1)}L${b00[0].toFixed(1)},${b00[1].toFixed(1)}L${t00[0].toFixed(1)},${t00[1].toFixed(1)}L${t01[0].toFixed(1)},${t01[1].toFixed(1)}Z`);
-      bar.pX.setAttribute('fill', negXFill);
+      setBarFace(bar, bar.pX, 'dX', 'fX', `M${b01[0].toFixed(1)},${b01[1].toFixed(1)}L${b00[0].toFixed(1)},${b00[1].toFixed(1)}L${t00[0].toFixed(1)},${t00[1].toFixed(1)}L${t01[0].toFixed(1)},${t01[1].toFixed(1)}Z`, negXFill);
     } else {
-      bar.pX.setAttribute('d', '');
+      setBarFace(bar, bar.pX, 'dX', 'fX', '', '');
     }
 
     if (camY > y1) {
-      bar.pY.setAttribute('d', `M${b01[0].toFixed(1)},${b01[1].toFixed(1)}L${b11[0].toFixed(1)},${b11[1].toFixed(1)}L${t11[0].toFixed(1)},${t11[1].toFixed(1)}L${t01[0].toFixed(1)},${t01[1].toFixed(1)}Z`);
-      bar.pY.setAttribute('fill', posYFill);
+      setBarFace(bar, bar.pY, 'dY', 'fY', `M${b01[0].toFixed(1)},${b01[1].toFixed(1)}L${b11[0].toFixed(1)},${b11[1].toFixed(1)}L${t11[0].toFixed(1)},${t11[1].toFixed(1)}L${t01[0].toFixed(1)},${t01[1].toFixed(1)}Z`, posYFill);
     } else if (camY < y0) {
-      bar.pY.setAttribute('d', `M${b10[0].toFixed(1)},${b10[1].toFixed(1)}L${b00[0].toFixed(1)},${b00[1].toFixed(1)}L${t00[0].toFixed(1)},${t00[1].toFixed(1)}L${t10[0].toFixed(1)},${t10[1].toFixed(1)}Z`);
-      bar.pY.setAttribute('fill', negYFill);
+      setBarFace(bar, bar.pY, 'dY', 'fY', `M${b10[0].toFixed(1)},${b10[1].toFixed(1)}L${b00[0].toFixed(1)},${b00[1].toFixed(1)}L${t00[0].toFixed(1)},${t00[1].toFixed(1)}L${t10[0].toFixed(1)},${t10[1].toFixed(1)}Z`, negYFill);
     } else {
-      bar.pY.setAttribute('d', '');
+      setBarFace(bar, bar.pY, 'dY', 'fY', '', '');
     }
 
     if (camZ > h) {
-      bar.pTop.setAttribute('d', `M${t00[0].toFixed(1)},${t00[1].toFixed(1)}L${t10[0].toFixed(1)},${t10[1].toFixed(1)}L${t11[0].toFixed(1)},${t11[1].toFixed(1)}L${t01[0].toFixed(1)},${t01[1].toFixed(1)}Z`);
-      bar.pTop.setAttribute('fill', topFill);
+      setBarFace(bar, bar.pTop, 'dTop', 'fTop', `M${t00[0].toFixed(1)},${t00[1].toFixed(1)}L${t10[0].toFixed(1)},${t10[1].toFixed(1)}L${t11[0].toFixed(1)},${t11[1].toFixed(1)}L${t01[0].toFixed(1)},${t01[1].toFixed(1)}Z`, topFill);
     } else {
-      bar.pTop.setAttribute('d', '');
+      setBarFace(bar, bar.pTop, 'dTop', 'fTop', '', '');
     }
   }
 
-  svg.dataset.yaw = heat3dCam.yaw.toFixed(1);
-  svg.dataset.pitch = heat3dCam.pitch.toFixed(1);
-  svg.dataset.dist = Math.round(heat3dCam.dist);
-  syncHeat3dControls();
+  if (camChanged) {
+    heat3dScene.lastCamKey = camKey;
+    const yawStr = heat3dCam.yaw.toFixed(1);
+    const pitchStr = heat3dCam.pitch.toFixed(1);
+    const distStr = String(Math.round(heat3dCam.dist));
+    if (heat3dScene.lastYawStr !== yawStr) { heat3dScene.lastYawStr = yawStr; svg.dataset.yaw = yawStr; }
+    if (heat3dScene.lastPitchStr !== pitchStr) { heat3dScene.lastPitchStr = pitchStr; svg.dataset.pitch = pitchStr; }
+    if (heat3dScene.lastDistStr !== distStr) { heat3dScene.lastDistStr = distStr; svg.dataset.dist = distStr; }
+    syncHeat3dControls();
+  }
 }
 
 function requestHeat3dDraw() {
@@ -747,33 +1224,102 @@ function selectHeatDayInPlace(nextDay) {
 }
 
 function renderHeat() {
+  if (state.tab !== 'usage') {
+    dirtyUsage.heat = true;
+    dirtyViews.usage = true;
+    return;
+  }
   if (heat3dRaf) { cancelAnimationFrame(heat3dRaf); heat3dRaf = 0; }
   if (heat3dDrawRaf) { cancelAnimationFrame(heat3dDrawRaf); heat3dDrawRaf = 0; }
-  if (state.heatView !== '3d') stopHeat3dMotion();
+  const is3d = state.heatView === '3d';
+  if (!is3d) stopHeat3dMotion();
   const rows = mergeRows(), palette = (state.theme === 'light' ? LIGHT_PALETTES : PALETTES)[state.color].slice(), { start, end, days } = heatDays();
-  const years = [...new Set([today().slice(0, 4), ...[...rows.keys()].map((date) => date.slice(0, 4))])].sort().reverse();
-  $('heat-year').innerHTML = '<option value="recent">' + t('Recent year') + '</option>' + years.map((year) => `<option>${year}</option>`).join(''); $('heat-year').value = state.year;
-  const peak = Math.max(0, ...days.map((date) => rows.get(date)?.tokens || 0));
+  const nowYear = today().slice(0, 4);
+  const yearSet = new Set([nowYear]);
+  for (const date of rows.keys()) yearSet.add(date.slice(0, 4));
+  const years = [...yearSet].sort().reverse();
+  const heatYearKey = `${state.lang}|${years.join(',')}`;
+  if (heatYearKey !== lastHeatYearKey) {
+    lastHeatYearKey = heatYearKey;
+    $('heat-year').innerHTML = '<option value="recent">' + t('Recent year') + '</option>' + years.map((year) => `<option>${year}</option>`).join('');
+  }
+  $('heat-year').value = state.year;
+
+  let peak = 0;
+  for (let i = 0; i < days.length; i++) {
+    const tok = rows.get(days[i])?.tokens || 0;
+    if (tok > peak) peak = tok;
+  }
   const heat3dKey = `${state.user}|${state.device}|${state.year}|${state.color}|${state.heatView}`;
-  const animate3d = state.heatView === '3d' && heat3dKey !== lastHeat3dKey && !reducedMotion();
+  const animate3d = is3d && heat3dKey !== lastHeat3dKey && !reducedMotion();
   lastHeat3dKey = heat3dKey;
   const weeks = days.length / 7;
-  const step = 11, halfSize = 4.5, cx = (weeks - 1) * step / 2, cy = 3 * step;
-  const NS = 'http://www.w3.org/2000/svg';
-  const baseEl = document.createElementNS(NS, 'polygon');
-  baseEl.setAttribute('class', 'heat-3d-base');
-  const bars = [];
-  let months = '', previous = '';
-  $('heatmap').innerHTML = days.map((date, index) => {
-    const count = rows.get(date)?.tokens || 0, outside = date < start || date > end;
-    const level = count > 0 ? Math.min(4, 1 + Math.floor(Math.sqrt(count / (peak || 1)) * 3)) : 0;
-    if (index % 7 === 0) { const month = date.slice(0, 7); months += `<span>${month !== previous && (index > 0 || Number(date.slice(8)) <= 7) ? new Date(date + 'T12:00:00Z').toLocaleDateString(state.lang === 'zh' ? 'zh-CN' : 'en-US', { month: 'short', timeZone: 'UTC' }) : ''}</span>`; previous = month; }
-    if (!outside) {
+  const svg3d = $('heat-3d');
+  $('heatmap').parentElement.hidden = is3d;
+  $('heat-months').hidden = is3d;
+  svg3d.toggleAttribute('hidden', !is3d);
+  $('heat-3d-bar').toggleAttribute('hidden', !is3d);
+
+  let activeCount = 0;
+  const heatScrollKey = `${state.user}|${state.device}|${state.year}|${state.heatView}`;
+
+  if (!is3d) {
+    heat3dScene = null;
+    if (svg3d.childElementCount > 0) svg3d.replaceChildren();
+    let months = '', previous = '';
+    const cells = new Array(days.length);
+    for (let index = 0; index < days.length; index++) {
+      const date = days[index];
+      const count = rows.get(date)?.tokens || 0;
+      const outside = date < start || date > end;
+      if (!outside && count > 0) activeCount++;
+      const level = count > 0 ? Math.min(4, 1 + Math.floor(Math.sqrt(count / (peak || 1)) * 3)) : 0;
+      if (index % 7 === 0) {
+        const month = date.slice(0, 7);
+        months += `<span>${month !== previous && (index > 0 || Number(date.slice(8)) <= 7) ? monthLabel(date) : ''}</span>`;
+        previous = month;
+      }
+      const countExact = exact(count);
+      const isSelected = date === state.day;
+      cells[index] = `<button class="heat-cell${outside ? ' outside' : ''}${isSelected ? ' selected' : ''}" style="background:${palette[level]}" data-day="${date}" tabindex="${isSelected && !outside ? 0 : -1}" aria-pressed="${isSelected}" aria-label="${date}: ${countExact} tokens" title="${date}: ${countExact} tokens"${outside ? ' disabled' : ''}></button>`;
+    }
+    const heatmapEl = $('heatmap');
+    const monthsEl = $('heat-months');
+    heatmapEl.innerHTML = cells.join('');
+    heatmapEl.style.gridTemplateColumns = `repeat(${weeks},minmax(6px,1fr))`;
+    monthsEl.style.gridTemplateColumns = `repeat(${weeks},minmax(6px,1fr))`;
+    monthsEl.innerHTML = months;
+    if (heatScrollKey !== lastHeatScrollKey) {
+      lastHeatScrollKey = heatScrollKey;
+      requestAnimationFrame(scrollHeatToEnd);
+    } else {
+      requestAnimationFrame(() => {
+        const scroller = $('heatmap')?.closest('.heat-scroll');
+        heatScrollWasOverflow = Boolean(scroller && scroller.scrollWidth > scroller.clientWidth + 1);
+      });
+    }
+  } else {
+    lastHeatScrollKey = heatScrollKey;
+    heatScrollWasOverflow = false;
+    const step = 11, halfSize = 4.5, cx = (weeks - 1) * step / 2, cy = 3 * step;
+    const NS = 'http://www.w3.org/2000/svg';
+    const baseEl = document.createElementNS(NS, 'polygon');
+    baseEl.setAttribute('class', 'heat-3d-base');
+    const bars = [];
+    const light = state.theme === 'light';
+    const selStroke = light ? '#1d4ed8' : '#dbeafe';
+    const idleStroke = light ? 'rgba(15,23,42,0.12)' : 'rgba(255,255,255,0.06)';
+    for (let index = 0; index < days.length; index++) {
+      const date = days[index];
+      const outside = date < start || date > end;
+      if (outside) continue;
+      const count = rows.get(date)?.tokens || 0;
+      if (count > 0) activeCount++;
+      const level = count > 0 ? Math.min(4, 1 + Math.floor(Math.sqrt(count / (peak || 1)) * 3)) : 0;
       const week = Math.floor(index / 7), day = index % 7;
       const targetH = count > 0 ? 5 + Math.pow(count / (peak || 1), .65) * 86 : 1.5;
       const curH = animate3d ? 1.5 : targetH;
       const isSelected = date === state.day;
-      const stroke = isSelected ? (state.theme === 'light' ? '#1d4ed8' : '#dbeafe') : (state.theme === 'light' ? 'rgba(15,23,42,0.12)' : 'rgba(255,255,255,0.06)');
       const g = document.createElementNS(NS, 'g');
       g.setAttribute('data-day', date);
       g.setAttribute('role', 'button');
@@ -783,35 +1329,22 @@ function renderHeat() {
       const pX = document.createElementNS(NS, 'path');
       const pY = document.createElementNS(NS, 'path');
       const pTop = document.createElementNS(NS, 'path');
-      pTop.setAttribute('stroke', stroke);
+      pTop.setAttribute('stroke', isSelected ? selStroke : idleStroke);
       pTop.setAttribute('stroke-width', isSelected ? '1.25' : '0.4');
       pTop.setAttribute('stroke-linejoin', 'round');
       g.append(titleEl, pX, pY, pTop);
-      bars.push({ date, g, pX, pY, pTop, wx: week * step - cx, wy: day * step - cy, week, targetH, curH, level, distSq: 0 });
+      bars.push({
+        date, g, pX, pY, pTop,
+        wx: week * step - cx, wy: day * step - cy, week, targetH, curH, level, distSq: 0, domIdx: -1,
+        hidden: false, dX: '', fX: '', dY: '', fY: '', dTop: '', fTop: '', lastDrawnH: -1
+      });
     }
-    return `<button class="heat-cell${outside ? ' outside' : ''}${date === state.day ? ' selected' : ''}" style="background:${palette[level]}" data-day="${date}" tabindex="${date === state.day && !outside ? 0 : -1}" aria-pressed="${date === state.day}" aria-label="${date}: ${exact(count)} tokens" title="${date}: ${exact(count)} tokens"${outside ? ' disabled' : ''}></button>`;
-  }).join('');
-  $('heatmap').style.gridTemplateColumns = `repeat(${weeks},minmax(6px,1fr))`; $('heat-months').style.gridTemplateColumns = `repeat(${weeks},minmax(6px,1fr))`; $('heat-months').innerHTML = months;
-  const svg3d = $('heat-3d');
-  svg3d.setAttribute('viewBox', '0 0 680 260');
-  svg3d.replaceChildren();
-  heat3dScene = { bars, baseEl, palette, rx: cx + halfSize, ry: cy + halfSize, halfSize, weeks };
-  $('heatmap').parentElement.hidden = state.heatView === '3d'; $('heat-months').hidden = state.heatView === '3d'; svg3d.toggleAttribute('hidden', state.heatView !== '3d'); $('heat-3d-bar').toggleAttribute('hidden', state.heatView !== '3d');
-  const heatScrollKey = `${state.user}|${state.device}|${state.year}|${state.heatView}`;
-  if (state.heatView === '2d') {
-    if (heatScrollKey !== lastHeatScrollKey) {
-      lastHeatScrollKey = heatScrollKey;
-      scrollHeatToEnd();
-      requestAnimationFrame(scrollHeatToEnd);
-    } else {
-      const scroller = $('heatmap').closest('.heat-scroll');
-      heatScrollWasOverflow = Boolean(scroller && scroller.scrollWidth > scroller.clientWidth + 1);
-    }
-  } else {
-    lastHeatScrollKey = heatScrollKey;
-    heatScrollWasOverflow = false;
-  }
-  if (state.heatView === '3d') {
+    svg3d.setAttribute('viewBox', '0 0 680 260');
+    svg3d.replaceChildren();
+    heat3dScene = {
+      bars, baseEl, palette, rx: cx + halfSize, ry: cy + halfSize, halfSize, weeks,
+      basePoints: '', lastCamKey: '', shades: null, lastYawStr: '', lastPitchStr: '', lastDistStr: ''
+    };
     drawHeat3D();
     if (animate3d) {
       const active = bars.filter((bar) => bar.targetH > 1.5);
@@ -835,14 +1368,14 @@ function renderHeat() {
       }
     }
   }
-  $('heat-active').textContent = days.filter((date) => date >= start && date <= end && rows.get(date)?.tokens > 0).length + ' ' + t('active days');
+  $('heat-active').textContent = activeCount + ' ' + t('active days');
   $('heat-range').textContent = dateLabel(start) + ' – ' + dateLabel(end);
   $('palette-preview').innerHTML = palette.slice(1).map((value) => `<i style="background:${value}"></i>`).join(''); $('heat-scale').innerHTML = palette.map((value) => `<i style="background:${value}"></i>`).join('');
 }
 
 function categories(source, total) {
   const read = source.cacheReadTokens || 0, write = source.cacheWriteTokens || 0, output = source.outputTokens || 0;
-  const unknown = source.unclassifiedTokens ?? Math.max(0, total - read - write - output);
+  const unknown = source.unclassifiedTokens ?? (state.data?.schemaVersion === 2 ? 0 : Math.max(0, total - read - write - output));
   return [['Input', Math.max(0, total - read - write - output - unknown), '#38b7bb'], ['Output', output, '#9177df'], ['Cache read', read, '#3694ff'], ['Cache write', write, '#ebaa64'], ['Unclassified', unknown, '#737e90']];
 }
 
@@ -858,6 +1391,7 @@ function cacheText(tokens, cached, output, unknown = 0, available = true) {
 
 function renderDay() {
   const row = mergeRows().get(state.day) || { tokens: 0, cost: 0, messages: 0, unclassifiedTokens: 0, perClient: {}, perModel: {} };
+  const isV2 = state.data?.schemaVersion === 2;
   $('day-title').textContent = dateLabel(state.day, true);
   animateNumber('day-tokens', row.tokens, (v) => exact(Math.round(v)), { key: 'day-tokens', duration: 280 });
   animateNumber('day-cost', row.cost, money, { key: 'day-cost', duration: 280 });
@@ -868,27 +1402,30 @@ function renderDay() {
   $('day-users-section').hidden = state.user !== 'all';
   $('day-users').innerHTML = state.user === 'all' ? users().map((user) => ({ ...user, tokens: row.perUser?.[user.id]?.tokens || 0 })).sort((a, b) => b.tokens - a.tokens).map((user) => `<div class="breakdown-row"><i class="color-dot" style="background:${userColor(user.id)}"></i><span class="row-name">${esc(user.name)}</span><span class="row-value" title="${exact(user.tokens)}">${compact(user.tokens)}</span></div>`).join('') : '';
   const section = (map, heading) => Object.keys(map).length ? `<div class="breakdown-label">${t(heading)}${heading === 'Models' ? `<span>${t('Cache hit')}</span>` : ''}</div>` + Object.entries(map).filter(([, value]) => value.tokens > 0).sort((a, b) => b[1].tokens - a[1].tokens).slice(0, 6).map(([label, value]) => {
-    const rate = cacheText(value.tokens, value.cacheReadTokens || 0, value.outputTokens || 0, value.unclassifiedTokens ?? value.tokens);
+    const rate = cacheText(value.tokens, value.cacheReadTokens || 0, value.outputTokens || 0, isV2 ? (value.unclassifiedTokens ?? 0) : (value.unclassifiedTokens ?? value.tokens));
     return `<div class="breakdown-row"><i class="color-dot" style="background:${color(label)}"></i><span class="row-name" title="${esc(label)}">${esc(LABELS[label] || label)}</span><span class="row-value">${compact(value.tokens)}</span>${heading === 'Models' ? `<span class="cache-rate" title="${esc(rate.title)}">${rate.label}</span>` : ''}</div>`;
   }).join('') : '';
   $('day-breakdown').innerHTML = section(row.perClient, 'Clients') + section(row.perModel, 'Models') || t('No client or model detail was recorded for this day.');
 }
 
 function chartData() {
+  const key = `${dataVersion}|${state.user}|${state.device}|${state.period}|${state.metric}|${state.average}|${state.newest}|${state.provider}|${state.chartGroup}|${today()}`;
+  if (key === chartDataCacheKey && chartDataCacheVal) return chartDataCacheVal;
   const history = mergeRows(), [start, end] = bounds(), dates = [];
   for (let day = start; day <= end; day = shift(day, 1)) dates.push(day);
   const labels = new Map();
   const deviceMode = state.user !== 'all' && state.chartGroup === 'device';
   const clientMode = state.user !== 'all' && state.chartGroup === 'client';
   const accountMode = state.user !== 'all' && state.chartGroup === 'account' && userHasAgyAccounts(state.user);
-  const selectedDevices = deviceMode ? users().flatMap((user) => user.devices) : [];
+  const selectedUsers = users();
+  const selectedDevices = deviceMode ? selectedUsers.flatMap((user) => user.devices) : [];
   const deviceMaps = deviceMode ? new Map(selectedDevices.map((device) => [device.id, new Map((device.history?.daily || []).map((entry) => [entry.date, entry]))])) : null;
   const accountDaily = accountMode ? (state.data.history[state.user]?.accounts?.daily || {}) : null;
   const accountMaps = accountMode ? new Map(Object.entries(accountDaily).map(([acctId, list]) => [acctId, new Map((list || []).map((entry) => [entry.date, entry]))])) : null;
   const rows = dates.map((date) => {
     const row = history.get(date), values = Object.create(null);
     if (state.user === 'all') {
-      for (const user of users()) {
+      for (const user of selectedUsers) {
         const entry = row?.perUser[user.id];
         values[user.id] = (state.provider === 'all' ? entry?.[state.metric] : entry?.perClient?.[state.provider]?.[state.metric]) || 0;
       }
@@ -908,30 +1445,88 @@ function chartData() {
         values[state.provider] = row?.perClient?.[state.provider]?.[state.metric] || 0;
       }
     } else if (state.provider === 'all') {
-      for (const [label, entry] of Object.entries(row?.perModel || {})) values[label] = entry[state.metric] || 0;
-      const remainder = (row?.[state.metric] || 0) - Object.values(values).reduce((sum, value) => sum + value, 0);
+      let sum = 0;
+      for (const [label, entry] of Object.entries(row?.perModel || {})) {
+        const v = entry[state.metric] || 0;
+        values[label] = v;
+        sum += v;
+      }
+      const remainder = (row?.[state.metric] || 0) - sum;
       if (remainder > 0) values.Unattributed = remainder;
     } else values[state.provider] = row?.perClient?.[state.provider]?.[state.metric] || 0;
-    for (const [label, value] of Object.entries(values)) labels.set(label, (labels.get(label) || 0) + value);
-    return { date, values, total: Object.values(values).reduce((sum, value) => sum + value, 0) };
+    let total = 0;
+    for (const [label, value] of Object.entries(values)) {
+      labels.set(label, (labels.get(label) || 0) + value);
+      total += value;
+    }
+    return { date, values, total };
   });
   const order = [...labels].sort((a, b) => b[1] - a[1]).map(([label]) => label), rawTotal = rows.reduce((sum, row) => sum + row.total, 0);
   if (state.average) {
     const sums = Object.create(null);
     rows.forEach((row, index) => {
       const old = rows[index - 30];
-      for (const label of order) sums[label] = (sums[label] || 0) + (row.values[label] || 0) - (old?.values[label] || 0);
-      row.average = Object.fromEntries(order.map((label) => [label, sums[label] / Math.min(index + 1, 30)]));
+      const avg = Object.create(null);
+      const denom = Math.min(index + 1, 30);
+      for (const label of order) {
+        sums[label] = (sums[label] || 0) + (row.values[label] || 0) - (old?.values[label] || 0);
+        avg[label] = sums[label] / denom;
+      }
+      row.average = avg;
     });
   }
-  return { rows: state.newest ? rows.reverse() : rows, order, rawTotal };
+  chartDataCacheKey = key;
+  chartDataCacheVal = { rows: state.newest ? rows.reverse() : rows, order, rawTotal };
+  return chartDataCacheVal;
+}
+
+function measureChartRect() {
+  const svg = $('usage-chart');
+  const container = svg?.parentElement;
+  if (!svg || !container) return null;
+  const svgRect = svg.getBoundingClientRect();
+  const cRect = container.getBoundingClientRect();
+  if (!svgRect.width || !svgRect.height) return null;
+  const vbW = state.chartVbWidth || Math.max(220, svgRect.width);
+  const scale = Math.min(svgRect.width / vbW, svgRect.height / 260);
+  const offsetX = (svgRect.width - vbW * scale) / 2;
+  chartRectCache = {
+    left: svgRect.left,
+    width: svgRect.width,
+    height: svgRect.height,
+    containerWidth: cRect.width,
+    scale,
+    offsetX
+  };
+  return chartRectCache;
 }
 
 function renderChart({ animate = true } = {}) {
   if ($('usage-view').hidden) return;
   const hasAccounts = userHasAgyAccounts(state.user);
-  $('chart-group-account').hidden = !hasAccounts;
   if (state.chartGroup === 'account' && !hasAccounts) state.chartGroup = 'model';
+  // Measure SVG and container BEFORE any DOM writes inside renderChart to avoid forced sync reflow
+  const svgEl = $('usage-chart');
+  const svgRect = svgEl.getBoundingClientRect();
+  const cRect = svgEl.parentElement.getBoundingClientRect();
+  const width = Math.max(220, svgRect.width), left = 50, right = width - 8, top = 16, bottom = 246;
+  lastChartRenderWidth = Math.round(svgRect.width);
+  state.chartVbWidth = width;
+  if (svgRect.width && svgRect.height) {
+    const scale = Math.min(svgRect.width / width, svgRect.height / 260);
+    chartRectCache = {
+      left: svgRect.left,
+      width: svgRect.width,
+      height: svgRect.height,
+      containerWidth: cRect.width,
+      scale,
+      offsetX: (svgRect.width - width * scale) / 2
+    };
+  } else {
+    chartRectCache = null;
+  }
+
+  $('chart-group-account').hidden = !hasAccounts;
   $('chart-group-wrap').hidden = state.user === 'all';
   $('chart-group').value = state.chartGroup;
   $('chart-group').setAttribute('aria-label', t('Usage grouping'));
@@ -940,12 +1535,12 @@ function renderChart({ animate = true } = {}) {
   state.chartRows = rows;
   const visibleOrder = order.filter((label) => !state.hiddenSeries.has(label));
   state.chartVisibleOrder = visibleOrder;
+  state.chartVisibleSet = new Set(visibleOrder);
   const visibleTotal = rows.reduce((sum, row) => sum + visibleOrder.reduce((rowSum, label) => rowSum + (row.values[label] || 0), 0), 0);
   const valueAt = (row, label) => (state.average ? row.average : row.values)[label] || 0;
   const stackedView = state.user !== 'all' && state.chartGroup === 'model';
-  const width = Math.max(220, $('usage-chart').getBoundingClientRect().width), left = 50, right = width - 8, top = 16, bottom = 246;
   state.chartPlot = { left, width: right - left };
-  $('usage-chart').setAttribute('viewBox', `0 0 ${width} 260`);
+  svgEl.setAttribute('viewBox', `0 0 ${width} 260`);
   const maximum = visibleOrder.length
     ? Math.max(0, ...rows.map((row) => stackedView ? visibleOrder.reduce((sum, label) => sum + valueAt(row, label), 0) : Math.max(0, ...visibleOrder.map((label) => valueAt(row, label))))) * 1.04 || 1
     : 1;
@@ -960,13 +1555,14 @@ function renderChart({ animate = true } = {}) {
     const lower = stackedView ? stacked.slice() : rows.map(() => 0); rows.forEach((row, index) => { stacked[index] = (stackedView ? stacked[index] : 0) + valueAt(row, label); });
     const upper = stacked.map((value, index) => `${index ? 'L' : 'M'}${x(index).toFixed(1)},${y(value).toFixed(1)}`).join('');
     const lowerPath = lower.map((value, index) => [x(index), y(value)]).reverse().map(([px, py]) => `L${px.toFixed(1)},${py.toFixed(1)}`).join('');
-    series += `<path d="${upper}${lowerPath}Z" fill="${chartColor(label)}" fill-opacity="${stackedView ? .34 : .14}"/>`;
-    const curve = `<path d="${upper}" fill="none" stroke="${chartColor(label)}" stroke-width="${stackedView ? 1.25 : 2}" stroke-opacity=".92"/>`;
+    const seriesColor = chartColor(label);
+    series += `<path d="${upper}${lowerPath}Z" fill="${seriesColor}" fill-opacity="${stackedView ? .34 : .14}"/>`;
+    const curve = `<path d="${upper}" fill="none" stroke="${seriesColor}" stroke-width="${stackedView ? 1.25 : 2}" stroke-opacity=".92"/>`;
     if (stackedView) series += curve; else curves += curve;
   }
   svg += `<g clip-path="url(#chart-clip)">${series}${curves}</g>`;
   svg += `<line id="chart-cursor" class="chart-cursor" y1="${top}" y2="${bottom}" style="display:none"/>`;
-  $('usage-chart').innerHTML = svg; $('usage-chart').setAttribute('tabindex', '0');
+  svgEl.innerHTML = svg; svgEl.setAttribute('tabindex', '0');
   const allHidden = order.length > 0 && visibleOrder.length === 0;
   $('chart-empty').textContent = allHidden ? t('All series hidden') : rawTotal > 0 && visibleTotal === 0 ? t('No data yet') : t('Waiting for device usage');
   $('chart-empty').hidden = !allHidden && visibleTotal > 0;
@@ -989,45 +1585,88 @@ function renderChart({ animate = true } = {}) {
   }).join('')
     + (order.length > legendLimit ? `<button type="button" class="legend-more" id="legend-more">${state.showAllLegend ? t('Show less') : '+ ' + (order.length - legendLimit) + ' ' + t('more')}</button>` : '')
     + (hasHidden ? `<button type="button" class="legend-reset" id="legend-reset">${t('Show all')}</button>` : '');
-  $('chart-provider').innerHTML = '<option value="all">' + t('All') + '</option>' + Object.keys(periodSummary('lifetime').clients).map((label) => `<option value="${esc(label)}">${esc(LABELS[label] || label)}</option>`).join(''); $('chart-provider').value = state.provider;
+  const clientKeys = Object.keys(periodSummary('lifetime').clients);
+  const providerSelectKey = `${state.lang}|${clientKeys.join('\0')}`;
+  if (providerSelectKey !== lastProviderSelectKey) {
+    lastProviderSelectKey = providerSelectKey;
+    $('chart-provider').innerHTML = '<option value="all">' + t('All') + '</option>' + clientKeys.map((label) => `<option value="${esc(label)}">${esc(LABELS[label] || label)}</option>`).join('');
+  }
+  $('chart-provider').value = state.provider;
   hideChartTooltip();
 }
 
 function inspectChart(index) {
   const row = state.chartRows[index]; if (!row) return;
   if (!state.chartVisibleOrder.length) { hideChartTooltip(); return; }
-  const width = $('usage-chart').getBoundingClientRect().width, position = state.chartPlot.left + index / Math.max(1, state.chartRows.length - 1) * state.chartPlot.width;
+  const rect = chartRectCache || measureChartRect();
+  if (!rect) return;
+  lastHoveredIndex = index;
+  const width = rect.width;
+  const position = state.chartPlot.left + index / Math.max(1, state.chartRows.length - 1) * state.chartPlot.width;
   const format = (value) => state.metric === 'tokens' ? compact(value) + ' Tokens' : money(value);
   const tooltip = $('chart-tooltip');
   const wasHidden = tooltip.hidden;
   const showAll = state.user === 'all' || state.chartGroup === 'device' || state.chartGroup === 'account';
-  const visibleSet = new Set(state.chartVisibleOrder);
+  const visibleSet = state.chartVisibleSet;
   const entries = Object.entries(row.values).filter(([label, value]) => visibleSet.has(label) && (showAll || value > 0)).sort((a, b) => b[1] - a[1]);
-  const visibleTotal = Object.entries(row.values).reduce((sum, [label, value]) => visibleSet.has(label) ? sum + value : sum, 0);
+  let visibleTotal = 0;
+  for (const [label, value] of Object.entries(row.values)) if (visibleSet.has(label)) visibleTotal += value;
   tooltip.innerHTML = `<strong>${dateLabel(row.date)}</strong><div class="chart-tooltip-total"><span>${t('Total')}</span><b>${format(visibleTotal)}</b></div><dl>${entries.map(([label, value]) => `<div><dt><i class="color-dot" style="background:${chartColor(label)}"></i><span>${esc(chartLabel(label))}</span></dt><dd>${format(value)}</dd></div>`).join('')}</dl>`;
-  if (wasHidden) tooltip.classList.add('no-glide');
-  tooltip.hidden = false;
-  const tipWidth = tooltip.getBoundingClientRect().width;
+  const tipWidth = Math.min(288, Math.max(0, rect.containerWidth - 16));
   const preferRight = position + 16;
   const preferLeft = position - tipWidth - 16;
   const leftPos = preferRight + tipWidth <= width + 12 ? preferRight : Math.max(8, preferLeft);
-  tooltip.style.left = Math.min(Math.max(8, leftPos), Math.max(8, width + 12 - tipWidth)) + 'px';
+  const tipX = Math.round(Math.min(Math.max(8, leftPos), Math.max(8, width + 12 - tipWidth)));
+  lastTipX = tipX;
   if (wasHidden) {
-    void tooltip.offsetWidth;
-    tooltip.classList.remove('no-glide');
-    tooltip.classList.add('is-visible');
+    if (tipShowRaf) { cancelAnimationFrame(tipShowRaf); tipShowRaf = 0; }
+    if (reducedMotion()) {
+      tooltip.classList.remove('no-glide');
+      tooltip.style.transform = `translate3d(${tipX}px, 0, 0)`;
+      tooltip.hidden = false;
+      tooltip.classList.add('is-visible');
+    } else {
+      tooltip.classList.add('no-glide');
+      tooltip.style.transform = `translate3d(${tipX}px, 4px, 0)`;
+      tooltip.hidden = false;
+      tipShowRaf = requestAnimationFrame(() => {
+        tipShowRaf = 0;
+        if (tooltip.hidden) return;
+        tooltip.classList.remove('no-glide');
+        tooltip.classList.add('is-visible');
+        tooltip.style.transform = `translate3d(${lastTipX}px, 0, 0)`;
+      });
+    }
+  } else if (tipShowRaf) {
+    tooltip.style.transform = `translate3d(${tipX}px, 4px, 0)`;
+  } else {
+    tooltip.style.transform = `translate3d(${tipX}px, 0, 0)`;
   }
-  const cursor = $('chart-cursor'); cursor.style.display = ''; cursor.setAttribute('x1', position); cursor.setAttribute('x2', position); $('usage-chart').dataset.index = index;
+  const cursor = $('chart-cursor');
+  if (cursor) {
+    cursor.style.display = '';
+    cursor.setAttribute('x1', position);
+    cursor.setAttribute('x2', position);
+  }
+  $('usage-chart').dataset.index = index;
+}
+
+function chartIndexFromClientX(clientX) {
+  const rect = chartRectCache || measureChartRect();
+  if (!rect || !state.chartRows.length) return 0;
+  const localX = (clientX - rect.left - rect.offsetX) / (rect.scale || 1);
+  return Math.max(0, Math.min(state.chartRows.length - 1, Math.round((localX - state.chartPlot.left) / state.chartPlot.width * (state.chartRows.length - 1))));
 }
 
 function chartIndex(event) {
-  const chart = $('usage-chart'), point = chart.createSVGPoint();
-  point.x = event.clientX; point.y = event.clientY;
-  const local = point.matrixTransform(chart.getScreenCTM().inverse());
-  return Math.max(0, Math.min(state.chartRows.length - 1, Math.round((local.x - state.chartPlot.left) / state.chartPlot.width * (state.chartRows.length - 1))));
+  return chartIndexFromClientX(event.clientX);
 }
 
 function hideChartTooltip() {
+  if (chartMoveRaf) { cancelAnimationFrame(chartMoveRaf); chartMoveRaf = 0; }
+  pendingChartMoveX = null;
+  if (tipShowRaf) { cancelAnimationFrame(tipShowRaf); tipShowRaf = 0; }
+  lastHoveredIndex = -1;
   const tooltip = $('chart-tooltip');
   tooltip.classList.remove('is-visible', 'no-glide');
   tooltip.hidden = true;
@@ -1036,7 +1675,8 @@ function hideChartTooltip() {
 
 function renderDetails() {
   const all = periodSummary('lifetime'), current = periodSummary(), models = Object.create(null);
-  for (const [date, row] of mergeRows()) if (date >= shift(today(), -364)) for (const [label, value] of Object.entries(row.perModel)) models[label] = (models[label] || 0) + value.tokens;
+  const cutoff1y = shift(today(), -364);
+  for (const [date, row] of mergeRows()) if (date >= cutoff1y) for (const [label, value] of Object.entries(row.perModel)) models[label] = (models[label] || 0) + value.tokens;
   $('favorite-model').textContent = sorted(models)[0]?.[0] || '—'; $('favorite-model').title = $('favorite-model').textContent;
   $('tools-count').textContent = Object.keys(all.clients).length; $('models-count').textContent = Object.keys(all.models).length;
   $('tool-tags').innerHTML = Object.keys(all.clients).map((label) => `<span>${esc(label)}</span>`).join('') || '<span>' + t('No data yet') + '</span>';
@@ -1045,10 +1685,16 @@ function renderDetails() {
   donut.style.background = current.totalTokens ? `conic-gradient(${mix.map(([, value, fill]) => { const old = start; start += value / current.totalTokens * 100; return `${fill} ${old}% ${start}%`; }).join(',')})` : state.theme === 'light' ? '#e5e9f0' : '#1b2029';
   const donutKey = `${state.user}|${state.device}|${state.period}|${current.totalTokens}`;
   if (donutKey !== lastDonutKey && !reducedMotion() && current.totalTokens > 0) {
-    donut.classList.remove('is-animating');
-    void donut.offsetWidth;
-    donut.classList.add('is-animating');
-    donut.addEventListener('animationend', () => donut.classList.remove('is-animating'), { once: true });
+    if (donut.classList.contains('is-animating')) {
+      donut.classList.remove('is-animating');
+      requestAnimationFrame(() => {
+        donut.classList.add('is-animating');
+        donut.addEventListener('animationend', () => donut.classList.remove('is-animating'), { once: true });
+      });
+    } else {
+      donut.classList.add('is-animating');
+      donut.addEventListener('animationend', () => donut.classList.remove('is-animating'), { once: true });
+    }
   }
   lastDonutKey = donutKey;
   animateNumber('mix-total', current.totalTokens, compact, { key: 'mix-tokens' });
@@ -1150,8 +1796,6 @@ function clientFilterList(value) {
 
 function computeMonthlyShareReport(scope, month, clientFilter) {
   const groups = state.data?.groups || [];
-  const accounts = state.data?.accounts || [];
-  const aliasMap = new Map(accounts.map((a) => [a.id, a.alias]));
   let mode = 'users';
   let scopeLabel = t('All members');
   let badge = '';
@@ -1177,7 +1821,7 @@ function computeMonthlyShareReport(scope, month, clientFilter) {
     const acctId = scope.slice(8);
     mode = 'accounts';
     accountIds = [acctId];
-    scopeLabel = aliasMap.get(acctId) || acctId;
+    scopeLabel = accountById.get(acctId)?.alias || acctId;
     badge = t('AGY account');
   } else if (scope === 'custom') {
     mode = 'users';
@@ -1214,7 +1858,7 @@ function computeMonthlyShareReport(scope, month, clientFilter) {
           for (const [m, stats] of Object.entries(row.perModel || {})) {
             entry.models[m] = (entry.models[m] || 0) + (stats?.tokens || 0);
           }
-          const label = acctSet.size > 1 ? `${dev.name} · ${aliasMap.get(acctId) || acctId}` : dev.name;
+          const label = acctSet.size > 1 ? `${dev.name} · ${accountById.get(acctId)?.alias || acctId}` : dev.name;
           entry.breakdown.push({ name: label, tokens: row.tokens || 0, costUsd: row.cost || 0 });
         }
       }
@@ -1416,20 +2060,36 @@ function renderUploadSummary() {
     $(id).textContent = uploadData ? bytes(total) : '—';
     $(id).title = uploadData ? exact(total) + ' B' : '';
   }
-  $('summary-upload').title = uploadFailed ? t('Traffic unavailable. Last recorded values shown.') : uploadData ? new Date(uploadData.generatedAt).toLocaleString(state.lang === 'zh' ? 'zh-CN' : 'en-US', { timeZone: uploadData.timeZone }) : '';
+  $('summary-upload').title = uploadFailed ? t('Traffic unavailable. Last recorded values shown.') : uploadData ? formatDateTime(uploadData.generatedAt, uploadData.timeZone) : '';
 }
 
 async function refreshUploads() {
   if (uploadFetching) return;
   uploadFetching = true;
+  let shouldRender = false;
   try {
-    const response = await fetch('/api/public/uploads', { cache: 'no-store', signal: AbortSignal.timeout(15000) });
+    const response = await fetch('/api/public/uploads', { cache: 'no-cache', signal: AbortSignal.timeout(15000) });
     if (!response.ok) throw new Error('HTTP ' + response.status);
-    uploadData = await response.json(); uploadFailed = false;
-  } catch { uploadFailed = true; }
-  finally {
+    const etag = response.headers.get('etag');
+    if (etag && etag === lastUploadEtag && uploadData) {
+      if (uploadFailed) { uploadFailed = false; shouldRender = true; }
+      return;
+    }
+    const next = await response.json();
+    if (!etag && uploadData && next?.generatedAt && next.generatedAt === uploadData.generatedAt) {
+      if (uploadFailed) { uploadFailed = false; shouldRender = true; }
+      return;
+    }
+    lastUploadEtag = etag || '';
+    uploadData = next;
+    uploadFailed = false;
+    shouldRender = true;
+  } catch {
+    if (!uploadFailed) shouldRender = true;
+    uploadFailed = true;
+  } finally {
     uploadFetching = false;
-    if (state.data) { renderUploadSummary(); renderDevices(); }
+    if (shouldRender && state.data) { renderUploadSummary(); renderDevices(); }
   }
 }
 
@@ -1437,15 +2097,21 @@ function renderDevices() {
   const list = users().flatMap((user) => user.devices.map((device) => ({ ...device, owner: user.name })));
   $('devices-total').textContent = list.length + ' ' + t('connected'); $('devices-empty').hidden = list.length > 0;
   const deviceUploads = new Map((uploadData?.users || []).flatMap((user) => user.devices.map((device) => [device.id, device])));
+  const trafficTitle = uploadFailed ? t('Traffic unavailable. Last recorded values shown.') : uploadData ? formatDateTime(uploadData.generatedAt, uploadData.timeZone) : '';
+  const escTrafficTitle = esc(trafficTitle);
+  const labelToday = t('Today'), labelMonth = t('This month'), labelLastSynced = t('Last synced');
+  const labelSynced = t('Synced'), labelStale = t('Awaiting sync');
   $('devices-list').innerHTML = list.map((device) => {
     const traffic = deviceUploads.get(device.id);
-    const trafficTitle = uploadFailed ? t('Traffic unavailable. Last recorded values shown.') : uploadData ? new Date(uploadData.generatedAt).toLocaleString(state.lang === 'zh' ? 'zh-CN' : 'en-US', { timeZone: uploadData.timeZone }) : '';
-    const trafficRows = [['Today', 'todayBytes'], ['This month', 'monthBytes']].map(([label, key]) => `<span class="device-upload-line"><span>${t(label)}</span><strong title="${traffic ? exact(traffic[key]) + ' B' : ''}">${bytes(traffic?.[key])}</strong></span>`).join('');
-    return `<tr><td><span class="device-title">${esc(device.name)}</span><span class="device-subtitle">${esc(device.platform)} · ${t('Last synced')} ${relative(device.updatedAt)}</span></td><td>${esc(device.owner)}</td><td><span class="status-pill${device.stale ? ' stale' : ''}">${t(device.stale ? 'Awaiting sync' : 'Synced')}</span></td><td title="${exact(device.periods.allTime.totalTokens)}">${compact(device.periods.allTime.totalTokens)}</td><td>${money(device.periods.allTime.costUsd)}</td><td>${device.activeDays ?? '—'}</td><td class="device-upload-cell" title="${esc(trafficTitle)}">${trafficRows}</td></tr>`;
+    const trafficRows = `<span class="device-upload-line"><span>${labelToday}</span><strong title="${traffic ? exact(traffic.todayBytes) + ' B' : ''}">${bytes(traffic?.todayBytes)}</strong></span><span class="device-upload-line"><span>${labelMonth}</span><strong title="${traffic ? exact(traffic.monthBytes) + ' B' : ''}">${bytes(traffic?.monthBytes)}</strong></span>`;
+    const allTime = device.periods?.allTime;
+    const totalTokens = allTime?.totalTokens || 0;
+    const costUsd = allTime?.costUsd || 0;
+    return `<tr><td><span class="device-title">${esc(device.name)}</span><span class="device-subtitle">${esc(device.platform)} · ${labelLastSynced} ${relative(device.updatedAt)}</span></td><td>${esc(device.owner)}</td><td><span class="status-pill${device.stale ? ' stale' : ''}">${device.stale ? labelStale : labelSynced}</span></td><td title="${exact(totalTokens)}">${compact(totalTokens)}</td><td>${money(costUsd)}</td><td>${device.activeDays ?? '—'}</td><td class="device-upload-cell" title="${escTrafficTitle}">${trafficRows}</td></tr>`;
   }).join('');
 }
 
-function renderControls() {
+function renderControls({ includeNav = false, navImmediate = false, immediateAll = false } = {}) {
   const tabChanged = state.tab !== lastTab;
   lastTab = state.tab;
   for (const [attribute, value] of [['tab', state.tab], ['period', state.period], ['view', state.heatView], ['metric', state.metric]]) document.querySelectorAll('[data-' + attribute + ']').forEach((button) => { const active = button.dataset[attribute] === value; button.classList.toggle('active', active); button.setAttribute(attribute === 'tab' ? 'aria-selected' : 'aria-pressed', active); });
@@ -1455,15 +2121,53 @@ function renderControls() {
   const rangeTabs = document.querySelector('.range-tabs');
   if (rangeTabs) rangeTabs.hidden = state.tab === 'share';
   if (tabChanged) triggerViewReveal(state.tab === 'usage' ? $('usage-view') : state.tab === 'models' ? $('models-view') : $('share-view'));
-  document.querySelectorAll('.segmented').forEach((seg) => syncIndicator(seg, 'button.active', 'seg-indicator', tabChanged && seg.closest('#usage-view') !== null));
+  const items = [];
+  if (includeNav) items.push({ container: $('user-tabs'), selector: 'button.active', indicatorClass: 'nav-indicator', immediate: immediateAll || navImmediate });
+  document.querySelectorAll('.segmented').forEach((seg) => items.push({ container: seg, selector: 'button.active', indicatorClass: 'seg-indicator', immediate: immediateAll || (tabChanged && seg.closest('#usage-view') !== null) }));
+  syncIndicators(items);
 }
 
-function render() {
+function flushActiveTab() {
+  if (state.tab === 'usage') {
+    if (!dirtyViews.usage) return;
+    if (dirtyUsage.heat) { renderHeat(); dirtyUsage.heat = false; }
+    if (dirtyUsage.day) { renderDay(); dirtyUsage.day = false; }
+    if (dirtyUsage.chart) { renderChart(); dirtyUsage.chart = false; }
+    if (dirtyUsage.details) { renderDetails(); dirtyUsage.details = false; }
+    dirtyViews.usage = false;
+  } else if (state.tab === 'models') {
+    if (!dirtyViews.models) return;
+    renderModels();
+    dirtyViews.models = false;
+  } else if (state.tab === 'share') {
+    if (!dirtyViews.share) return;
+    renderMonthlyShare();
+    dirtyViews.share = false;
+  }
+}
+
+function render({ immediateIndicators = false } = {}) {
   if (!state.data) return;
-  if (state.user !== 'all' && !state.data.users.some((user) => user.id === state.user)) { state.user = 'all'; state.hiddenSeries.clear(); }
-  if (state.device !== 'all' && !availableDevices().some((device) => device.id === state.device)) state.device = 'all';
+  if (state.user !== 'all' && !userById.has(state.user)) { state.user = 'all'; state.hiddenSeries.clear(); }
+  if (state.device !== 'all' && !deviceIndexByScope.get(state.user)?.has(state.device)) state.device = 'all';
   if (!state.day) state.day = today();
-  translatePage(); renderProfile(); renderControls(); renderHeat(); renderDay(); renderChart(); renderDetails(); renderModels(); renderMonthlyShare(); renderDevices();
+  dirtyViews.usage = true;
+  dirtyViews.models = true;
+  dirtyViews.share = true;
+  dirtyUsage.heat = true;
+  dirtyUsage.day = true;
+  dirtyUsage.chart = true;
+  dirtyUsage.details = true;
+  const { sameUsers } = renderProfile({ syncNav: false });
+  renderControls({ includeNav: true, navImmediate: !sameUsers, immediateAll: immediateIndicators });
+  if (state.tab !== 'usage') {
+    if (heat3dRaf) { cancelAnimationFrame(heat3dRaf); heat3dRaf = 0; }
+    if (heat3dDrawRaf) { cancelAnimationFrame(heat3dDrawRaf); heat3dDrawRaf = 0; }
+    stopHeat3dMotion();
+    hideChartTooltip();
+  }
+  flushActiveTab();
+  renderDevices();
   triggerInitialEntrance();
 }
 
@@ -1472,7 +2176,21 @@ async function refresh() {
   try {
     const response = await fetch('/api/public/stats', { cache: 'no-cache', signal: AbortSignal.timeout(15000) });
     if (!response.ok) throw new Error('HTTP ' + response.status);
-    state.data = await response.json(); render(); $('notice').hidden = true;
+    lastRefreshAt = Date.now();
+    const etag = response.headers.get('etag');
+    if (etag && etag === lastStatsEtag && state.data) {
+      $('notice').hidden = true;
+      return;
+    }
+    const next = await response.json();
+    if (!etag && state.data && next?.generatedAt && next.generatedAt === state.data.generatedAt && next.schemaVersion === state.data.schemaVersion) {
+      $('notice').hidden = true;
+      return;
+    }
+    lastStatsEtag = etag || '';
+    setStatsData(next);
+    render();
+    $('notice').hidden = true;
   } catch { $('notice').textContent = t(state.data ? 'Connection interrupted. Showing the last synced data.' : 'Unable to load usage. Please refresh later.'); $('notice').hidden = false; }
   finally { state.fetching = false; $('refresh').disabled = false; $('refresh').classList.remove('is-loading'); }
 }
@@ -1515,20 +2233,96 @@ document.addEventListener('click', (event) => {
     if (restoreFocus) $('legend-more')?.focus({ preventScroll: true });
     return;
   }
-  if (target.dataset.user) { state.user = target.dataset.user; state.device = 'all'; state.provider = 'all'; state.showAllLegend = false; state.hiddenSeries.clear(); state.day = heatDays().end; const url = new URL(location.href); url.searchParams.delete('device'); if (state.user === 'all') url.searchParams.delete('user'); else url.searchParams.set('user', state.user); history.replaceState(null, '', url); }
   if (target.dataset.sort) { state.modelOrder = state.modelSort === target.dataset.sort && state.modelOrder === 'desc' ? 'asc' : 'desc'; state.modelSort = target.dataset.sort; renderModels(); return; }
+  if (target.dataset.day) {
+    selectHeatDayInPlace(target.dataset.day);
+    renderDay();
+    return;
+  }
+  if (target.dataset.metric) {
+    if (state.metric === target.dataset.metric) return;
+    state.metric = target.dataset.metric;
+    renderControls();
+    renderChart();
+    return;
+  }
+  if (target.dataset.view) {
+    if (state.heatView === target.dataset.view) return;
+    state.heatView = target.dataset.view;
+    renderControls();
+    renderHeat();
+    return;
+  }
   if (target.dataset.tab) {
+    if (state.tab === target.dataset.tab) return;
+    if (state.tab === 'usage') {
+      if (heat3dRaf) { cancelAnimationFrame(heat3dRaf); heat3dRaf = 0; }
+      if (heat3dDrawRaf) { cancelAnimationFrame(heat3dDrawRaf); heat3dDrawRaf = 0; }
+      stopHeat3dMotion();
+      hideChartTooltip();
+    }
     state.tab = target.dataset.tab;
     const url = new URL(location.href);
     if (state.tab === 'usage') url.searchParams.delete('tab');
     else url.searchParams.set('tab', state.tab);
     history.replaceState(null, '', url);
+    renderControls();
+    flushActiveTab();
+    return;
   }
-  if (target.dataset.period) { state.period = target.dataset.period; state.day = bounds()[1]; if (state.period === 'month') state.shareMonth = today().slice(0, 7); else if (state.period === 'last-month') state.shareMonth = shift(today().slice(0, 7) + '-01', -1).slice(0, 7); }
-  if (target.dataset.view) state.heatView = target.dataset.view;
-  if (target.dataset.metric) state.metric = target.dataset.metric;
-  if (target.dataset.day) state.day = target.dataset.day;
-  render();
+  if (target.dataset.period) {
+    if (state.period === target.dataset.period) return;
+    state.period = target.dataset.period;
+    const nextDay = bounds()[1];
+    if (state.period === 'month') { state.shareMonth = today().slice(0, 7); dirtyViews.share = true; }
+    else if (state.period === 'last-month') { state.shareMonth = shift(today().slice(0, 7) + '-01', -1).slice(0, 7); dirtyViews.share = true; }
+    renderControls();
+    if (state.tab === 'usage') {
+      if (nextDay !== state.day) {
+        selectHeatDayInPlace(nextDay);
+        renderDay();
+      }
+      renderChart();
+      renderDetails();
+      dirtyUsage.day = false;
+      dirtyUsage.chart = false;
+      dirtyUsage.details = false;
+      dirtyViews.models = true;
+    } else if (state.tab === 'models') {
+      state.day = nextDay;
+      dirtyUsage.heat = true;
+      dirtyUsage.day = true;
+      dirtyUsage.chart = true;
+      dirtyUsage.details = true;
+      dirtyViews.usage = true;
+      renderModels();
+      dirtyViews.models = false;
+    } else {
+      state.day = nextDay;
+      dirtyUsage.heat = true;
+      dirtyUsage.day = true;
+      dirtyUsage.chart = true;
+      dirtyUsage.details = true;
+      dirtyViews.usage = true;
+      dirtyViews.models = true;
+    }
+    return;
+  }
+  if (target.dataset.user) {
+    if (state.user === target.dataset.user) return;
+    state.user = target.dataset.user;
+    state.device = 'all';
+    state.provider = 'all';
+    state.showAllLegend = false;
+    state.hiddenSeries.clear();
+    state.day = heatDays().end;
+    const url = new URL(location.href);
+    url.searchParams.delete('device');
+    if (state.user === 'all') url.searchParams.delete('user');
+    else url.searchParams.set('user', state.user);
+    history.replaceState(null, '', url);
+    render();
+  }
 });
 $('heat-3d').addEventListener('pointerdown', (event) => {
   if ((event.pointerType === 'mouse' && event.button !== 0 && event.button !== 2) || !heat3dScene || state.heatView !== '3d') return;
@@ -1683,13 +2477,41 @@ $('chart-display').addEventListener('change', (event) => { state.average = event
 $('chart-group').addEventListener('change', (event) => { state.chartGroup = event.target.value; state.showAllLegend = false; state.hiddenSeries.clear(); renderChart(); });
 $('chart-provider').addEventListener('change', (event) => { state.provider = event.target.value; state.hiddenSeries.clear(); renderChart(); });
 $('newest-first').addEventListener('change', (event) => { state.newest = event.target.checked; renderChart(); });
-$('usage-chart').addEventListener('pointermove', (event) => { if (event.pointerType !== 'touch') inspectChart(chartIndex(event)); });
+$('usage-chart').addEventListener('pointerenter', (event) => { if (event.pointerType !== 'touch') measureChartRect(); });
+$('usage-chart').addEventListener('pointermove', (event) => {
+  if (event.pointerType === 'touch' || !state.chartRows.length) return;
+  pendingChartMoveX = event.clientX;
+  if (chartMoveRaf) return;
+  chartMoveRaf = requestAnimationFrame(() => {
+    chartMoveRaf = 0;
+    if (pendingChartMoveX === null) return;
+    const x = pendingChartMoveX;
+    pendingChartMoveX = null;
+    const idx = chartIndexFromClientX(x);
+    if (idx !== lastHoveredIndex) inspectChart(idx);
+  });
+});
 $('usage-chart').addEventListener('pointerleave', (event) => { if (event.pointerType !== 'touch') hideChartTooltip(); });
 $('usage-chart').addEventListener('pointercancel', hideChartTooltip);
-$('usage-chart').addEventListener('click', (event) => { const index = chartIndex(event), row = state.chartRows[index]; if (row) { inspectChart(index); state.day = row.date; renderHeat(); renderDay(); } });
+$('usage-chart').addEventListener('click', (event) => {
+  measureChartRect();
+  const index = chartIndexFromClientX(event.clientX), row = state.chartRows[index];
+  if (row) { inspectChart(index); selectHeatDayInPlace(row.date); renderDay(); }
+});
 $('usage-chart').addEventListener('keydown', (event) => { let index = Number(event.currentTarget.dataset.index || 0); if (event.key === 'ArrowRight') index++; else if (event.key === 'ArrowLeft') index--; else if (event.key === 'Home') index = 0; else if (event.key === 'End') index = state.chartRows.length - 1; else if (event.key === 'Escape') { hideChartTooltip(); return; } else return; event.preventDefault(); inspectChart(Math.max(0, Math.min(state.chartRows.length - 1, index))); });
 document.addEventListener('pointerdown', (event) => { if (!event.target.closest('#usage-chart,#chart-tooltip')) hideChartTooltip(); });
-$('heatmap').addEventListener('keydown', (event) => { const delta = { ArrowLeft: -7, ArrowRight: 7, ArrowUp: -1, ArrowDown: 1 }[event.key]; if (delta === undefined && !['Home', 'End'].includes(event.key)) return; event.preventDefault(); const { start, end } = heatDays(); state.day = event.key === 'Home' ? start : event.key === 'End' ? end : shift(state.day, delta); if (state.day < start) state.day = start; if (state.day > end) state.day = end; renderHeat(); renderDay(); document.querySelector(`[data-day="${state.day}"]`)?.focus(); });
+$('heatmap').addEventListener('keydown', (event) => {
+  const delta = { ArrowLeft: -7, ArrowRight: 7, ArrowUp: -1, ArrowDown: 1 }[event.key];
+  if (delta === undefined && !['Home', 'End'].includes(event.key)) return;
+  event.preventDefault();
+  const { start, end } = heatDays();
+  let nextDay = event.key === 'Home' ? start : event.key === 'End' ? end : shift(state.day, delta);
+  if (nextDay < start) nextDay = start;
+  if (nextDay > end) nextDay = end;
+  selectHeatDayInPlace(nextDay);
+  renderDay();
+  $('heatmap').querySelector(`[data-day="${nextDay}"]`)?.focus();
+});
 $('refresh').addEventListener('click', () => { refresh(); refreshUploads(); });
 let shareResetTimer = 0;
 $('share').addEventListener('click', async () => { try { await copyTextSafe(location.href); clearTimeout(shareResetTimer); $('share').innerHTML = ICON_CHECK + '<span>' + esc(t('Copied')) + '</span>'; shareResetTimer = setTimeout(() => { $('share').innerHTML = ICON_SHARE + '<span data-i18n="Share">' + esc(t('Share')) + '</span>'; }, 1500); } catch { $('notice').textContent = t('Page URL') + ': ' + location.href; $('notice').hidden = false; } });
@@ -1722,14 +2544,26 @@ $('share-copy').addEventListener('click', async () => {
     $('notice').hidden = false;
   }
 });
-window.addEventListener('resize', () => {
+function handleResize() {
+  resizeRaf = 0;
+  chartRectCache = null;
   if (!state.data) return;
-  renderChart({ animate: false });
+  if (state.tab === 'usage') {
+    const svg = $('usage-chart');
+    const nextWidth = svg ? Math.round(svg.getBoundingClientRect().width) : 0;
+    const scroller = $('heatmap')?.closest('.heat-scroll');
+    const isOverflow = Boolean(scroller && state.heatView === '2d' && scroller.scrollWidth > scroller.clientWidth + 1);
+    if (nextWidth > 0 && nextWidth !== lastChartRenderWidth) renderChart({ animate: false });
+    if (isOverflow && !heatScrollWasOverflow) scrollHeatToEnd();
+    heatScrollWasOverflow = isOverflow;
+  } else {
+    dirtyUsage.chart = true;
+    dirtyViews.usage = true;
+  }
   syncAllIndicators(true);
-  const scroller = $('heatmap')?.closest('.heat-scroll');
-  const isOverflow = Boolean(scroller && state.heatView === '2d' && scroller.scrollWidth > scroller.clientWidth + 1);
-  if (isOverflow && !heatScrollWasOverflow) scrollHeatToEnd();
-  heatScrollWasOverflow = isOverflow;
+}
+window.addEventListener('resize', () => {
+  if (!resizeRaf) resizeRaf = requestAnimationFrame(handleResize);
 });
 document.fonts?.ready.then(() => {
   syncAllIndicators(true);
@@ -1738,8 +2572,18 @@ document.fonts?.ready.then(() => {
     scrollHeatToEnd();
   }
 });
-document.addEventListener('visibilitychange', () => { if (!document.hidden) refresh(); });
-setInterval(() => { if (!document.hidden) refresh(); }, 600000);
+document.addEventListener('visibilitychange', () => {
+  if (!document.hidden && Date.now() - lastRefreshAt >= 60000) {
+    refresh();
+    refreshUploads();
+  }
+});
+setInterval(() => {
+  if (!document.hidden) {
+    refresh();
+    refreshUploads();
+  }
+}, 600000);
 refresh();
 refreshUploads();
 
@@ -1757,7 +2601,7 @@ function translatePage() {
   $('heat-3d-zoom-in')?.setAttribute('aria-label', t('Zoom in'));
   $('heat-3d-zoom-out')?.setAttribute('aria-label', t('Zoom out'));
 }
-$('language-toggle').addEventListener('click', () => { state.lang = state.lang === 'zh' ? 'en' : 'zh'; localStorage.setItem('token-usage-language', state.lang); translatePage(); render(); syncAllIndicators(true); });
+$('language-toggle').addEventListener('click', () => { state.lang = state.lang === 'zh' ? 'en' : 'zh'; localStorage.setItem('token-usage-language', state.lang); translatePage(); render({ immediateIndicators: true }); });
 $('theme-toggle').addEventListener('click', () => {
   if (!reducedMotion()) {
     document.documentElement.classList.add('theme-transitioning');

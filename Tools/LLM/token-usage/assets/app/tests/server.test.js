@@ -5,8 +5,11 @@ const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
+const zlib = require('node:zlib');
 const { createApp } = require('../src/server');
+const { buildMonthlyShareSnapshot } = require('../src/public-data');
 const { MAX_JSON_BODY_BYTES } = require('../vendor/token-monitor/src/shared/http');
+const { statsPatch } = require('../vendor/token-monitor/src/shared/hubDelta');
 
 const users = [
   { id: 'user-a', name: '用户 A', token: 'test-a-01234567890123456789012345' },
@@ -448,4 +451,442 @@ test('multi-AGY account attribution, private hint isolation, groups config and m
   assert.equal(overview.groups.length, 2);
   assert.equal(overview.accounts.length, 2);
   assert.equal((await request('/api/public/monthly-share?group=missing')).status, 404);
+});
+
+test('gzip ingest charges wire bytes, rejects zip bombs with 413 and unsupported encodings with 415', async (t) => {
+  const { app, request } = await fixture(t);
+  const baseUrl = `http://127.0.0.1:${app.server.address().port}`;
+  const record = payload('gz-laptop', 500);
+  const rawJson = Buffer.from(JSON.stringify(record));
+  const gzipped = zlib.gzipSync(rawJson);
+  assert.ok(gzipped.length < rawJson.length);
+
+  const okRes = await fetch(baseUrl + '/api/ingest', {
+    method: 'POST',
+    headers: {
+      Authorization: `Bearer ${users[0].token}`,
+      'content-type': 'application/json',
+      'content-encoding': 'gzip'
+    },
+    body: gzipped
+  });
+  assert.equal(okRes.status, 200);
+  const okAck = await okRes.json();
+  assert.equal(okAck.ok, true);
+  assert.deepEqual(okAck.capabilities, { gzip: 1, heartbeat: 1, agyDelta: 1 });
+
+  const traffic = await (await request('/api/public/uploads')).json();
+  assert.equal(traffic.todayBytes, gzipped.length);
+  assert.equal(traffic.users[0].devices[0].todayBytes, gzipped.length);
+
+  // Zip bomb: tiny compressed wire body expanding beyond MAX_JSON_BODY_BYTES -> 413 + Connection: close
+  const bomb = zlib.gzipSync(Buffer.alloc(MAX_JSON_BODY_BYTES + 128 * 1024, 0x20));
+  assert.ok(bomb.length < 32 * 1024);
+  const bombRes = await fetch(baseUrl + '/api/ingest', {
+    method: 'POST',
+    headers: {
+      Authorization: `Bearer ${users[1].token}`,
+      'content-type': 'application/json',
+      'content-encoding': 'gzip'
+    },
+    body: bomb
+  });
+  assert.equal(bombRes.status, 413);
+  assert.equal((bombRes.headers.get('connection') || '').toLowerCase(), 'close');
+  assert.equal(app.hubs.get('user-b').getDevices().length, 0);
+
+  // Unsupported and chained Content-Encoding -> 415
+  for (const enc of ['br', 'deflate', 'gzip, gzip']) {
+    const res = await fetch(baseUrl + '/api/ingest', {
+      method: 'POST',
+      headers: {
+        Authorization: `Bearer ${users[1].token}`,
+        'content-type': 'application/json',
+        'content-encoding': enc
+      },
+      body: gzipped
+    });
+    assert.equal(res.status, 415, `expected 415 for ${enc}`);
+  }
+
+  // Corrupt gzip payload -> 400
+  const corruptRes = await fetch(baseUrl + '/api/ingest', {
+    method: 'POST',
+    headers: {
+      Authorization: `Bearer ${users[1].token}`,
+      'content-type': 'application/json',
+      'content-encoding': 'gzip'
+    },
+    body: Buffer.from('not-valid-gzip-bytes')
+  });
+  assert.equal(corruptRes.status, 400);
+});
+
+test('delta ingest, sidecar agyAccounts/displayName, legacy client compat gate and patch caps', async (t) => {
+  const { app, request, dir } = await fixture(t, { now: () => Date.parse('2026-12-11T08:00:00Z') });
+  const baseUrl = `http://127.0.0.1:${app.server.address().port}`;
+  const acctKey = 'agy_abcdef012345';
+
+  // Legacy 0.108.0 run.cjs client sends x-token-monitor-upload: 1 + displayName WITHOUT x-token-usage-agy-delta: 1
+  const legacyRes = await fetch(baseUrl + '/api/ingest', {
+    method: 'POST',
+    headers: {
+      Authorization: `Bearer ${users[0].token}`,
+      'content-type': 'application/json',
+      'x-token-monitor-upload': '1',
+      'x-token-monitor-response': 'minimal'
+    },
+    body: JSON.stringify({ ...payload('legacy-dev', 100), displayName: 'Legacy PC' })
+  });
+  assert.equal(legacyRes.status, 200);
+  const legacyAck = await legacyRes.json();
+  assert.equal(legacyAck.upload, undefined, 'legacy client with displayName must not get upload baseline');
+  assert.deepEqual(legacyAck.capabilities, { gzip: 1, heartbeat: 1, agyDelta: 1 });
+
+  // Stock upstream client with neither displayName nor agyAccounts DOES get upload baseline
+  const stockRes = await fetch(baseUrl + '/api/ingest', {
+    method: 'POST',
+    headers: {
+      Authorization: `Bearer ${users[1].token}`,
+      'content-type': 'application/json',
+      'x-token-monitor-upload': '1',
+      'x-token-monitor-response': 'minimal'
+    },
+    body: JSON.stringify(payload('stock-dev', 150))
+  });
+  assert.equal(stockRes.status, 200);
+  const stockAck = await stockRes.json();
+  assert.equal(stockAck.upload?.version, 1);
+  assert.equal(typeof stockAck.upload?.revision, 'string');
+
+  // Upgraded client sends x-token-usage-agy-delta: 1 + displayName + agyAccounts
+  const basePayload = payload('delta-dev', 200);
+  basePayload.history.daily = [{ date: '2026-12-11', tokens: 200, cost: 0.2, perClient: { antigravity: { tokens: 200, cost: 0.2 } }, perModel: {} }];
+  basePayload.history.monthly = [{ month: '2026-12', tokens: 200, cost: 0.2, perClient: { antigravity: { tokens: 200, cost: 0.2 } }, perModel: {} }];
+  const initialAgy = {
+    version: 1,
+    accounts: { [acctKey]: { hint: 'd***a@g***', lastSeen: '2026-12-11T08:00:00Z' } },
+    daily: [{ date: '2026-12-11', accounts: { [acctKey]: { tokens: 200, cost: 0.2, messages: 2, cacheReadTokens: 100, outputTokens: 20, perModel: { 'gemini-4': { tokens: 200, cost: 0.2 } } } } }]
+  };
+  const firstRes = await fetch(baseUrl + '/api/ingest', {
+    method: 'POST',
+    headers: {
+      Authorization: `Bearer ${users[0].token}`,
+      'content-type': 'application/json',
+      'x-token-monitor-upload': '1',
+      'x-token-usage-agy-delta': '1',
+      'x-token-monitor-response': 'minimal'
+    },
+    body: JSON.stringify({ ...basePayload, displayName: 'Delta PC', agyAccounts: initialAgy })
+  });
+  assert.equal(firstRes.status, 200);
+  const firstAck = await firstRes.json();
+  assert.equal(firstAck.upload?.version, 1);
+  const rev1 = firstAck.upload.revision;
+
+  // Unchanged captureAccounts returns false (no redundant rollup work)
+  assert.equal(app.archive.captureAccounts('user-a', 'delta-dev', initialAgy), false);
+
+  // Record mtime of device-names.json before sending delta with unchanged displayName
+  const namesPath = path.join(dir, 'device-names.json');
+  const past = new Date(Date.now() - 60_000);
+  fs.utimesSync(namesPath, past, past);
+  const mtimeBefore = fs.statSync(namesPath).mtimeMs;
+
+  // Send gzipped /api/ingest/delta with updated tokens + unchanged displayName + updated agyAccounts sidecar
+  const nextPayload = structuredClone(basePayload);
+  nextPayload.today.totalTokens = 350;
+  nextPayload.month.totalTokens = 350;
+  nextPayload.allTime.totalTokens = 350;
+  nextPayload.history.daily[0].tokens = 350;
+  nextPayload.history.monthly[0].tokens = 350;
+  const deltaEnvelope = {
+    deviceId: 'delta-dev',
+    baseRevision: rev1,
+    patch: statsPatch(basePayload, nextPayload),
+    displayName: 'Delta PC',
+    agyAccounts: {
+      version: 1,
+      accounts: { [acctKey]: { hint: 'd***a@g***', lastSeen: '2026-12-11T08:00:00Z' } },
+      daily: [{ date: '2026-12-11', accounts: { [acctKey]: { tokens: 350, cost: 0.35, messages: 3, cacheReadTokens: 180, outputTokens: 30, perModel: { 'gemini-4': { tokens: 350, cost: 0.35 } } } } }]
+    }
+  };
+  const deltaRes = await fetch(baseUrl + '/api/ingest/delta', {
+    method: 'POST',
+    headers: {
+      Authorization: `Bearer ${users[0].token}`,
+      'content-type': 'application/json',
+      'content-encoding': 'gzip',
+      'x-token-monitor-upload': '1',
+      'x-token-usage-agy-delta': '1',
+      'x-token-monitor-response': 'minimal'
+    },
+    body: zlib.gzipSync(Buffer.from(JSON.stringify(deltaEnvelope)))
+  });
+  assert.equal(deltaRes.status, 200);
+  const deltaAck = await deltaRes.json();
+  assert.equal(deltaAck.upload?.version, 1);
+  assert.notEqual(deltaAck.upload.revision, rev1);
+  assert.equal(fs.statSync(namesPath).mtimeMs, mtimeBefore, 'unchanged displayName must not rewrite device-names.json');
+
+  const stats = await (await request('/api/public/stats')).json();
+  const userA = stats.users.find((u) => u.id === 'user-a');
+  const deltaDev = userA.devices.find((d) => d.name === 'Delta PC');
+  assert.equal(deltaDev.periods.allTime.totalTokens, 350);
+  assert.equal(stats.history['user-a'].accounts.daily[acctKey][0].tokens, 350);
+
+  // Stale baseRevision -> 409
+  const staleRes = await fetch(baseUrl + '/api/ingest/delta', {
+    method: 'POST',
+    headers: { Authorization: `Bearer ${users[0].token}`, 'content-type': 'application/json' },
+    body: JSON.stringify({ deviceId: 'delta-dev', baseRevision: rev1, patch: [] })
+  });
+  assert.equal(staleRes.status, 409);
+
+  // Patch length > 5000 -> 400
+  const hugePatch = Array.from({ length: 5001 }, () => ({ op: 'replace', path: '/updatedAt', value: '2026-12-11T08:01:00Z' }));
+  const tooManyOps = await fetch(baseUrl + '/api/ingest/delta', {
+    method: 'POST',
+    headers: { Authorization: `Bearer ${users[0].token}`, 'content-type': 'application/json' },
+    body: JSON.stringify({ deviceId: 'delta-dev', baseRevision: deltaAck.upload.revision, patch: hugePatch })
+  });
+  assert.equal(tooManyOps.status, 400);
+
+  // Pointer depth > 32 -> 400
+  const deepPath = '/a'.repeat(33);
+  const tooDeep = await fetch(baseUrl + '/api/ingest/delta', {
+    method: 'POST',
+    headers: { Authorization: `Bearer ${users[0].token}`, 'content-type': 'application/json' },
+    body: JSON.stringify({ deviceId: 'delta-dev', baseRevision: deltaAck.upload.revision, patch: [{ op: 'add', path: deepPath, value: 1 }] })
+  });
+  assert.equal(tooDeep.status, 400);
+});
+
+test('heartbeat echoes baseline, rejects midnight rollover with 409, and expired periods preserve componentsAvailable', async (t) => {
+  let now = Date.parse('2026-12-11T15:00:00Z');
+  const { app, request } = await fixture(t, { now: () => now });
+  const baseUrl = `http://127.0.0.1:${app.server.address().port}`;
+
+  const makeTimedPayload = (deviceId, tokens, todayEndsAt, monthEndsAt) => {
+    const p = payload(deviceId, tokens);
+    p.updatedAt = new Date(now).toISOString();
+    p.periodWindows = {
+      today: { key: '2026-12-11', endsAt: todayEndsAt },
+      month: { key: '2026-12', endsAt: monthEndsAt }
+    };
+    for (const k of ['today', 'month', 'allTime']) {
+      p[k].capabilities = { tokenComponents: true };
+      p[k].cacheReadTokens = Math.floor(tokens * 0.5);
+      p[k].outputTokens = Math.floor(tokens * 0.1);
+    }
+    return p;
+  };
+
+  const dev1 = makeTimedPayload('hb-dev-1', 100, '2026-12-11T16:00:00Z', '2026-12-31T16:00:00Z');
+  const firstRes = await fetch(baseUrl + '/api/ingest', {
+    method: 'POST',
+    headers: {
+      Authorization: `Bearer ${users[0].token}`,
+      'content-type': 'application/json',
+      'x-token-monitor-upload': '1',
+      'x-token-usage-agy-delta': '1',
+      'x-token-monitor-response': 'minimal'
+    },
+    body: JSON.stringify(dev1)
+  });
+  assert.equal(firstRes.status, 200);
+  const rev = (await firstRes.json()).upload.revision;
+
+  // Idle generatedAt & etag remain stable across repeated reads
+  const s1Res = await request('/api/public/stats');
+  const etag1 = s1Res.headers.get('etag');
+  const s1 = await s1Res.json();
+  now += 10_000;
+  const s2Res = await request('/api/public/stats');
+  const s2 = await s2Res.json();
+  assert.equal(s2Res.headers.get('etag'), etag1);
+  assert.equal(s2.generatedAt, s1.generatedAt);
+
+  // Heartbeat before midnight -> 200 and echoes upload baseline + updates updatedAt
+  now = Date.parse('2026-12-11T15:30:00Z');
+  const hbRes = await fetch(baseUrl + '/api/ingest/heartbeat', {
+    method: 'POST',
+    headers: { Authorization: `Bearer ${users[0].token}`, 'content-type': 'application/json' },
+    body: JSON.stringify({ deviceId: 'hb-dev-1', baseRevision: rev })
+  });
+  assert.equal(hbRes.status, 200);
+  const hbAck = await hbRes.json();
+  assert.deepEqual(hbAck, {
+    ok: true,
+    deviceId: 'hb-dev-1',
+    upload: { version: 1, revision: rev },
+    capabilities: { gzip: 1, heartbeat: 1, agyDelta: 1 }
+  });
+  const afterHb = await (await request('/api/public/stats')).json();
+  assert.equal(afterHb.users[0].devices[0].updatedAt, '2026-12-11T15:30:00.000Z');
+  assert.equal(afterHb.users[0].devices[0].stale, false);
+
+  // Heartbeat with wrong revision -> 409
+  const badHb = await fetch(baseUrl + '/api/ingest/heartbeat', {
+    method: 'POST',
+    headers: { Authorization: `Bearer ${users[0].token}`, 'content-type': 'application/json' },
+    body: JSON.stringify({ deviceId: 'hb-dev-1', baseRevision: 'wrong-rev' })
+  });
+  assert.equal(badHb.status, 409);
+
+  // Advance past Shanghai midnight (today.endsAt) -> heartbeat MUST return 409
+  now = Date.parse('2026-12-11T16:00:05Z');
+  const expiredHb = await fetch(baseUrl + '/api/ingest/heartbeat', {
+    method: 'POST',
+    headers: { Authorization: `Bearer ${users[0].token}`, 'content-type': 'application/json' },
+    body: JSON.stringify({ deviceId: 'hb-dev-1', baseRevision: rev })
+  });
+  assert.equal(expiredHb.status, 409);
+
+  // Second device ingests on new day; expired dev-1 must NOT break user's componentsAvailable!
+  const dev2 = makeTimedPayload('hb-dev-2', 200, '2026-12-12T16:00:00Z', '2026-12-31T16:00:00Z');
+  assert.equal((await request('/api/ingest', users[0], dev2)).status, 200);
+  const postMidnight = await (await request('/api/public/stats')).json();
+  assert.equal(postMidnight.users[0].periods.today.totalTokens, 200);
+  assert.equal(postMidnight.users[0].periods.today.componentsAvailable, true);
+  assert.equal(postMidnight.users[0].devices[0].periods.today.totalTokens, 0);
+  assert.equal(postMidnight.users[0].devices[0].periods.today.componentsAvailable, true);
+});
+
+test('DELETE evicts delta baseline and heartbeat; unsupported write routes return 404', async (t) => {
+  const { app, request } = await fixture(t);
+  const baseUrl = `http://127.0.0.1:${app.server.address().port}`;
+  const rec = payload('ephemeral', 100);
+  const initRes = await fetch(baseUrl + '/api/ingest', {
+    method: 'POST',
+    headers: {
+      Authorization: `Bearer ${users[0].token}`,
+      'content-type': 'application/json',
+      'x-token-monitor-upload': '1',
+      'x-token-usage-agy-delta': '1',
+      'x-token-monitor-response': 'minimal'
+    },
+    body: JSON.stringify({ ...rec, displayName: 'Temp Device' })
+  });
+  assert.equal(initRes.status, 200);
+  const rev = (await initRes.json()).upload.revision;
+
+  assert.equal((await request('/api/devices/ephemeral', users[0], null, 'DELETE')).status, 200);
+  assert.equal(app.hubs.get('user-a').getDevices().length, 0);
+
+  // Stale delta and heartbeat cannot resurrect deleted device
+  const deltaAfterDelete = await fetch(baseUrl + '/api/ingest/delta', {
+    method: 'POST',
+    headers: { Authorization: `Bearer ${users[0].token}`, 'content-type': 'application/json' },
+    body: JSON.stringify({ deviceId: 'ephemeral', baseRevision: rev, patch: [] })
+  });
+  assert.equal(deltaAfterDelete.status, 409);
+  const hbAfterDelete = await fetch(baseUrl + '/api/ingest/heartbeat', {
+    method: 'POST',
+    headers: { Authorization: `Bearer ${users[0].token}`, 'content-type': 'application/json' },
+    body: JSON.stringify({ deviceId: 'ephemeral', baseRevision: rev })
+  });
+  assert.equal(hbAfterDelete.status, 409);
+  assert.equal(app.hubs.get('user-a').getDevices().length, 0);
+
+  // Quota-bypass write routes are rejected with 404
+  assert.equal((await request('/api/ingest/compact', users[0], { deviceId: 'x' }, 'POST')).status, 404);
+  assert.equal((await request('/api/fixed-ranges?deviceId=x', users[0], {}, 'PUT')).status, 404);
+  assert.equal((await request('/api/all-time-projects?deviceId=x', users[0], {}, 'PUT')).status, 404);
+});
+
+test('per-user daily upload cap isolates one runaway user without blocking others', async (t) => {
+  const record = payload('laptop', 100);
+  const bytes = Buffer.byteLength(JSON.stringify(record));
+  const { request, app } = await fixture(t, {
+    dailyUploadLimitBytes: bytes * 5,
+    dailyUserUploadLimitBytes: bytes
+  });
+  assert.equal((await request('/api/ingest', users[0], record)).status, 200);
+  const userBlocked = await request('/api/ingest', users[0], record);
+  assert.equal(userBlocked.status, 429);
+  const errBody = await userBlocked.json();
+  assert.equal(errBody.error, 'daily_upload_limit');
+  assert.equal(errBody.scope, 'user');
+  assert.equal(errBody.limitBytes, bytes);
+
+  // User B is unaffected by User A's per-user cap
+  assert.equal((await request('/api/ingest', users[1], record)).status, 200);
+  assert.equal(app.hubs.get('user-b').getDevices().length, 1);
+  const traffic = await (await request('/api/public/uploads')).json();
+  assert.equal(traffic.todayBytes, bytes * 2);
+});
+
+test('PUBLIC_STATS_SCHEMA v1 and v2 projection and buildMonthlyShareSnapshot compatibility', async (t) => {
+  const nowMs = Date.parse('2026-12-11T08:00:00Z');
+  const acctKey = 'agy_999999999999';
+  const rich = {
+    ...payload('schema-dev', 1000),
+    displayName: 'Schema PC',
+    history: {
+      daily: [{
+        date: '2026-12-10', tokens: 1000, cost: 1.234567,
+        messages: 0, cacheReadTokens: 800, cacheWriteTokens: 0, outputTokens: 100, unpricedTokens: 0,
+        tokenComponentsAvailable: true,
+        perClient: { antigravity: { tokens: 1000, cost: 1.234567, cacheReadTokens: 800, cacheWriteTokens: 0, outputTokens: 100 } },
+        perModel: { 'gemini-4': { tokens: 1000, cost: 1.234567, cacheReadTokens: 800, cacheWriteTokens: 0, outputTokens: 100 } }
+      }],
+      monthly: [{
+        month: '2026-12', tokens: 1000, cost: 1.234567,
+        messages: 0, cacheReadTokens: 800, cacheWriteTokens: 0, outputTokens: 100, unpricedTokens: 0,
+        tokenComponentsAvailable: true,
+        perClient: { antigravity: { tokens: 1000, cost: 1.234567, cacheReadTokens: 800, cacheWriteTokens: 0, outputTokens: 100 } },
+        perModel: { 'gemini-4': { tokens: 1000, cost: 1.234567, cacheReadTokens: 800, cacheWriteTokens: 0, outputTokens: 100 } }
+      }]
+    },
+    agyAccounts: {
+      version: 1,
+      accounts: { [acctKey]: { hint: 's***a@g***', lastSeen: '2026-12-10T10:00:00Z' } },
+      daily: [{ date: '2026-12-10', accounts: { [acctKey]: { tokens: 1000, cost: 1.234567, messages: 0, cacheReadTokens: 800, cacheWriteTokens: 0, outputTokens: 100, perModel: { 'gemini-4': { tokens: 1000, cost: 1.234567 } } } } }]
+    }
+  };
+
+  // Schema v1 (default)
+  const v1Fix = await fixture(t, { now: () => nowMs });
+  assert.equal((await v1Fix.request('/api/ingest', users[0], rich)).status, 200);
+  const v1 = await (await v1Fix.request('/api/public/stats')).json();
+  assert.equal(v1.schemaVersion, undefined);
+  assert.ok(v1.periods);
+  assert.ok(Array.isArray(v1.history['user-a'].daily));
+  assert.equal(v1.history['user-a'].monthly, undefined);
+  assert.equal(v1.history['user-a'].accounts.monthly, undefined);
+  assert.ok(Array.isArray(v1.history['user-a'].accounts.daily[acctKey]));
+  assert.ok(Array.isArray(v1.users[0].devices[0].history.monthly));
+  const v1Day = v1.history['user-a'].daily[0];
+  assert.equal(v1Day.cost, 1.2346);
+  assert.equal(v1Day.unclassifiedTokens, 0);
+  assert.equal(Object.hasOwn(v1Day, 'cacheWriteTokens'), false);
+  assert.equal(Object.hasOwn(v1Day, 'messages'), false);
+  assert.equal(Object.hasOwn(v1Day, 'unpricedTokens'), false);
+
+  // Schema v2 (via PUBLIC_STATS_SCHEMA=2 env)
+  process.env.PUBLIC_STATS_SCHEMA = '2';
+  t.after(() => { delete process.env.PUBLIC_STATS_SCHEMA; });
+  const v2Fix = await fixture(t, { now: () => nowMs });
+  assert.equal((await v2Fix.request('/api/ingest', users[0], rich)).status, 200);
+  const v2 = await (await v2Fix.request('/api/public/stats')).json();
+  assert.equal(v2.schemaVersion, 2);
+  assert.equal(v2.periods, undefined);
+  assert.equal(v2.history['user-a'].daily, undefined);
+  assert.equal(v2.users[0].devices[0].history.monthly, undefined);
+  assert.ok(Array.isArray(v2.history['user-a'].accounts.daily[acctKey]));
+  const v2Day = v2.users[0].devices[0].history.daily[0];
+  assert.equal(v2Day.cost, 1.2346);
+  assert.equal(Object.hasOwn(v2Day, 'unclassifiedTokens'), false);
+  assert.equal(Object.hasOwn(v2Day.perModel['gemini-4'], 'unclassifiedTokens'), false);
+
+  // buildMonthlyShareSnapshot works identically on both v1 and v2 projected snapshots
+  const shareFromApi = await (await v2Fix.request('/api/public/monthly-share')).json();
+  const shareFromV2 = buildMonthlyShareSnapshot(v2, { now: nowMs });
+  const shareFromV1 = buildMonthlyShareSnapshot(v1, { now: nowMs });
+  assert.equal(shareFromV2.allUsers.totalTokens, 1000);
+  assert.equal(shareFromV2.allUsers.members[0].unclassifiedTokens, 0);
+  assert.deepEqual(shareFromV2.availableMonths, shareFromApi.availableMonths);
+  assert.equal(shareFromV2.allUsers.totalTokens, shareFromV1.allUsers.totalTokens);
+  assert.equal(shareFromV2.accounts[0].totalTokens, 1000);
 });

@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+from contextlib import closing
 import datetime
 import pathlib
 import sqlite3
@@ -11,8 +12,9 @@ backups.mkdir(exist_ok=True, mode=0o700)
 stamp = datetime.datetime.now(datetime.timezone.utc).strftime('%Y%m%dT%H%M%SZ')
 with tempfile.TemporaryDirectory() as tmp:
     copy = pathlib.Path(tmp) / 'history.sqlite'
-    with sqlite3.connect(root / 'data/history.sqlite') as source, sqlite3.connect(copy) as target:
-        source.backup(target)
+    with closing(sqlite3.connect(root / 'data/history.sqlite', timeout=30)) as source, \
+         closing(sqlite3.connect(copy, timeout=30)) as target:
+        source.backup(target, pages=256, sleep=0.05)
     with tarfile.open(backups / f'usage-{stamp}.tar.gz', 'w:gz') as archive:
         archive.add(copy, arcname='data/history.sqlite')
         for file in (root / 'data').glob('*.json'):
