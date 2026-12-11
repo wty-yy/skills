@@ -22,8 +22,8 @@ description: 部署和维护多用户、多设备的 AI Token 用量系统，包
 3. `manage.py server` 生成应用、配置、systemd 单元（默认开启 `PUBLIC_STATS_SCHEMA=2` 并生成 6 小时自动更新定时器）和接入文件；保留已有密钥和数据，`--user` 中的新 ID 创建独立 Hub。它会覆盖应用源码，更新前备份本地定制。`client` 保留已有 `.env`，`--name` 可更新展示名称；换账户或设备 ID 时按客户端参考执行迁移。**已有采集器原地升级规则**：当目标机器上已经存在指向同一 Hub 的采集器时，**必须**在原目录原地升级并完整保留原有 `.env` 与 `TOKEN_MONITOR_DEVICE_ID`（严禁新建重复采集器或更换设备 ID）；升级到新版后，后续客户端脚本更新将通过自动更新机制自动送达，无需重新执行本 skill。客户端配置完成后默认启用后台自动上传和自启动，不再询问是否开启；未指定频率时保留已有频率，新安装默认每小时上传一次（`TOKEN_MONITOR_INTERVAL_MS=3600000`）、关闭实时文件监听（`TOKEN_MONITOR_WATCH=0`）并关闭供应商额度采集（`TOKEN_MONITOR_LIMITS_ENABLED=0`），通过单进程 `run.cjs`、gzip 增量上传（`/api/ingest/delta`）与空闲心跳（`/api/ingest/heartbeat`）降低 CPU、内存与流量开销。用户明确要求手动上传或指定频率时按其要求执行。
 4. **低开销双端自动更新**：服务端通过 `token-usage-update.timer` 每 6 小时运行 `deploy/auto-update.py`，携带 `If-None-Match` 轮询 `Tools/LLM/token-usage/assets`（无变更时 GitHub 返回 `304 Not Modified` 零重启）；有新提交时先在临时沙箱执行服务端/推送/客户端测试门禁，按文件 diff 更新（仅客户端变动时原子更新 `client-release/` 且不重启 Hub；服务端变动时保留单槽 `backups/auto-rollback`，重启并校验 `/api/health`、`cf-push` 与 `verify.js`，失败自动回滚）。客户端内置 `updater.cjs`，直接从上传/心跳 ACK 的 `capabilities.clientVersion` 感知版本（已最新时 **0 额外请求**）；版本变化时鉴权拉取 `GET /api/client-update`（gzip + SHA-256 与规范版本校验），沙箱运行 `--check` 与单元测试通过后原子替换 `.cjs` 文件并按平台安全重启，连续 2 次启动未完成健康上报则自动回滚并冷却 6 小时。可通过环境变量 `AUTO_UPDATE_DISABLED=1`（服务端）或 `TOKEN_MONITOR_AUTO_UPDATE=0`（客户端）关闭自动更新。
 5. 安装前检查监听端口。已被其他服务占用的 443 不直接替换；使用独立 HTTPS 端口配合已有反向代理或 Cloudflare Origin Rule。不要改整个域名区域的 SSL 策略来解决单个站点问题。
-6. 公共网页只读取 `/api/public/stats`（默认启用 `PUBLIC_STATS_SCHEMA=2` 紧凑协议，前端兼容 v1/v2 且空闲零重绘）、`/api/public/monthly-share`、`/api/public/uploads` 的字段白名单，分别展示用量、月度占比/家庭组统计和上传请求体流量。完整 Hub API 继续按用户密钥鉴权；密钥、原始邮箱、提示字段（`hint`）、会话文本、项目路径和原始主机名绝不进入公开输出。
-7. 同一用户的设备共享用户密钥，设备 ID 各自唯一。同一份日志不能被两个采集器重复上报到**同一个** Hub（会导致该 Hub 内总量翻倍）；若同一台电脑需要同时上报到**两个不同的 Token Hub**（例如同时接入 `idea.draftbench.uk` 与 `token.wty-yy.top`），为第二个 Hub 使用独立 `--root` 目录并传入 `--isolated` 参数，自动隔离 `TOKEN_MONITOR_SHARED_DIR`、`TOKSCALE_CONFIG_DIR`、随机启动错峰（`TOKEN_MONITOR_STARTUP_JITTER_MS`）与后台服务名，两套采集器只读本地日志、互不抢锁且不干扰原有 Hub。对于 Antigravity（CLI 单号切号、同机 `agy`/`agy2` 多配置目录并跑，以及 Linux/macOS/Windows IDE 切号），新版客户端内置 `agy-accounts.cjs`（无损 v2 增量缓存 + 内存缓存）自动基于本地日志、OAuth/IDE 状态时间线与对话 `gen_metadata` 拆分各账号用量，仅以确定性哈希 ID（`agy_<12位sha256>`）上报；网页端只展示脱敏别名（如 `AGY 账号 #1` 或管理员在 `config/groups.json` 配置的别名）与家庭组/指定用户月度占比。
+6. 公共网页只读取 `/api/public/stats`（默认启用 `PUBLIC_STATS_SCHEMA=2` 紧凑协议，含约 ~4 KB gz 的官方 5h/7d 配额窗口投影，前端兼容 v1/v2 且空闲零重绘）、`/api/public/monthly-share`、`/api/public/uploads` 的字段白名单，分别展示用量、配额窗口、月度占比/家庭组统计和上传请求体流量。完整 Hub API 继续按用户密钥鉴权；密钥、原始邮箱、提示字段（`hint`）、会话文本、项目路径、OAuth 令牌和原始主机名绝不进入公开输出。
+7. 同一用户的设备共享用户密钥，设备 ID 各自唯一。同一份日志不能被两个采集器重复上报到**同一个** Hub（会导致该 Hub 内总量翻倍）；若同一台电脑需要同时上报到**两个不同的 Token Hub**（例如同时接入 `idea.draftbench.uk` 与 `token.wty-yy.top`），为第二个 Hub 使用独立 `--root` 目录并传入 `--isolated` 参数，自动隔离 `TOKEN_MONITOR_SHARED_DIR`、`TOKSCALE_CONFIG_DIR`、随机启动错峰（`TOKEN_MONITOR_STARTUP_JITTER_MS`）与后台服务名，两套采集器只读本地日志、互不抢锁且不干扰原有 Hub。对于 Antigravity（CLI 单号切号、同机 `agy`/`agy2` 多配置目录并跑，以及 Linux/macOS/Windows IDE 切号）与 Codex，新版客户端内置 `agy-accounts.cjs`（无损 v2 增量缓存 + 内存缓存）与 `quota-windows.cjs`（Codex 本地 JSONL `rate_limits` 增量扫描 + AGY 多号 Tier 1 内存 OAuth / Tier 2 本地 RPC / `log429` 历史锚点 + 池级用量/费用归因，无额外定时器且保留空闲心跳，可用 `TOKEN_MONITOR_QUOTA_WINDOWS_ENABLED=0` 关闭），仅以确定性哈希 ID（`agy_<12位sha256>` / `codex_<12位sha256>`）上报；网页端在 `#tab-quota`（`配额窗口 / Quota`）与 `#share-view` 只展示脱敏别名（如 `AGY 账号 #1`、`Codex 账号 #1` 或管理员在 `config/groups.json` 配置的别名）。Windows 下通过 `assets/client/.gitattributes` 与 `manage.py` 强制客户端 `.cjs` 纯 LF 换行，确保与服务端 `client-release` 哈希一致。
 8. 固定版本见 `assets/versions.json`。npm 上同名的 `token-monitor` 不是 Javis603 项目；客户端使用官方 GitHub 依赖。升级时查看上游兼容性，再用 `scripts/pack_upstream.py` 从干净的官方 checkout 重建闭包。
 9. 每次新增用户/Hub 并验证生效后，**必须**在回复中直接输出可直接转发给新用户 AI 的接入提示词：按以下固定模板填入新用户名、实际 Hub 域名（当前实例为 `token.wty-yy.top`）及从实例 `config/<用户名>-agent.env` 读取的该用户真实密钥，并保留 `[用户填写设备名称]` 占位符供对方填写；真实密钥**不得**写回 skill 仓库或任何文档：
 
@@ -47,9 +47,10 @@ python3 <skill>/scripts/manage.py client --root ~/token-usage-second-hub --crede
 # 查看本机已识别的脱敏 AGY 账号（不暴露完整邮箱）
 cd <client-dir> && npm run accounts
 
-# 在服务端查看已上报的 AGY 账号提示、设置脱敏别名或创建家庭/用户组（热加载，无需重启）
+# 在服务端查看已上报的 AGY/Codex 账号提示、设置脱敏别名或创建家庭/用户组（热加载，无需重启）
 python3 <skill>/scripts/manage.py list-accounts --root <output>
 python3 <skill>/scripts/manage.py account-alias --root <output> --id agy_xxxxxxxxxxxx --alias "家庭主号 A"
+python3 <skill>/scripts/manage.py account-alias --root <output> --id codex_xxxxxxxxxxxx --alias "Codex 主号"
 python3 <skill>/scripts/manage.py group --root <output> --id family-a --name "家庭组 A" --accounts agy_xxxxxxxxxxxx,agy_yyyyyyyyyyyy
 python3 <skill>/scripts/manage.py group --root <output> --id lab-agy --name "指定成员 AGY" --users user-a,user-b --clients antigravity,gemini
 ```
@@ -59,7 +60,7 @@ Node.js 要求至少 22.22.0。生成脚本不启动系统服务、不配置 DNS
 ## 验收
 
 - 在生成目录运行 `TZ=Asia/Shanghai node --test tests/*.test.js`、`python3 tests/cf-push.test.py` 与 `python3 tests/auto-update.test.py`，验证用户隔离、快照替换、公开字段、历史恢复、设备删除、上传限制、Cloudflare 推送及自动更新/回滚逻辑。
-- 客户端目录另可运行 `npm test`（覆盖 `name.test.cjs`、`agy-accounts.test.cjs` 与 `updater.test.cjs`）。
+- 客户端目录另可运行 `npm test`（覆盖 `name.test.cjs`、`agy-accounts.test.cjs`、`updater.test.cjs` 与 `quota-windows.test.cjs`，在 Linux/macOS/Windows 下均以隔离 `HOME`/`USERPROFILE`/`APPDATA` 执行）。
 - 验证公网 HTTPS、`deploy/verify.js`、服务自启、证书重载与一次实际备份。使用隔离目录做合成数据测试，不把测试记录混入真实用户。
 - 使用 Cloudflare 推送时，另运行 `python3 tests/cf-push.test.py`，验证公开快照、资源增量发布和失败时保留状态；公网确认 `X-Hub-Source`、缓存命中、304 和真实客户端上传，不能只检查推送脚本退出码。
 - 客户端先 `npm run preview`，再按客户端参考启用后台服务；确认服务运行和自启动、对应用户设备出现、设备 ID 未重复、日志含成功上传记录。除用户明确要求外，不以仅生成配置、一次上传或前台运行作为安装完成。

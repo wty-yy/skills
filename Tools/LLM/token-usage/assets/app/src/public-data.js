@@ -8,7 +8,12 @@ const PERIODS = ['today', 'month', 'allTime'];
 const COUNTERS = ['totalTokens', 'costUsd', 'cacheReadTokens', 'cacheWriteTokens', 'outputTokens', 'unclassifiedTokens', 'unpricedTokens'];
 const MAPS = ['clients', 'clientCosts', 'models', 'modelCosts', 'modelCacheReads', 'modelCacheWrites', 'modelOutputs', 'modelUnclassifiedTokens'];
 const ACCOUNT_KEY_RE = /^agy_[0-9a-f]{12}$/;
+const QUOTA_ACCOUNT_KEY_RE = /^(?:agy|codex)_[0-9a-f]{12}$/;
 const STORED_ACCOUNT_KEY_RE = /^(?:agy_[0-9a-f]{12}|unattributed)$/;
+const QUOTA_PROVIDERS = new Set(['antigravity', 'codex']);
+const QUOTA_WINDOW_KINDS = new Set(['5h', '7d']);
+const QUOTA_SOURCES = new Set(['oauth', 'rpc', 'cli', 'log429', 'codex_jsonl']);
+const QUOTA_POOL_RE = /^[a-z0-9_-]{1,32}$/;
 const GROUP_ID_RE = /^[a-z0-9-]{1,40}$/;
 const DATE_RE = /^\d{4}-\d{2}-\d{2}$/;
 const MONTH_RE = /^\d{4}-\d{2}$/;
@@ -356,6 +361,12 @@ function projectPublicStats(snapshot, schemaVersion = 1) {
     };
   }
 
+  const hasQuotaWindows = Boolean(
+    snapshot.quotaWindows
+    && Array.isArray(snapshot.quotaWindows.series)
+    && snapshot.quotaWindows.series.length > 0
+  );
+
   if (v2) {
     return {
       schemaVersion: 2,
@@ -364,7 +375,8 @@ function projectPublicStats(snapshot, schemaVersion = 1) {
       users,
       accounts: snapshot.accounts,
       groups: snapshot.groups,
-      history
+      history,
+      ...(hasQuotaWindows ? { quotaWindows: snapshot.quotaWindows } : {})
     };
   }
   return {
@@ -374,7 +386,258 @@ function projectPublicStats(snapshot, schemaVersion = 1) {
     accounts: snapshot.accounts,
     groups: snapshot.groups,
     periods: projectPeriodsMap(snapshot.periods),
-    history
+    history,
+    ...(hasQuotaWindows ? { quotaWindows: snapshot.quotaWindows } : {})
+  };
+}
+
+function thinQuotaPoints(pts, maxPts) {
+  if (!Array.isArray(pts) || pts.length <= maxPts) {
+    return Array.isArray(pts) ? pts.slice() : [];
+  }
+  if (maxPts <= 0) return [];
+  if (maxPts === 1) return [pts[pts.length - 1]];
+  const out = new Array(maxPts);
+  const lastIdx = pts.length - 1;
+  const denom = maxPts - 1;
+  for (let i = 0; i < maxPts; i++) {
+    out[i] = pts[Math.round((i * lastIdx) / denom)];
+  }
+  return out;
+}
+
+function mergeQuotaPoints(existingPts, incomingPts, maxPts, windowMin, incomingShiftMin = 0, existingShiftMin = 0) {
+  const maxDt = Math.max(0, Math.round(number(windowMin))) + 15;
+  const byDt = new Map();
+  const addPoint = (pt, shiftMin) => {
+    if (!Array.isArray(pt) || pt.length !== 2) return;
+    const rawDt = pt[0];
+    const rawUsed = pt[1];
+    if (typeof rawDt !== 'number' || !Number.isFinite(rawDt)) return;
+    if (typeof rawUsed !== 'number' || !Number.isFinite(rawUsed)) return;
+    const dt = Math.max(0, Math.min(maxDt, Math.round(rawDt + shiftMin)));
+    const used = Math.max(0, Math.min(1000, Math.round(rawUsed)));
+    const prev = byDt.get(dt);
+    if (prev === undefined || used > prev) byDt.set(dt, used);
+  };
+  if (Array.isArray(existingPts)) {
+    for (const pt of existingPts) addPoint(pt, existingShiftMin);
+  }
+  if (Array.isArray(incomingPts)) {
+    for (const pt of incomingPts) addPoint(pt, incomingShiftMin);
+  }
+  if (byDt.size === 0) return [];
+
+  const sortedDts = [...byDt.keys()].sort((a, b) => a - b);
+  const mono = new Array(sortedDts.length);
+  let runMax = 0;
+  for (let i = 0; i < sortedDts.length; i++) {
+    const dt = sortedDts[i];
+    const u = byDt.get(dt);
+    if (u > runMax) runMax = u;
+    mono[i] = [dt, runMax];
+  }
+
+  const pruned = [];
+  for (let i = 0; i < mono.length; i++) {
+    if (i === 0 || i === mono.length - 1) {
+      pruned.push(mono[i]);
+      continue;
+    }
+    if (mono[i - 1][1] === mono[i][1] && mono[i][1] === mono[i + 1][1]) continue;
+    pruned.push(mono[i]);
+  }
+  return thinQuotaPoints(pruned, maxPts);
+}
+
+function buildPublicQuotaWindows(rows, groupsConfig = {}, privateMeta = {}, validUserIds = null, publicAccounts = []) {
+  if (!Array.isArray(rows) || rows.length === 0) return null;
+
+  const configured = (groupsConfig && typeof groupsConfig.accounts === 'object' && groupsConfig.accounts) || {};
+  const validUsers = validUserIds instanceof Set
+    ? validUserIds
+    : Array.isArray(validUserIds)
+      ? new Set(validUserIds)
+      : null;
+  const existingAliasMap = new Map(
+    (Array.isArray(publicAccounts) ? publicAccounts : [])
+      .filter((a) => a && typeof a.id === 'string' && typeof a.alias === 'string' && a.alias)
+      .map((a) => [a.id, a.alias])
+  );
+
+  const seriesMap = new Map();
+  for (const row of rows) {
+    if (!row || !QUOTA_PROVIDERS.has(row.provider) || !QUOTA_ACCOUNT_KEY_RE.test(row.accountKey || '')) continue;
+    if (!QUOTA_POOL_RE.test(row.pool || '') || !QUOTA_WINDOW_KINDS.has(row.windowKind)) continue;
+    const key = `${row.provider}\u0000${row.accountKey}\u0000${row.pool}\u0000${row.windowKind}`;
+    let bucket = seriesMap.get(key);
+    if (!bucket) {
+      bucket = {
+        provider: row.provider,
+        accountKey: row.accountKey,
+        pool: row.pool,
+        windowKind: row.windowKind,
+        rows: []
+      };
+      seriesMap.set(key, bucket);
+    }
+    bucket.rows.push(row);
+  }
+
+  if (seriesMap.size === 0) return null;
+
+  const accountInfo = new Map();
+  const seriesKeys = [...seriesMap.keys()].sort((a, b) => (a < b ? -1 : a > b ? 1 : 0));
+  const series = [];
+
+  for (const key of seriesKeys) {
+    const bucket = seriesMap.get(key);
+    bucket.rows.sort((a, b) => (a.resetSec - b.resetSec) || (a.startSec - b.startSec));
+    const retained = bucket.windowKind === '5h' ? bucket.rows.slice(-24) : bucket.rows;
+    if (retained.length === 0) continue;
+
+    const maxPts = bucket.windowKind === '5h' ? 16 : 32;
+    let latestLabel = '';
+    let latestPlan = '';
+    let latestWm = bucket.windowKind === '5h' ? 300 : 10080;
+
+    const windows = retained.map((row) => {
+      const lb = cleanLabel(row.poolLabel, 48);
+      if (lb) latestLabel = lb;
+      const pl = cleanLabel(row.plan, 48);
+      if (pl) latestPlan = pl;
+      if (typeof row.windowMin === 'number' && Number.isInteger(row.windowMin) && row.windowMin > 0) {
+        latestWm = row.windowMin;
+      }
+
+      const thinned = thinQuotaPoints(row.pts, maxPts);
+      const flatPts = new Array(thinned.length * 2);
+      for (let i = 0; i < thinned.length; i++) {
+        flatPts[i * 2] = Math.round(number(thinned[i][0]));
+        flatPts[i * 2 + 1] = Math.min(1000, Math.round(number(thinned[i][1])));
+      }
+      const lastPtUsed = thinned.length > 0 ? flatPts[flatPts.length - 1] : 0;
+      const peakUsed = Math.min(1000, Math.max(Math.round(number(row.maxUsedTenths)), lastPtUsed));
+
+      const byUser = Object.create(null);
+      if (row.devices && typeof row.devices === 'object') {
+        for (const dev of Object.values(row.devices)) {
+          const uid = typeof dev?.u === 'string' ? dev.u : '';
+          if (!uid) continue;
+          if (validUsers && !validUsers.has(uid)) continue;
+          let acc = byUser[uid];
+          if (!acc) {
+            acc = { tokens: 0, cost: 0 };
+            byUser[uid] = acc;
+          }
+          acc.tokens += number(dev?.t);
+          acc.cost += number(dev?.c);
+        }
+      }
+
+      const m = {};
+      let totalTokens = 0;
+      let totalCost = 0;
+      for (const uid of Object.keys(byUser).sort()) {
+        const ut = Math.round(byUser[uid].tokens);
+        const uc = roundCost(byUser[uid].cost);
+        if (ut > 0 || uc > 0) {
+          m[uid] = [ut, uc];
+          totalTokens += ut;
+          totalCost += byUser[uid].cost;
+        }
+      }
+
+      return {
+        s: row.startSec,
+        r: row.resetSec,
+        u: peakUsed,
+        o: row.lastObservedSec || 0,
+        src: QUOTA_SOURCES.has(row.source) ? row.source : 'oauth',
+        p: flatPts,
+        t: totalTokens,
+        c: roundCost(totalCost),
+        m
+      };
+    });
+
+    const resolvedPlan = latestPlan || cleanLabel(privateMeta?.[bucket.accountKey]?.plan, 48);
+    const latestObs = windows.reduce((best, item) => Math.max(best, item.o || 0), 0);
+    series.push({
+      pr: bucket.provider,
+      a: bucket.accountKey,
+      pl: bucket.pool,
+      lb: latestLabel || bucket.pool,
+      k: bucket.windowKind,
+      wm: latestWm,
+      plan: resolvedPlan,
+      w: windows
+    });
+
+    const prevAcct = accountInfo.get(bucket.accountKey);
+    if (!prevAcct) {
+      accountInfo.set(bucket.accountKey, {
+        id: bucket.accountKey,
+        provider: bucket.provider,
+        plan: resolvedPlan,
+        obs: latestObs
+      });
+    } else if (resolvedPlan && (!prevAcct.plan || latestObs >= prevAcct.obs)) {
+      prevAcct.plan = resolvedPlan;
+      prevAcct.obs = latestObs;
+    }
+  }
+
+  if (series.length === 0) return null;
+
+  const sortedAccountIds = [...accountInfo.keys()].sort((a, b) => {
+    const fa = privateMeta?.[a]?.firstSeen || '';
+    const fb = privateMeta?.[b]?.firstSeen || '';
+    if (fa && fb && fa !== fb) return fa.localeCompare(fb);
+    if (fa && !fb) return -1;
+    if (!fa && fb) return 1;
+    return a.localeCompare(b);
+  });
+
+  const usedAliases = new Set();
+  for (const id of sortedAccountIds) {
+    const rawAlias = typeof configured[id] === 'string' ? configured[id] : configured[id]?.alias;
+    const configuredAlias = cleanLabel(rawAlias, 60);
+    const known = configuredAlias || existingAliasMap.get(id) || '';
+    if (known) usedAliases.add(known);
+  }
+
+  let agyAutoIndex = 1;
+  let codexAutoIndex = 1;
+  const accounts = sortedAccountIds.map((id) => {
+    const info = accountInfo.get(id);
+    const rawAlias = typeof configured[id] === 'string' ? configured[id] : configured[id]?.alias;
+    const configuredAlias = cleanLabel(rawAlias, 60);
+    let alias = configuredAlias || existingAliasMap.get(id) || '';
+    if (!alias) {
+      if (info.provider === 'codex') {
+        do {
+          alias = `Codex 账号 #${codexAutoIndex++}`;
+        } while (usedAliases.has(alias));
+      } else {
+        do {
+          alias = `AGY 账号 #${agyAutoIndex++}`;
+        } while (usedAliases.has(alias));
+      }
+      usedAliases.add(alias);
+    }
+    return {
+      id,
+      alias,
+      provider: info.provider,
+      plan: info.plan || ''
+    };
+  });
+
+  return {
+    v: 1,
+    accounts,
+    series
   };
 }
 
@@ -724,8 +987,14 @@ function buildMonthlyShareSnapshot(snapshot, options = {}) {
 
 module.exports = {
   ACCOUNT_KEY_RE,
+  QUOTA_ACCOUNT_KEY_RE,
   STORED_ACCOUNT_KEY_RE,
+  QUOTA_PROVIDERS,
+  QUOTA_WINDOW_KINDS,
+  QUOTA_SOURCES,
+  QUOTA_POOL_RE,
   number,
+  roundCost,
   cleanLabel,
   publicPeriod,
   publicUser,
@@ -734,6 +1003,9 @@ module.exports = {
   combinePeriods,
   historyRow,
   accountHistoryRow,
+  thinQuotaPoints,
+  mergeQuotaPoints,
+  buildPublicQuotaWindows,
   projectPublicStats,
   buildPublicAccounts,
   normalizeGroupsConfig,

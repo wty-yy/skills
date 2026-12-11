@@ -20,8 +20,23 @@ function cleanTokenMonitorEnv(extra = {}) {
   return { ...env, ...extra };
 }
 
+function isolatedHomeEnv(home, extra = {}) {
+  return cleanTokenMonitorEnv({
+    HOME: home,
+    USERPROFILE: home,
+    APPDATA: path.join(home, 'AppData', 'Roaming'),
+    LOCALAPPDATA: path.join(home, 'AppData', 'Local'),
+    XDG_CONFIG_HOME: path.join(home, '.config'),
+    CODEX_HOME: path.join(home, '.codex'),
+    GEMINI_CLI_HOME: path.join(home, '.gemini'),
+    ...extra
+  });
+}
+
 test('the preload adds the configured display name only to usage uploads', () => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'token-name-test-'));
+  const home = path.join(root, 'home');
+  fs.mkdirSync(home, { recursive: true });
   const name = 'yy 的电脑 #1 "测试"';
   fs.copyFileSync(path.join(__dirname, 'run.cjs'), path.join(root, 'run.cjs'));
   fs.writeFileSync(path.join(root, '.env'), 'TOKEN_MONITOR_DEVICE_NAME=' + JSON.stringify(name) + '\n', { mode: 0o600 });
@@ -44,7 +59,7 @@ test('the preload adds the configured display name only to usage uploads', () =>
       }catch(e){console.error(e);process.exitCode=1;}finally{server.close();}
     });`;
   const result = spawnSync(process.execPath, ['--require', path.join(root, 'run.cjs'), '-e', script], {
-    env: cleanTokenMonitorEnv(),
+    env: isolatedHomeEnv(home),
     encoding: 'utf8', timeout: 10000
   });
   assert.equal(result.status, 0, result.stderr);
@@ -54,6 +69,8 @@ test('the preload adds the configured display name only to usage uploads', () =>
 
 test('the preload forces initial cursor cache read before revision 1', (t) => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'token-cursor-guard-'));
+  const home = path.join(root, 'home');
+  fs.mkdirSync(home, { recursive: true });
   t.after(() => fs.rmSync(root, { recursive: true, force: true }));
   fs.copyFileSync(path.join(__dirname, 'run.cjs'), path.join(root, 'run.cjs'));
   const mockPkg = path.join(root, 'node_modules/token-monitor');
@@ -89,7 +106,7 @@ test('the preload forces initial cursor cache read before revision 1', (t) => {
   `;
   const result = spawnSync(process.execPath, ['--require', path.join(root, 'run.cjs'), '-e', script], {
     cwd: root,
-    env: cleanTokenMonitorEnv(),
+    env: isolatedHomeEnv(home),
     encoding: 'utf8', timeout: 10000
   });
   assert.equal(result.status, 0, result.stderr);
@@ -98,6 +115,8 @@ test('the preload forces initial cursor cache read before revision 1', (t) => {
 
 test('run.cjs sets safe headless env defaults, preserves explicit overrides, and guards malformed display names', (t) => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'token-defaults-test-'));
+  const home = path.join(root, 'home');
+  fs.mkdirSync(home, { recursive: true });
   t.after(() => fs.rmSync(root, { recursive: true, force: true }));
   fs.copyFileSync(path.join(__dirname, 'run.cjs'), path.join(root, 'run.cjs'));
   fs.writeFileSync(path.join(root, '.env'), [
@@ -117,7 +136,7 @@ test('run.cjs sets safe headless env defaults, preserves explicit overrides, and
     console.log('defaults verified');
   `;
   const result = spawnSync(process.execPath, ['--require', path.join(root, 'run.cjs'), '-e', script], {
-    env: cleanTokenMonitorEnv(),
+    env: isolatedHomeEnv(home),
     encoding: 'utf8', timeout: 10000
   });
   assert.equal(result.status, 0, result.stderr);
@@ -126,6 +145,8 @@ test('run.cjs sets safe headless env defaults, preserves explicit overrides, and
 
 test('single-process run.cjs chdirs to token-monitor root and routes ensureVendoredTokscale logs to stderr only', (t) => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'token-single-proc-'));
+  const home = path.join(root, 'home');
+  fs.mkdirSync(home, { recursive: true });
   t.after(() => fs.rmSync(root, { recursive: true, force: true }));
   fs.copyFileSync(path.join(__dirname, 'run.cjs'), path.join(root, 'run.cjs'));
   const mockPkg = path.join(root, 'node_modules/token-monitor');
@@ -146,7 +167,7 @@ test('single-process run.cjs chdirs to token-monitor root and routes ensureVendo
 
   const result = spawnSync(process.execPath, [path.join(root, 'run.cjs'), '--once', '--dry-run'], {
     cwd: root,
-    env: cleanTokenMonitorEnv(),
+    env: isolatedHomeEnv(home),
     encoding: 'utf8', timeout: 10000
   });
   assert.equal(result.status, 0, result.stderr);
@@ -315,7 +336,7 @@ test('runtime patches silence cursor storm, stat-check pricing catalog, disable 
 
   const result = spawnSync(process.execPath, ['--require', path.join(root, 'run.cjs'), '-e', script], {
     cwd: root,
-    env: cleanTokenMonitorEnv({ HOME: emptyHome, XDG_CONFIG_HOME: path.join(emptyHome, '.config') }),
+    env: isolatedHomeEnv(emptyHome),
     encoding: 'utf8', timeout: 10000
   });
   assert.equal(result.status, 0, result.stderr);
@@ -556,9 +577,210 @@ test('fetch interceptor preserves AGY costs on delta via latestHistoryDaily, con
 
   const result = spawnSync(process.execPath, ['--require', path.join(root, 'run.cjs'), '-e', script], {
     cwd: root,
-    env: cleanTokenMonitorEnv({ HOME: home, TZ: 'Asia/Shanghai' }),
+    env: isolatedHomeEnv(home, { TZ: 'Asia/Shanghai' }),
     encoding: 'utf8', timeout: 15000
   });
   assert.equal(result.status, 0, result.stderr);
   assert.match(result.stdout, /wire protocol verified/);
+});
+
+test('fetch interceptor attaches quotaWindows on /api/ingest and capability-gated /api/ingest/delta while preserving idle heartbeats', (t) => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'token-quota-wire-test-'));
+  const home = path.join(root, 'home');
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+
+  fs.copyFileSync(path.join(__dirname, 'run.cjs'), path.join(root, 'run.cjs'));
+  fs.copyFileSync(path.join(__dirname, 'agy-accounts.cjs'), path.join(root, 'agy-accounts.cjs'));
+  fs.copyFileSync(path.join(__dirname, 'quota-windows.cjs'), path.join(root, 'quota-windows.cjs'));
+
+  const mockPkg = path.join(root, 'node_modules/token-monitor');
+  fs.mkdirSync(path.join(mockPkg, 'src/shared'), { recursive: true });
+  fs.writeFileSync(path.join(mockPkg, 'package.json'), '{"name":"token-monitor","version":"0.0.0"}\n');
+  fs.writeFileSync(path.join(mockPkg, 'src/shared/syncPayload.js'), `
+    module.exports = {
+      createSyncPayloadUploader() {
+        return async (fetchFn, url, options) => {
+          const response = await fetchFn(url, {
+            method: 'POST',
+            headers: { 'content-type': 'application/json', ...(options.headers || {}) },
+            body: JSON.stringify(options.wireBody)
+          });
+          return { response };
+        };
+      }
+    };
+  `);
+
+  // Seed Codex session under isolated home
+  const nowSec = Math.floor(Date.now() / 1000);
+  const resetSec = nowSec + 3 * 86400;
+  const ev1Iso = new Date((nowSec - 600) * 1000).toISOString();
+  const ev2Iso = new Date((nowSec - 60) * 1000).toISOString();
+  const codexSessDir = path.join(home, '.codex', 'sessions', '2026', '12');
+  fs.mkdirSync(codexSessDir, { recursive: true });
+  const codexFile = path.join(codexSessDir, 'rollout-wire.jsonl');
+  fs.writeFileSync(codexFile, [
+    JSON.stringify({ type: 'session_meta', timestamp: ev1Iso, payload: { creator_account_id: '11111111-2222-3333-4444-555555555555' } }),
+    JSON.stringify({
+      type: 'event_msg',
+      timestamp: ev1Iso,
+      payload: {
+        type: 'token_count',
+        info: {
+          total_token_usage: { input_tokens: 10000, cached_input_tokens: 5000, output_tokens: 500, total_tokens: 10500 },
+          last_token_usage: { input_tokens: 10000, cached_input_tokens: 5000, output_tokens: 500, total_tokens: 10500 }
+        },
+        rate_limits: {
+          limit_id: 'codex',
+          limit_name: null,
+          primary: { used_percent: 25, window_minutes: 10080, resets_at: resetSec },
+          secondary: null,
+          plan_type: 'pro'
+        }
+      }
+    })
+  ].join('\n') + '\n');
+
+  const script = `
+    const fs = require('node:fs');
+    const http = require('node:http');
+    const zlib = require('node:zlib');
+    const assert = require('node:assert/strict');
+    const { createSyncPayloadUploader } = require('token-monitor/src/shared/syncPayload');
+
+    const received = [];
+    let advertiseQuotaCap = 1;
+    let force409Once = false;
+    const server = http.createServer((req, res) => {
+      const chunks = [];
+      req.on('data', (c) => chunks.push(c));
+      req.on('end', () => {
+        const rawBuf = Buffer.concat(chunks);
+        const enc = req.headers['content-encoding'] || '';
+        const jsonBuf = enc === 'gzip' ? zlib.gunzipSync(rawBuf) : rawBuf;
+        const body = JSON.parse(jsonBuf.toString('utf8'));
+        received.push({ url: req.url, body });
+        if (force409Once) {
+          force409Once = false;
+          res.writeHead(409, { 'content-type': 'application/json' });
+          return res.end(JSON.stringify({ error: 'upload_baseline_mismatch' }));
+        }
+        res.writeHead(200, { 'content-type': 'application/json' });
+        res.end(JSON.stringify({
+          ok: true,
+          deviceId: body.deviceId || 'dev-q',
+          upload: { version: 1, revision: 'rev-1' },
+          capabilities: { gzip: 1, heartbeat: 1, agyDelta: 1, quotaWindows: advertiseQuotaCap }
+        }));
+      });
+    });
+
+    server.listen(0, '127.0.0.1', async () => {
+      const base = 'http://127.0.0.1:' + server.address().port;
+      try {
+        const upload = createSyncPayloadUploader();
+        const today = new Date().toISOString().slice(0, 10);
+        const daily1 = [{ date: today, tokens: 10500, cost: 1.5, perClient: { codex: { tokens: 10500, cost: 1.5 } } }];
+
+        // 1. Initial /api/ingest attaches quotaWindows immediately (important for --once!)
+        const r1 = await upload(fetch, base + '/api/ingest', {
+          summary: { deviceId: 'dev-q', history: { daily: daily1 } },
+          wireBody: { deviceId: 'dev-q', history: { daily: daily1 } }
+        });
+        assert.equal(r1.response.status, 200);
+        assert.ok(received[0].body.quotaWindows, 'initial /api/ingest must attach quotaWindows');
+        assert.equal(received[0].body.quotaWindows.windows.length, 1);
+        assert.equal(received[0].body.quotaWindows.windows[0].pts[0][1], 250);
+        assert.equal(JSON.stringify(received[0].body.quotaWindows).includes('11111111-2222'), false);
+
+        // 2. Idle delta with unchanged Codex file -> zero quotaWindows, converted to /api/ingest/heartbeat!
+        const r2 = await upload(fetch, base + '/api/ingest/delta', {
+          summary: { deviceId: 'dev-q', history: { daily: daily1 } },
+          wireBody: { deviceId: 'dev-q', baseRevision: 'rev-1', patch: [{ op: 'replace', path: '/updatedAt', value: new Date().toISOString() }] }
+        });
+        assert.equal(r2.response.status, 200);
+        assert.equal(received[1].url, '/api/ingest/heartbeat', 'idle delta with unchanged quota window must convert to heartbeat');
+
+        // 3. Append new Codex turn -> /api/ingest/delta attaches updated quotaWindows!
+        fs.appendFileSync(${JSON.stringify(codexFile)}, JSON.stringify({
+          type: 'event_msg',
+          timestamp: ${JSON.stringify(ev2Iso)},
+          payload: {
+            type: 'token_count',
+            info: {
+              total_token_usage: { input_tokens: 20000, cached_input_tokens: 10000, output_tokens: 1000, total_tokens: 21000 },
+              last_token_usage: { input_tokens: 10000, cached_input_tokens: 5000, output_tokens: 500, total_tokens: 10500 }
+            },
+            rate_limits: {
+              limit_id: 'codex',
+              limit_name: null,
+              primary: { used_percent: 42, window_minutes: 10080, resets_at: ${resetSec} },
+              secondary: null,
+              plan_type: 'pro'
+            }
+          }
+        }) + '\\n');
+        const bumped = (Date.now() + 5000) / 1000;
+        fs.utimesSync(${JSON.stringify(codexFile)}, bumped, bumped);
+
+        const r3 = await upload(fetch, base + '/api/ingest/delta', {
+          summary: { deviceId: 'dev-q', history: { daily: daily1 } },
+          wireBody: { deviceId: 'dev-q', baseRevision: 'rev-1', patch: [{ op: 'replace', path: '/updatedAt', value: new Date().toISOString() }] }
+        });
+        assert.equal(r3.response.status, 200);
+        assert.equal(received[2].url, '/api/ingest/delta', 'changed quota window must send delta (not heartbeat)');
+        assert.ok(received[2].body.quotaWindows);
+        assert.equal(received[2].body.quotaWindows.windows[0].pts.at(-1)[1], 420);
+        assert.equal(received[2].body.quotaWindows.windows[0].tokens, 21000);
+
+        // 4. Next idle delta after ACK -> back to /api/ingest/heartbeat!
+        const r4 = await upload(fetch, base + '/api/ingest/delta', {
+          summary: { deviceId: 'dev-q', history: { daily: daily1 } },
+          wireBody: { deviceId: 'dev-q', baseRevision: 'rev-1', patch: [] }
+        });
+        assert.equal(r4.response.status, 200);
+        assert.equal(received[3].url, '/api/ingest/heartbeat');
+
+        // 5. 409 resets hubCaps.quotaWindows & ackedQuotaWindowHashes; recovery /api/ingest resends quotaWindows
+        force409Once = true;
+        const r5 = await upload(fetch, base + '/api/ingest/delta', {
+          summary: { deviceId: 'dev-q', history: { daily: daily1 } },
+          wireBody: { deviceId: 'dev-q', baseRevision: 'rev-1', patch: [] }
+        });
+        assert.equal(r5.response.status, 409);
+
+        // Delta while hubCaps.quotaWindows === 0 must NOT attach quotaWindows
+        advertiseQuotaCap = 0;
+        const r6 = await upload(fetch, base + '/api/ingest/delta', {
+          summary: { deviceId: 'dev-q', history: { daily: daily1 } },
+          wireBody: { deviceId: 'dev-q', baseRevision: 'rev-1', patch: [] }
+        });
+        assert.equal(r6.response.status, 200);
+        assert.equal(Object.hasOwn(received[5].body, 'quotaWindows'), false, 'delta without hubCaps.quotaWindows must omit quotaWindows');
+
+        // Full recovery /api/ingest resends quotaWindows
+        const r7 = await upload(fetch, base + '/api/ingest', {
+          summary: { deviceId: 'dev-q', history: { daily: daily1 } },
+          wireBody: { deviceId: 'dev-q', history: { daily: daily1 } }
+        });
+        assert.equal(r7.response.status, 200);
+        assert.ok(received[6].body.quotaWindows);
+
+        console.log('quota wire verified');
+      } catch (e) {
+        console.error(e);
+        process.exitCode = 1;
+      } finally {
+        server.close();
+      }
+    });
+  `;
+
+  const result = spawnSync(process.execPath, ['--require', path.join(root, 'run.cjs'), '-e', script], {
+    cwd: root,
+    env: isolatedHomeEnv(home, { TZ: 'Asia/Shanghai', TOKEN_MONITOR_QUOTA_LIVE_PROBES: '0' }),
+    encoding: 'utf8', timeout: 15000
+  });
+  assert.equal(result.status, 0, result.stderr);
+  assert.match(result.stdout, /quota wire verified/);
 });

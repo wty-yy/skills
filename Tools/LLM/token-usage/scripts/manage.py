@@ -22,6 +22,7 @@ SKILL = Path(__file__).resolve().parents[1]
 ASSETS = SKILL / 'assets'
 VERSIONS = json.loads((ASSETS / 'versions.json').read_text(encoding='utf-8'))
 CLIENT_FILE_RE = re.compile(r'^[a-z0-9][a-z0-9._-]*\.cjs$')
+QUOTA_ACCOUNT_ID_RE = re.compile(r'^(?:agy|codex)_[0-9a-f]{12}$')
 CLIENT_RELEASE_MAX_FILES = 16
 CLIENT_RELEASE_MAX_BYTES = 512 * 1024
 REQUIRED_CLIENT_FILES = ('run.cjs', 'agy-accounts.cjs')
@@ -40,7 +41,8 @@ def write(file, content, mode=0o644):
 def write_bytes(file, content, mode=0o644):
     file.parent.mkdir(parents=True, exist_ok=True)
     temp = file.with_name(file.name + '.' + secrets.token_hex(4) + '.tmp')
-    fd = os.open(temp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, mode)
+    flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, 'O_BINARY', 0)
+    fd = os.open(temp, flags, mode)
     with os.fdopen(fd, 'wb') as stream:
         stream.write(content)
     os.chmod(temp, mode)
@@ -73,7 +75,7 @@ def populate_client_release(root, commit=None):
             continue
         if not CLIENT_FILE_RE.fullmatch(entry.name):
             continue
-        raw_files[entry.name] = entry.read_bytes()
+        raw_files[entry.name] = entry.read_bytes().replace(b'\r\n', b'\n')
 
     sorted_names = sorted(raw_files.keys())
     if len(sorted_names) > CLIENT_RELEASE_MAX_FILES:
@@ -343,14 +345,14 @@ def client(args):
             'once': 'node run.cjs --once',
             'preview': 'node run.cjs --once --dry-run',
             'accounts': 'node run.cjs --accounts',
-            'test': 'node --test name.test.cjs agy-accounts.test.cjs updater.test.cjs'
+            'test': 'node --test name.test.cjs agy-accounts.test.cjs updater.test.cjs quota-windows.test.cjs'
         },
         'dependencies': {'token-monitor': f'git+https://github.com/{pin["repository"]}.git#{pin["commit"]}'},
         'overrides': {'tokscale': pin['binary_base']}
     }
     write(root / 'package.json', json.dumps(package, indent=2) + '\n')
     for file in (ASSETS / 'client').glob('*.cjs'):
-        shutil.copyfile(file, root / file.name)
+        write_bytes(root / file.name, file.read_bytes().replace(b'\r\n', b'\n'), 0o644)
     write(root / '.gitignore', '.env\nnode_modules/\nlogs/\nstate/\ntm-shared/\ntokscale-cfg/\n')
     environment_path = str(node.parent) + ':/usr/local/bin:/usr/bin:/bin'
     unit = unit_section('Unit', [('Description', f'Headless Token Usage collector ({name})'), ('After', 'network-online.target')])
@@ -427,7 +429,7 @@ def list_accounts(args):
     private_meta = json.loads(private_file.read_text(encoding='utf-8')) if private_file.exists() else {}
     all_keys = sorted(set(private_meta.keys()) | set((groups_cfg.get('accounts') or {}).keys()))
     if not all_keys:
-        print('No Antigravity accounts recorded on this server yet.')
+        print('No AGY/Codex accounts recorded on this server yet.')
         return
     for key in all_keys:
         meta = private_meta.get(key) or {}
@@ -440,8 +442,8 @@ def list_accounts(args):
 def account_alias(args):
     root = args.root.resolve()
     key = args.id.strip().lower()
-    if not re.fullmatch(r'agy_[0-9a-f]{12}', key):
-        raise ValueError('Account ID must match agy_<12 hex chars>')
+    if not QUOTA_ACCOUNT_ID_RE.fullmatch(key):
+        raise ValueError('Account ID must match agy_<12 hex chars> or codex_<12 hex chars>')
     alias = display_name(args.alias, '请输入脱敏账号别名（--alias）')
     groups_file, data = load_groups(root)
     data['accounts'][key] = {'alias': alias}
@@ -487,12 +489,12 @@ def main():
     node = commands.add_parser('node', help='Download and verify the pinned Linux Node.js runtime')
     node.add_argument('--root', type=Path, required=True)
     node.set_defaults(run=install_node)
-    la = commands.add_parser('list-accounts', help='List detected masked AGY account IDs and hints on the server')
+    la = commands.add_parser('list-accounts', help='List detected masked AGY/Codex account IDs and hints on the server')
     la.add_argument('--root', type=Path, required=True)
     la.set_defaults(run=list_accounts)
-    aa = commands.add_parser('account-alias', help='Assign a public masked alias to an AGY account ID')
+    aa = commands.add_parser('account-alias', help='Assign a public masked alias to an AGY or Codex account ID')
     aa.add_argument('--root', type=Path, required=True)
-    aa.add_argument('--id', required=True, help='Hashed AGY account ID (agy_xxxxxxxxxxxx)')
+    aa.add_argument('--id', required=True, help='Hashed account ID (agy_xxxxxxxxxxxx or codex_xxxxxxxxxxxx)')
     aa.add_argument('--alias', required=True, help='Public masked alias shown on the webpage')
     aa.set_defaults(run=account_alias)
     grp = commands.add_parser('group', help='Create, update or delete a family/user group in config/groups.json')

@@ -205,7 +205,7 @@ test('tracks Antigravity IDE state.vscdb account switches across time without mi
 });
 
 test('Lossless v2 cache round-trip, WAL stamp detection, and SQLite error non-poisoning', (t) => {
-  const home = fs.mkdtempSync(path.join(os.tmpdir(), 'agy-v2-test-'));
+  const home = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'agy-v2-test-')));
   const stateDir = path.join(home, 'agent-state');
   t.after(() => {
     agy.resetMemoryCaches(stateDir);
@@ -439,4 +439,54 @@ test('deduplicates --isolated TOKSCALE_CONFIG_DIR IDE sessions and avoids no-op 
   agy.sampleAuthSources({ homeDir: home, stateDir, env: {}, platform: 'linux', nowMs: t0 + 120_000 });
   const tl = JSON.parse(fs.readFileSync(timelineFile, 'utf8'));
   assert.equal(tl.events.length, 2);
+});
+
+test('getCachedGenerations returns read-only attributed generations with time filtering and zero disk mutations', (t) => {
+  const home = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'agy-gens-test-')));
+  const stateDir = path.join(home, 'agent-state');
+  t.after(() => {
+    agy.resetMemoryCaches(stateDir);
+    fs.rmSync(home, { recursive: true, force: true });
+  });
+
+  const email = 'gen.helper@gmail.com';
+  const key = agy.accountKeyForEmail(email);
+  const convId = 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa';
+  const logDir = path.join(home, '.gemini', 'antigravity-cli', 'log');
+  fs.mkdirSync(logDir, { recursive: true });
+  fs.writeFileSync(path.join(logDir, 'cli-20261210_100000.log'), [
+    `I1210 10:00:00.000 1 a.go:1] applyAuthResult: email=${email}`,
+    `I1210 10:00:01.000 1 a.go:2] Resuming conversation ${convId}`
+  ].join('\n'));
+
+  const t1 = Math.floor(new Date(2026, 11, 10, 10, 1, 0).getTime() / 1000);
+  const t2 = t1 + 3600;
+  const convDir = path.join(home, '.gemini', 'antigravity-cli', 'conversations');
+  createConvDb(path.join(convDir, `${convId}.db`), [[1, t1], [2, t2]], [
+    { stepIndex: 1, responseId: 'g-r1', modelId: 'gemini-4-neon', input: 1000, output: 200, cacheRead: 800, cacheWrite: 0 },
+    { stepIndex: 2, responseId: 'g-r2', modelId: 'claude-sonnet-5-5-medium', input: 2000, output: 500, cacheRead: 500, cacheWrite: 100 }
+  ]);
+
+  // Empty stateDir with no cache file returns [] without creating any files
+  assert.deepEqual(agy.getCachedGenerations({ stateDir }), []);
+  assert.equal(fs.existsSync(stateDir), false);
+
+  // Populate cache via scanAgyAccounts, then read from hot memory & cold disk
+  agy.scanAgyAccounts({ homeDir: home, stateDir, env: {}, platform: 'linux', timeZone: 'Asia/Shanghai' });
+  const allGens = agy.getCachedGenerations({ stateDir });
+  assert.equal(allGens.length, 2);
+  assert.equal(allGens[0].accountKey, key);
+  assert.equal(allGens[0].tokens, 2000);
+  assert.equal(allGens[1].model, 'claude-sonnet-5-5-medium');
+  assert.equal(allGens[1].tokens, 3100);
+
+  // Time-range filtering
+  const filtered = agy.getCachedGenerations({ stateDir, minTsSec: t2 - 10, maxTsSec: t2 + 10 });
+  assert.equal(filtered.length, 1);
+  assert.equal(filtered[0].model, 'claude-sonnet-5-5-medium');
+
+  // Works cleanly after resetting memory cache (reads v2 cache from disk read-only)
+  agy.resetMemoryCaches(stateDir);
+  const reloaded = agy.getCachedGenerations({ stateDir });
+  assert.equal(reloaded.length, 2);
 });

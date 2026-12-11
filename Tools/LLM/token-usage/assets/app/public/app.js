@@ -166,7 +166,62 @@ const ZH = {
   "Custom members monthly stats": "自定义成员月度统计",
   "All members monthly stats": "全部成员月度统计",
   "member": "位成员",
-  "members": "位成员"
+  "members": "位成员",
+  "Quota": "配额窗口",
+  "Quota windows": "官方配额重置窗口",
+  "Official 5h / 7d provider quota curves across accounts and reset intervals.": "按官方 5h / 7d 重置周期查看各账号配额消耗曲线与成员分摊。",
+  "View 5h/7d quota →": "查看 5h/7d 配额窗口 →",
+  "Antigravity": "Antigravity",
+  "Codex": "Codex",
+  "Window period": "周期",
+  "Pool": "配额池",
+  "Account": "账号",
+  "Current used": "当前窗口已用",
+  "Peak used": "窗口峰值已用",
+  "Live": "进行中",
+  "Reset": "已重置",
+  "Reset countdown": "重置倒计时",
+  "Reset window": "重置周期",
+  "Left": "剩余",
+  "Burn pace (TTE)": "预计耗尽",
+  "Window status": "周期状态",
+  "On pace · Safe": "按当前速率安全",
+  "Exhausted": "已打满",
+  "Hit 100% limit": "已打满",
+  "Under limit": "未打满",
+  "Awaiting 2nd sample": "待更多采样",
+  "Window usage": "本周期用量",
+  "No attributed tokens": "暂无归属用量",
+  "Official reset intervals": "官方重置周期",
+  "Quota curve": "配额消耗曲线",
+  "Used %": "已用曲线",
+  "Even pace": "匀速参考线",
+  "TTE projection": "预计趋势",
+  "429 exhaustion anchor": "429 耗尽锚点",
+  "Remaining": "剩余",
+  "Used": "已用",
+  "Elapsed": "已过时长",
+  "Burn rate": "阶段速率",
+  "Observed": "采样于",
+  "Member breakdown (this window)": "本周期成员分摊",
+  "Window history": "历史重置窗口",
+  "Window [Start → Reset]": "周期 [开始 → 重置]",
+  "Peak used %": "峰值已用 %",
+  "Source": "数据来源",
+  "No quota windows available.": "暂无配额窗口数据。",
+  "Only 7d windows available for this account": "该账号仅上报 7d 配额窗口",
+  "Only 5h windows available for this account": "该账号仅上报 5h 配额窗口",
+  "Current user": "当前用户",
+  "windows": "个窗口",
+  "window": "个窗口",
+  "OAuth": "OAuth",
+  "RPC": "RPC",
+  "CLI": "CLI",
+  "429 Log": "429 日志",
+  "Codex JSONL": "Codex 日志",
+  "Last window peak (reset)": "上周期峰值（已重置）",
+  "Current live window": "当前进行中窗口",
+  "429 rate-limit anchor": "429 限流耗尽锚点"
 };
 const t = (value) => state.lang === 'zh' ? ZH[value] || value : value;
 
@@ -253,6 +308,16 @@ let shareChartMoveRaf = 0;
 let pendingShareChartMoveX = null;
 let shareTipShowRaf = 0;
 let lastShareTipX = 0;
+let lastQuotaTabVisible = false;
+let lastQuotaChartKey = '';
+let lastQuotaStripKey = '';
+let quotaChartRectCache = null;
+let lastQuotaChartRenderWidth = 0;
+let lastQuotaHoveredIndex = -1;
+let quotaChartMoveRaf = 0;
+let pendingQuotaChartMoveX = null;
+let quotaTipShowRaf = 0;
+let lastQuotaTipX = 0;
 let resizeRaf = 0;
 let lastStatsEtag = '';
 let lastRefreshAt = 0;
@@ -260,7 +325,7 @@ let lastUploadEtag = '';
 let lastProviderSelectKey = '';
 let lastDeviceSelectKey = '';
 let lastHeatYearKey = '';
-const dirtyViews = { usage: true, models: true, share: true };
+const dirtyViews = { usage: true, models: true, share: true, quota: true };
 const dirtyUsage = { heat: true, day: true, chart: true, details: true };
 
 function animateNumber(id, target, format, { key = '', duration = 380 } = {}) {
@@ -438,7 +503,7 @@ function triggerViewReveal(el) {
 }
 const PREFS_KEY = 'token-usage-ui-prefs-v1';
 const MAX_HIDDEN_SERIES_KEYS = 24;
-const VALID_TABS = ['usage', 'models', 'share'];
+const VALID_TABS = ['usage', 'models', 'share', 'quota'];
 const VALID_PERIODS = ['lifetime', '30d', '7d', 'month', 'last-month'];
 const VALID_HEAT_VIEWS = ['2d', '3d'];
 const VALID_METRICS = ['tokens', 'cost'];
@@ -446,6 +511,8 @@ const VALID_CHART_GROUPS = ['model', 'device', 'client', 'account'];
 const VALID_MODEL_SORTS = ['model', 'tokens', 'cost', 'cache', 'share'];
 const VALID_MODEL_ORDERS = ['asc', 'desc'];
 const VALID_CURVE_MODES = ['daily', 'cumulative'];
+const VALID_QUOTA_PROVIDERS = ['all', 'antigravity', 'codex'];
+const VALID_QUOTA_KINDS = ['5h', '7d'];
 
 function loadPrefs() {
   try {
@@ -494,6 +561,14 @@ const hasQueryClients = Boolean(rawQueryClients);
 const initialShareUsers = (query.get('users') || '').split(',').map((s) => s.trim()).filter(Boolean);
 const hasQueryUsers = initialShareUsers.length > 0;
 const hasSavedShareClient = Boolean(prefs && typeof prefs.shareClient === 'string' && prefs.shareClient);
+const rawQueryQProv = (query.get('qprov') || '').trim().toLowerCase();
+const hasQueryQProv = VALID_QUOTA_PROVIDERS.includes(rawQueryQProv);
+const rawQueryQKind = (query.get('qkind') || '').trim().toLowerCase();
+const hasQueryQKind = VALID_QUOTA_KINDS.includes(rawQueryQKind);
+const rawQueryQAcct = (query.get('qacct') || '').trim();
+const hasQueryQAcct = Boolean(rawQueryQAcct);
+const rawQueryQPool = (query.get('qpool') || '').trim();
+const hasQueryQPool = Boolean(rawQueryQPool);
 
 let initialUser = hasQueryUser
   ? rawQueryUser
@@ -544,6 +619,20 @@ const initialShareCurveMode = VALID_CURVE_MODES.includes(prefs?.shareCurveMode) 
 const initialShareHiddenUsers = Array.isArray(prefs?.shareHiddenUsers)
   ? new Set(prefs.shareHiddenUsers.filter((s) => typeof s === 'string' && s))
   : new Set();
+const initialQuotaProvider = hasQueryQProv
+  ? rawQueryQProv
+  : hasQueryQAcct
+    ? 'all'
+    : (VALID_QUOTA_PROVIDERS.includes(prefs?.quotaProvider) ? prefs.quotaProvider : 'all');
+const initialQuotaKind = hasQueryQKind
+  ? rawQueryQKind
+  : (VALID_QUOTA_KINDS.includes(prefs?.quotaKind) ? prefs.quotaKind : '5h');
+const initialQuotaAccount = hasQueryQAcct
+  ? rawQueryQAcct
+  : (typeof prefs?.quotaAccount === 'string' ? prefs.quotaAccount : '');
+const initialQuotaPool = hasQueryQPool
+  ? rawQueryQPool
+  : (typeof prefs?.quotaPool === 'string' ? prefs.quotaPool : '');
 
 const state = {
   lang: language,
@@ -588,7 +677,19 @@ const state = {
   shareChartVisibleSet: new Set(),
   shareChartOrder: [],
   shareChartPlot: { left: 50, width: 1 },
-  shareChartVbWidth: 700
+  shareChartVbWidth: 700,
+  quotaProvider: initialQuotaProvider,
+  quotaKind: initialQuotaKind,
+  quotaAccount: initialQuotaAccount,
+  quotaPool: initialQuotaPool,
+  quotaWindowKey: '',
+  quotaChartPoints: [],
+  quotaChartWindow: null,
+  quotaChartSeries: null,
+  quotaChartWindowMin: 300,
+  quotaChartPlot: { left: 44, width: 1, top: 18, bottom: 220 },
+  quotaChartVbWidth: 760,
+  quotaChartTone: 'ok'
 };
 lastTab = state.tab;
 lastUserForControls = state.user;
@@ -643,6 +744,10 @@ function savePrefs() {
     shareMetric: state.shareMetric,
     shareCurveMode: state.shareCurveMode,
     shareHiddenUsers: [...state.shareHiddenUsers],
+    quotaProvider: state.quotaProvider,
+    quotaKind: state.quotaKind,
+    quotaAccount: state.quotaAccount,
+    quotaPool: state.quotaPool,
     hiddenSeriesByKey: state.hiddenSeriesByKey
   };
   try {
@@ -653,10 +758,11 @@ function savePrefs() {
 function syncUrl() {
   const url = new URL(location.href);
   const isShareMode = state.tab === 'share' && state.user === 'all';
+  const isOverviewQuotaMode = state.tab === 'quota' && state.user === 'all';
   if (state.user === 'all') url.searchParams.delete('user');
   else url.searchParams.set('user', state.user);
 
-  if (state.device === 'all' || isShareMode) url.searchParams.delete('device');
+  if (state.device === 'all' || isShareMode || isOverviewQuotaMode) url.searchParams.delete('device');
   else url.searchParams.set('device', state.device);
 
   if (state.tab === 'usage') url.searchParams.delete('tab');
@@ -690,6 +796,25 @@ function syncUrl() {
     url.searchParams.delete('users');
   }
 
+  if (state.tab === 'quota') {
+    if (state.quotaProvider && state.quotaProvider !== 'all') url.searchParams.set('qprov', state.quotaProvider);
+    else url.searchParams.delete('qprov');
+
+    if (state.quotaKind) url.searchParams.set('qkind', state.quotaKind);
+    else url.searchParams.delete('qkind');
+
+    if (state.quotaAccount) url.searchParams.set('qacct', state.quotaAccount);
+    else url.searchParams.delete('qacct');
+
+    if (state.quotaPool) url.searchParams.set('qpool', state.quotaPool);
+    else url.searchParams.delete('qpool');
+  } else {
+    url.searchParams.delete('qprov');
+    url.searchParams.delete('qkind');
+    url.searchParams.delete('qacct');
+    url.searchParams.delete('qpool');
+  }
+
   const nextSearch = url.search.replace(/%3A/gi, ':').replace(/%2C/gi, ',');
   const nextHref = url.pathname + nextSearch + url.hash;
   const curHref = location.pathname + location.search + location.hash;
@@ -714,6 +839,9 @@ let userDevicesMap = new Map();
 let deviceIndexByScope = new Map();
 let accountById = new Map();
 let accountIndexById = new Map();
+let quotaAccountById = new Map();
+let latestQuotaSelection = null;
+const quotaFmtCache = new Map();
 let usersCacheKey = '';
 let usersCacheVal = null;
 let mergeRowsCacheKey = '';
@@ -935,6 +1063,7 @@ function setStatsData(raw) {
     cachedTodayTz = '';
     cachedTodayFmt = null;
     dateTimeFmtCache.clear();
+    quotaFmtCache.clear();
   }
   userById = new Map();
   userIndexById = new Map();
@@ -968,6 +1097,11 @@ function setStatsData(raw) {
   for (let i = 0; i < allAccounts.length; i++) {
     accountById.set(allAccounts[i].id, allAccounts[i]);
     accountIndexById.set(allAccounts[i].id, i);
+  }
+  quotaAccountById = new Map();
+  const qAccounts = state.data?.quotaWindows?.accounts || [];
+  for (let i = 0; i < qAccounts.length; i++) {
+    if (qAccounts[i]?.id) quotaAccountById.set(qAccounts[i].id, qAccounts[i]);
   }
 }
 
@@ -2663,6 +2797,7 @@ function renderShareChart({ animate = true } = {}) {
   svg += `<line id="share-chart-cursor" class="chart-cursor" y1="${top}" y2="${bottom}" style="display:none"/>`;
   svgEl.innerHTML = svg;
   svgEl.setAttribute('tabindex', '0');
+  svgEl.removeAttribute('data-index');
 
   const allHidden = order.length > 0 && visibleOrder.length === 0;
   const hasAnyData = peakVal > 0;
@@ -2826,6 +2961,16 @@ function renderMonthlyShare() {
   $('share-badge').hidden = !report.badge;
   if (report.badge) $('share-badge').textContent = report.badge;
   $('share-client-wrap').hidden = report.mode === 'accounts';
+  const openQuotaBtn = $('share-open-quota');
+  if (openQuotaBtn) {
+    let matchAcctId = '';
+    if (state.shareScope.startsWith('account:')) {
+      const candidateId = state.shareScope.slice(8);
+      if (getQuotaSeriesForUser('all').some((s) => s.a === candidateId)) matchAcctId = candidateId;
+    }
+    openQuotaBtn.hidden = !matchAcctId;
+    openQuotaBtn.dataset.openQuotaAccount = matchAcctId;
+  }
 
   const isCustom = state.shareScope === 'custom';
   $('share-member-picker').hidden = !isCustom;
@@ -2875,6 +3020,938 @@ function renderMonthlyShare() {
   $('share-empty').hidden = report.totalTokens > 0;
 }
 
+const QUOTA_POOL_ORDER = { gemini: 0, claude_gpt: 1, gemini_argon: 2, codex: 0 };
+
+function getQuotaFormatter(kind) {
+  const tz = timezone();
+  const key = `${state.lang}|${tz}|${kind}`;
+  let fmt = quotaFmtCache.get(key);
+  if (!fmt) {
+    if (quotaFmtCache.size > 24) quotaFmtCache.clear();
+    const loc = state.lang === 'zh' ? 'zh-CN' : 'en-US';
+    if (kind === 'clock') {
+      fmt = new Intl.DateTimeFormat(loc, { timeZone: tz, hour: '2-digit', minute: '2-digit', hour12: false });
+    } else if (kind === 'md') {
+      fmt = new Intl.DateTimeFormat(loc, { timeZone: tz, month: 'short', day: 'numeric' });
+    } else if (kind === 'shortDate') {
+      fmt = new Intl.DateTimeFormat('en-US', { timeZone: tz, month: '2-digit', day: '2-digit' });
+    } else {
+      fmt = new Intl.DateTimeFormat(loc, { timeZone: tz, month: 'short', day: 'numeric', hour: '2-digit', minute: '2-digit', hour12: false });
+    }
+    quotaFmtCache.set(key, fmt);
+  }
+  return fmt;
+}
+
+function formatQuotaClock(sec) {
+  return getQuotaFormatter('clock').format(new Date(sec * 1000)).replace(/^24:/, '00:');
+}
+
+function formatQuotaMonthDay(sec) {
+  return getQuotaFormatter('md').format(new Date(sec * 1000));
+}
+
+function formatQuotaShortDate(sec) {
+  return getQuotaFormatter('shortDate').format(new Date(sec * 1000));
+}
+
+function formatQuotaDateTime(sec) {
+  return getQuotaFormatter('dt').format(new Date(sec * 1000)).replace(/\b24:/, '00:');
+}
+
+function formatQuotaDurationMin(mins) {
+  const total = Math.max(0, Math.round(mins));
+  if (total >= 1440) {
+    const d = Math.floor(total / 1440);
+    const h = Math.floor((total % 1440) / 60);
+    return h > 0 ? `${d}d ${h}h` : `${d}d`;
+  }
+  if (total >= 60) {
+    const h = Math.floor(total / 60);
+    const m = total % 60;
+    return m > 0 ? `${h}h ${m}m` : `${h}h`;
+  }
+  return `${total}m`;
+}
+
+function formatQuotaDurationSec(sec) {
+  if (sec <= 0) return '0m';
+  if (sec < 60) return '<1m';
+  return formatQuotaDurationMin(Math.ceil(sec / 60));
+}
+
+function formatQuotaRange(startSec, resetSec, kind) {
+  if (kind === '7d') {
+    return `${formatQuotaMonthDay(startSec)} → ${formatQuotaMonthDay(resetSec)}`;
+  }
+  const sameDay = formatQuotaShortDate(startSec) === formatQuotaShortDate(resetSec);
+  if (sameDay) {
+    return `${formatQuotaShortDate(startSec)} ${formatQuotaClock(startSec)} → ${formatQuotaClock(resetSec)}`;
+  }
+  return `${formatQuotaShortDate(startSec)} ${formatQuotaClock(startSec)} → ${formatQuotaShortDate(resetSec)} ${formatQuotaClock(resetSec)}`;
+}
+
+function quotaTone(pct) {
+  return pct >= 85 ? 'danger' : pct >= 60 ? 'warn' : 'ok';
+}
+
+function quotaStrokeVar(tone) {
+  return tone === 'danger' ? 'var(--danger)' : tone === 'warn' ? 'var(--warning)' : 'var(--success)';
+}
+
+function quotaSourceLabel(src) {
+  if (src === 'oauth') return t('OAuth');
+  if (src === 'rpc') return t('RPC');
+  if (src === 'cli') return t('CLI');
+  if (src === 'log429') return t('429 Log');
+  if (src === 'codex_jsonl') return t('Codex JSONL');
+  return src || '—';
+}
+
+function quotaProviderShort(pr) {
+  if (pr === 'antigravity') return 'AGY';
+  if (pr === 'codex') return 'Codex';
+  return pr || '';
+}
+
+function quotaAccountMeta(accountId, fallbackSeries = null) {
+  const qMeta = quotaAccountById.get(accountId);
+  const aMeta = accountById.get(accountId);
+  return {
+    id: accountId,
+    alias: qMeta?.alias || aMeta?.alias || accountId,
+    provider: qMeta?.provider || fallbackSeries?.pr || (String(accountId).startsWith('codex_') ? 'codex' : 'antigravity'),
+    plan: qMeta?.plan || fallbackSeries?.plan || ''
+  };
+}
+
+function getQuotaSeriesForUser(userId = state.user) {
+  const qw = state.data?.quotaWindows;
+  if (!qw || !Array.isArray(qw.series) || qw.series.length === 0) return [];
+  const valid = qw.series.filter((s) => s && Array.isArray(s.w) && s.w.length > 0);
+  if (userId === 'all') return valid;
+  return valid.filter((s) => s.w.some((win) => {
+    const entry = win?.m && Object.hasOwn(win.m, userId) ? win.m[userId] : null;
+    return Array.isArray(entry) && ((entry[0] || 0) > 0 || (entry[1] || 0) > 0);
+  }));
+}
+
+function hasQuotaForUser(userId = state.user) {
+  return getQuotaSeriesForUser(userId).length > 0;
+}
+
+function getSortedSeriesWindows(series) {
+  if (!series || !Array.isArray(series.w)) return [];
+  return series.w.slice().sort((a, b) => ((a.r || 0) - (b.r || 0)) || ((a.s || 0) - (b.s || 0)));
+}
+
+function decodeQuotaPoints(win, series) {
+  const spanMin = win && win.r > win.s ? Math.round((win.r - win.s) / 60) : 0;
+  const windowMin = Math.max(1, spanMin || series?.wm || (series?.k === '7d' ? 10080 : 300));
+  const rawP = Array.isArray(win?.p) ? win.p : [];
+  const pts = [];
+  for (let i = 0; i + 1 < rawP.length; i += 2) {
+    const dtMin = Math.max(0, Math.min(windowMin, Number(rawP[i]) || 0));
+    const usedTenths = Math.max(0, Math.min(1000, Number(rawP[i + 1]) || 0));
+    pts.push({
+      dtMin,
+      usedTenths,
+      pct: usedTenths / 10,
+      tsSec: (win?.s || 0) + Math.round(dtMin * 60),
+      localRate: null
+    });
+  }
+  if (pts.length === 0 && Number.isFinite(win?.u)) {
+    const dtMin = win.o && win.s ? Math.max(0, Math.min(windowMin, (win.o - win.s) / 60)) : windowMin;
+    const usedTenths = Math.max(0, Math.min(1000, Number(win.u) || 0));
+    pts.push({
+      dtMin,
+      usedTenths,
+      pct: usedTenths / 10,
+      tsSec: (win?.s || 0) + Math.round(dtMin * 60),
+      localRate: null
+    });
+  }
+  pts.sort((a, b) => a.dtMin - b.dtMin);
+  for (let i = 0; i < pts.length; i++) {
+    if (i > 0) {
+      const dtH = (pts[i].dtMin - pts[i - 1].dtMin) / 60;
+      pts[i].localRate = dtH > 0 ? Math.max(0, (pts[i].pct - pts[i - 1].pct) / dtH) : null;
+    } else if (pts[0].dtMin > 0 && win?.src !== 'log429') {
+      pts[0].localRate = Math.max(0, pts[0].pct / (pts[0].dtMin / 60));
+    }
+  }
+  return { windowMin, pts };
+}
+
+function computeQuotaProjection(win, series, pts, windowMin, nowSec) {
+  const isLive = Boolean(win && win.r > nowSec);
+  const rawU = Number.isFinite(win?.u) ? win.u : (pts.length ? pts[pts.length - 1].usedTenths : 0);
+  const peakPct = Math.max(0, Math.min(100, rawU / 10));
+  let ratePerHour = null;
+  let willExhaustBeforeReset = false;
+  let beforeResetMin = 0;
+  let exhaustTsSec = 0;
+  let projEndMin = windowMin;
+  let projEndPct = peakPct;
+  let hasProjection = false;
+
+  if (isLive && pts.length >= 2 && peakPct < 99.5) {
+    const first = pts[0];
+    const last = pts[pts.length - 1];
+    const dtH = (last.dtMin - first.dtMin) / 60;
+    if (dtH > 0) {
+      ratePerHour = Math.max(0, (last.pct - first.pct) / dtH);
+      hasProjection = true;
+      if (ratePerHour > 0.01) {
+        const hoursTo100 = (100 - last.pct) / ratePerHour;
+        const exhaustMin = last.dtMin + hoursTo100 * 60;
+        if (exhaustMin < windowMin) {
+          willExhaustBeforeReset = true;
+          beforeResetMin = Math.max(1, windowMin - exhaustMin);
+          exhaustTsSec = win.s + Math.round(exhaustMin * 60);
+          projEndMin = exhaustMin;
+          projEndPct = 100;
+        } else {
+          projEndMin = windowMin;
+          projEndPct = Math.min(100, last.pct + ratePerHour * ((windowMin - last.dtMin) / 60));
+        }
+      } else {
+        projEndMin = windowMin;
+        projEndPct = last.pct;
+      }
+    }
+  }
+
+  return { isLive, peakPct, ratePerHour, willExhaustBeforeReset, beforeResetMin, exhaustTsSec, projEndMin, projEndPct, hasProjection };
+}
+
+function resolveQuotaSelection() {
+  const scopedSeries = getQuotaSeriesForUser(state.user);
+  if (scopedSeries.length === 0) return null;
+
+  const availableProviders = ['antigravity', 'codex'].filter((p) => scopedSeries.some((s) => s.pr === p));
+  for (const s of scopedSeries) {
+    if (s.pr && !availableProviders.includes(s.pr)) availableProviders.push(s.pr);
+  }
+
+  if (availableProviders.length === 1) {
+    if (state.quotaProvider !== 'all' && state.quotaProvider !== availableProviders[0]) {
+      state.quotaProvider = availableProviders[0];
+    }
+  } else if (state.quotaProvider !== 'all' && !availableProviders.includes(state.quotaProvider)) {
+    state.quotaProvider = 'all';
+  }
+
+  const effectiveProvider = availableProviders.length === 1 ? availableProviders[0] : state.quotaProvider;
+  const providerSeries = effectiveProvider === 'all'
+    ? scopedSeries
+    : scopedSeries.filter((s) => s.pr === effectiveProvider);
+
+  const acctOrder = [];
+  const acctSeen = new Set();
+  const providerAcctSet = new Set(providerSeries.map((s) => s.a));
+  for (const a of state.data?.quotaWindows?.accounts || []) {
+    if (a?.id && providerAcctSet.has(a.id) && !acctSeen.has(a.id)) {
+      acctSeen.add(a.id);
+      acctOrder.push(a.id);
+    }
+  }
+  for (const s of providerSeries) {
+    if (s.a && !acctSeen.has(s.a)) {
+      acctSeen.add(s.a);
+      acctOrder.push(s.a);
+    }
+  }
+
+  if (!acctOrder.includes(state.quotaAccount)) {
+    state.quotaAccount = acctOrder[0] || '';
+  }
+
+  const acctSeries = providerSeries.filter((s) => s.a === state.quotaAccount);
+  const acctKinds = ['5h', '7d'].filter((k) => acctSeries.some((s) => s.k === k));
+  if (!acctKinds.includes(state.quotaKind)) {
+    state.quotaKind = acctKinds[0] || '5h';
+  }
+
+  const poolSeries = acctSeries
+    .filter((s) => s.k === state.quotaKind)
+    .sort((a, b) => {
+      const oa = Object.hasOwn(QUOTA_POOL_ORDER, a.pl) ? QUOTA_POOL_ORDER[a.pl] : 50;
+      const ob = Object.hasOwn(QUOTA_POOL_ORDER, b.pl) ? QUOTA_POOL_ORDER[b.pl] : 50;
+      return (oa - ob) || String(a.lb || a.pl).localeCompare(String(b.lb || b.pl));
+    });
+
+  if (!poolSeries.some((s) => s.pl === state.quotaPool)) {
+    state.quotaPool = poolSeries[0]?.pl || '';
+  }
+
+  const activeSeries = poolSeries.find((s) => s.pl === state.quotaPool) || poolSeries[0];
+  const windows = getSortedSeriesWindows(activeSeries);
+  let activeWindow = windows.find((w) => String(w.r) === state.quotaWindowKey);
+  if (!activeWindow) {
+    activeWindow = windows[windows.length - 1] || null;
+    state.quotaWindowKey = activeWindow ? String(activeWindow.r) : '';
+  }
+
+  return {
+    scopedSeries,
+    availableProviders,
+    effectiveProvider,
+    providerSeries,
+    acctOrder,
+    acctSeries,
+    acctKinds,
+    poolSeries,
+    activeSeries,
+    windows,
+    activeWindow
+  };
+}
+
+function syncQuotaSegmentedIndicators(immediate = false) {
+  const items = [];
+  document.querySelectorAll('#quota-view .segmented').forEach((seg) => {
+    items.push({ container: seg, selector: 'button.active', indicatorClass: 'seg-indicator', immediate });
+  });
+  if (items.length) syncIndicators(items);
+}
+
+function measureQuotaChartRect() {
+  const svg = $('quota-window-chart');
+  const container = svg?.parentElement;
+  if (!svg || !container) return null;
+  const svgRect = svg.getBoundingClientRect();
+  const cRect = container.getBoundingClientRect();
+  if (!svgRect.width || !svgRect.height) return null;
+  const vbW = state.quotaChartVbWidth || Math.max(240, svgRect.width);
+  const scale = Math.min(svgRect.width / vbW, svgRect.height / 248);
+  const offsetX = (svgRect.width - vbW * scale) / 2;
+  quotaChartRectCache = {
+    left: svgRect.left,
+    padLeft: svgRect.left - cRect.left,
+    width: svgRect.width,
+    height: svgRect.height,
+    containerWidth: cRect.width,
+    scale,
+    offsetX
+  };
+  return quotaChartRectCache;
+}
+
+function hideQuotaChartTooltip() {
+  if (quotaChartMoveRaf) { cancelAnimationFrame(quotaChartMoveRaf); quotaChartMoveRaf = 0; }
+  pendingQuotaChartMoveX = null;
+  if (quotaTipShowRaf) { cancelAnimationFrame(quotaTipShowRaf); quotaTipShowRaf = 0; }
+  lastQuotaHoveredIndex = -1;
+  const tooltip = $('quota-chart-tooltip');
+  if (tooltip) {
+    tooltip.classList.remove('is-visible', 'no-glide');
+    tooltip.hidden = true;
+  }
+  const cursor = $('quota-chart-cursor');
+  if (cursor) cursor.style.display = 'none';
+  const dot = $('quota-chart-dot');
+  if (dot) dot.style.display = 'none';
+}
+
+function quotaPointIndexFromClientX(clientX) {
+  const rect = quotaChartRectCache || measureQuotaChartRect();
+  const pts = state.quotaChartPoints;
+  if (!rect || !pts.length) return 0;
+  if (pts.length === 1) return 0;
+  const localX = (clientX - rect.left - rect.offsetX) / (rect.scale || 1);
+  const plot = state.quotaChartPlot;
+  const targetMin = ((localX - plot.left) / Math.max(1, plot.width)) * state.quotaChartWindowMin;
+  let bestIdx = 0;
+  let bestDist = Infinity;
+  for (let i = 0; i < pts.length; i++) {
+    const d = Math.abs(pts[i].dtMin - targetMin);
+    if (d < bestDist) {
+      bestDist = d;
+      bestIdx = i;
+    }
+  }
+  return bestIdx;
+}
+
+function inspectQuotaChart(index) {
+  const pts = state.quotaChartPoints;
+  const pt = pts[index];
+  const win = state.quotaChartWindow;
+  if (!pt || !win) {
+    hideQuotaChartTooltip();
+    return;
+  }
+  const rect = quotaChartRectCache || measureQuotaChartRect();
+  if (!rect) return;
+  lastQuotaHoveredIndex = index;
+  const plot = state.quotaChartPlot;
+  const px = plot.left + (pt.dtMin / Math.max(1, state.quotaChartWindowMin)) * plot.width;
+  const py = plot.bottom - (pt.pct / 100) * (plot.bottom - plot.top);
+  const remPct = Math.max(0, 100 - pt.pct);
+  const rateText = pt.localRate !== null ? `${pt.localRate.toFixed(1)}%/h` : '—';
+  const elapsedText = `${formatQuotaDurationMin(pt.dtMin)} / ${formatQuotaDurationMin(state.quotaChartWindowMin)}`;
+  const tone = quotaTone(pt.pct);
+
+  const tooltip = $('quota-chart-tooltip');
+  const wasHidden = tooltip.hidden;
+  tooltip.innerHTML = `<strong>${esc(formatQuotaDateTime(pt.tsSec))}</strong>`
+    + `<div class="chart-tooltip-total"><span>${esc(t('Used'))}</span><b class="quota-tone-${tone}">${pt.pct.toFixed(1)}%</b></div>`
+    + `<dl>`
+    + `<div><dt><span>${esc(t('Remaining'))}</span></dt><dd>${remPct.toFixed(1)}%</dd></div>`
+    + `<div><dt><span>${esc(t('Elapsed'))}</span></dt><dd>${esc(elapsedText)}</dd></div>`
+    + `<div><dt><span>${esc(t('Burn rate'))}</span></dt><dd>${esc(rateText)}</dd></div>`
+    + (win.src === 'log429' ? `<div><dt><span>${esc(t('Source'))}</span></dt><dd class="quota-tone-danger">${esc(t('429 rate-limit anchor'))}</dd></div>` : '')
+    + `</dl>`;
+
+  const svgPx = (rect.padLeft || 0) + rect.offsetX + px * rect.scale;
+  const tipWidth = Math.min(264, Math.max(0, rect.containerWidth - 16));
+  const preferRight = svgPx + 14;
+  const preferLeft = svgPx - tipWidth - 14;
+  const leftPos = preferRight + tipWidth <= rect.containerWidth - 8 ? preferRight : Math.max(8, preferLeft);
+  const tipX = Math.round(Math.min(Math.max(8, leftPos), Math.max(8, rect.containerWidth - 8 - tipWidth)));
+  lastQuotaTipX = tipX;
+
+  if (wasHidden) {
+    if (quotaTipShowRaf) { cancelAnimationFrame(quotaTipShowRaf); quotaTipShowRaf = 0; }
+    if (reducedMotion()) {
+      tooltip.classList.remove('no-glide');
+      tooltip.style.transform = `translate3d(${tipX}px, 0, 0)`;
+      tooltip.hidden = false;
+      tooltip.classList.add('is-visible');
+    } else {
+      tooltip.classList.add('no-glide');
+      tooltip.style.transform = `translate3d(${tipX}px, 4px, 0)`;
+      tooltip.hidden = false;
+      quotaTipShowRaf = requestAnimationFrame(() => {
+        quotaTipShowRaf = 0;
+        if (tooltip.hidden) return;
+        tooltip.classList.remove('no-glide');
+        tooltip.classList.add('is-visible');
+        tooltip.style.transform = `translate3d(${lastQuotaTipX}px, 0, 0)`;
+      });
+    }
+  } else if (quotaTipShowRaf) {
+    tooltip.style.transform = `translate3d(${tipX}px, 4px, 0)`;
+  } else {
+    tooltip.style.transform = `translate3d(${tipX}px, 0, 0)`;
+  }
+
+  const cursor = $('quota-chart-cursor');
+  if (cursor) {
+    cursor.style.display = '';
+    cursor.setAttribute('x1', px.toFixed(1));
+    cursor.setAttribute('x2', px.toFixed(1));
+  }
+  const dot = $('quota-chart-dot');
+  if (dot) {
+    dot.style.display = '';
+    dot.setAttribute('cx', px.toFixed(1));
+    dot.setAttribute('cy', py.toFixed(1));
+    dot.setAttribute('stroke', quotaStrokeVar(tone));
+  }
+  $('quota-window-chart').dataset.index = String(index);
+}
+
+function renderQuotaChart({ animate = true } = {}) {
+  const sel = latestQuotaSelection;
+  if (!sel || !sel.activeWindow || $('quota-view').hidden) return;
+  const svgEl = $('quota-window-chart');
+  if (!svgEl) return;
+
+  // Measure SVG and container BEFORE DOM writes to prevent forced sync reflow
+  const svgRect = svgEl.getBoundingClientRect();
+  const cRect = svgEl.parentElement.getBoundingClientRect();
+  const width = Math.max(240, svgRect.width);
+  const height = 248;
+  const left = 44;
+  const right = width - 14;
+  const top = 18;
+  const bottom = 216;
+  lastQuotaChartRenderWidth = Math.round(svgRect.width);
+  state.quotaChartVbWidth = width;
+  if (svgRect.width && svgRect.height) {
+    const scale = Math.min(svgRect.width / width, svgRect.height / height);
+    quotaChartRectCache = {
+      left: svgRect.left,
+      padLeft: svgRect.left - cRect.left,
+      width: svgRect.width,
+      height: svgRect.height,
+      containerWidth: cRect.width,
+      scale,
+      offsetX: (svgRect.width - width * scale) / 2
+    };
+  } else {
+    quotaChartRectCache = null;
+  }
+
+  const win = sel.activeWindow;
+  const series = sel.activeSeries;
+  const nowSec = Math.floor(Date.now() / 1000);
+  const { windowMin, pts } = decodeQuotaPoints(win, series);
+  const proj = computeQuotaProjection(win, series, pts, windowMin, nowSec);
+  const tone = quotaTone(proj.peakPct);
+  const strokeColor = quotaStrokeVar(tone);
+
+  state.quotaChartPoints = pts;
+  state.quotaChartWindow = win;
+  state.quotaChartSeries = series;
+  state.quotaChartWindowMin = windowMin;
+  state.quotaChartPlot = { left, width: Math.max(1, right - left), top, bottom };
+  state.quotaChartTone = tone;
+
+  const plotW = Math.max(1, right - left);
+  const plotH = bottom - top;
+  const xOfMin = (m) => left + (Math.max(0, Math.min(windowMin, m)) / windowMin) * plotW;
+  const yOfPct = (pct) => bottom - (Math.max(0, Math.min(100, pct)) / 100) * plotH;
+
+  const chartKey = `${series.pr}|${series.a}|${series.pl}|${series.k}|${win.r}|${pts.length}|${state.theme}`;
+  const shouldAnimate = animate && !reducedMotion() && chartKey !== lastQuotaChartKey && pts.length > 1;
+  lastQuotaChartKey = chartKey;
+
+  svgEl.setAttribute('viewBox', `0 0 ${width} ${height}`);
+  let defs = `<clipPath id="quota-chart-clip"><rect class="chart-clip-rect${shouldAnimate ? ' is-animating' : ''}" x="${left - 8}" y="${top - 8}" width="${plotW + 16}" height="${plotH + 16}"/></clipPath>`;
+  defs += `<linearGradient id="quota-curve-grad" x1="0" y1="0" x2="0" y2="1"><stop offset="0%" stop-color="${strokeColor}" stop-opacity="0.22"/><stop offset="100%" stop-color="${strokeColor}" stop-opacity="0.01"/></linearGradient>`;
+
+  let svg = `<title>${esc(t('Quota curve'))}</title><defs>${defs}</defs>`;
+
+  // Y-axis gridlines: 0%, 25%, 50%, 75%, 100%
+  for (const pct of [0, 25, 50, 75, 100]) {
+    const py = yOfPct(pct);
+    const isLimit = pct === 100;
+    svg += `<line x1="${left}" y1="${py.toFixed(1)}" x2="${right}" y2="${py.toFixed(1)}" class="${isLimit ? 'quota-limit-line' : 'chart-grid'}"/>`;
+    svg += `<text x="${left - 8}" y="${(py + 3.5).toFixed(1)}" text-anchor="end" class="${isLimit ? 'quota-limit-label' : 'chart-axis-label'}">${pct}%</text>`;
+  }
+
+  // X-axis labels across exact official interval [startSec -> resetSec]
+  const tickCount = width < 440 ? 3 : 5;
+  for (let i = 0; i < tickCount; i++) {
+    const frac = i / (tickCount - 1);
+    const tx = left + frac * plotW;
+    const ts = Math.round(win.s + frac * (win.r - win.s));
+    const label = series.k === '7d' ? formatQuotaMonthDay(ts) : formatQuotaClock(ts);
+    const anchor = i === 0 ? 'start' : i === tickCount - 1 ? 'end' : 'middle';
+    svg += `<text x="${tx.toFixed(1)}" y="${bottom + 18}" text-anchor="${anchor}" class="chart-axis-label">${esc(label)}</text>`;
+  }
+
+  // Diagonal sustainable-pace reference line (0% @ start -> 100% @ reset)
+  svg += `<line x1="${xOfMin(0).toFixed(1)}" y1="${yOfPct(0).toFixed(1)}" x2="${xOfMin(windowMin).toFixed(1)}" y2="${yOfPct(100).toFixed(1)}" class="quota-pace-guide"/>`;
+
+  // Static "now" line on live windows
+  if (proj.isLive && nowSec > win.s && nowSec < win.r) {
+    const nowMin = (nowSec - win.s) / 60;
+    const nx = xOfMin(nowMin);
+    svg += `<line x1="${nx.toFixed(1)}" y1="${top}" x2="${nx.toFixed(1)}" y2="${bottom}" class="quota-now-line"/>`;
+  }
+
+  // Observed curve / 429 anchor / live projection tail
+  let body = '';
+  const isLog429Anchor = win.src === 'log429' && pts.length <= 1;
+  if (isLog429Anchor && pts.length === 1) {
+    const pt = pts[0];
+    const px = xOfMin(pt.dtMin);
+    const py = yOfPct(pt.pct);
+    const r = 6.5;
+    body += `<line x1="${px.toFixed(1)}" y1="${(py + r).toFixed(1)}" x2="${px.toFixed(1)}" y2="${bottom}" class="quota-429-stem"/>`;
+    body += `<polygon points="${px.toFixed(1)},${(py - r).toFixed(1)} ${(px + r).toFixed(1)},${py.toFixed(1)} ${px.toFixed(1)},${(py + r).toFixed(1)} ${(px - r).toFixed(1)},${py.toFixed(1)}" class="quota-429-diamond"/>`;
+    const lblX = px + 11 > right - 64 ? px - 11 : px + 11;
+    const lblAnchor = px + 11 > right - 64 ? 'end' : 'start';
+    body += `<text x="${lblX.toFixed(1)}" y="${(py + 3.5).toFixed(1)}" text-anchor="${lblAnchor}" class="quota-429-label">429 · ${pt.pct.toFixed(0)}%</text>`;
+  } else if (pts.length >= 1) {
+    if (pts[0].dtMin > 0 && pts[0].pct > 0) {
+      body += `<line x1="${xOfMin(0).toFixed(1)}" y1="${yOfPct(0).toFixed(1)}" x2="${xOfMin(pts[0].dtMin).toFixed(1)}" y2="${yOfPct(pts[0].pct).toFixed(1)}" class="quota-lead-line" stroke="${strokeColor}"/>`;
+    }
+    if (pts.length >= 2) {
+      const linePath = pts.map((pt, i) => `${i ? 'L' : 'M'}${xOfMin(pt.dtMin).toFixed(1)},${yOfPct(pt.pct).toFixed(1)}`).join('');
+      const areaPath = `${linePath}L${xOfMin(pts[pts.length - 1].dtMin).toFixed(1)},${bottom}L${xOfMin(pts[0].dtMin).toFixed(1)},${bottom}Z`;
+      body += `<path d="${areaPath}" fill="url(#quota-curve-grad)"/>`;
+      body += `<path d="${linePath}" fill="none" stroke="${strokeColor}" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"/>`;
+    }
+    if (pts.length <= 24) {
+      for (const pt of pts) {
+        body += `<circle cx="${xOfMin(pt.dtMin).toFixed(1)}" cy="${yOfPct(pt.pct).toFixed(1)}" r="${pts.length === 1 ? 4.5 : 3}" fill="var(--bg-panel)" stroke="${strokeColor}" stroke-width="1.8"/>`;
+      }
+    } else {
+      const last = pts[pts.length - 1];
+      body += `<circle cx="${xOfMin(last.dtMin).toFixed(1)}" cy="${yOfPct(last.pct).toFixed(1)}" r="3.5" fill="var(--bg-panel)" stroke="${strokeColor}" stroke-width="2"/>`;
+    }
+    if (proj.hasProjection) {
+      const last = pts[pts.length - 1];
+      const lx = xOfMin(last.dtMin), ly = yOfPct(last.pct);
+      const ex = xOfMin(proj.projEndMin), ey = yOfPct(proj.projEndPct);
+      const projStroke = proj.willExhaustBeforeReset ? 'var(--danger)' : strokeColor;
+      body += `<line x1="${lx.toFixed(1)}" y1="${ly.toFixed(1)}" x2="${ex.toFixed(1)}" y2="${ey.toFixed(1)}" class="quota-proj-line" stroke="${projStroke}" stroke-opacity="${proj.willExhaustBeforeReset ? 0.9 : 0.65}"/>`;
+      if (proj.willExhaustBeforeReset) {
+        body += `<circle cx="${ex.toFixed(1)}" cy="${ey.toFixed(1)}" r="4" fill="var(--bg-panel)" stroke="var(--danger)" stroke-width="1.8"/>`;
+      }
+    }
+  }
+
+  svg += `<g clip-path="url(#quota-chart-clip)">${body}</g>`;
+  svg += `<line id="quota-chart-cursor" class="chart-cursor" y1="${top}" y2="${bottom}" style="display:none"/>`;
+  svg += `<circle id="quota-chart-dot" class="quota-focus-dot" r="4.5" style="display:none"/>`;
+  svgEl.innerHTML = svg;
+  svgEl.setAttribute('tabindex', '0');
+  svgEl.removeAttribute('data-index');
+
+  $('quota-chart-empty').hidden = pts.length > 0;
+  const acctMeta = quotaAccountMeta(series.a, series);
+  $('quota-curve-meta').textContent = `${acctMeta.alias} · ${series.lb || series.pl} · ${series.k}`;
+
+  const legendParts = [];
+  if (isLog429Anchor) {
+    legendParts.push(`<span class="quota-legend-key"><i class="quota-swatch-diamond"></i>${esc(t('429 exhaustion anchor'))}</span>`);
+  } else {
+    legendParts.push(`<span class="quota-legend-key"><i class="quota-swatch-line tone-${tone}"></i>${esc(t('Used %'))}</span>`);
+  }
+  legendParts.push(`<span class="quota-legend-key"><i class="quota-swatch-pace"></i>${esc(t('Even pace'))}</span>`);
+  if (proj.hasProjection) {
+    legendParts.push(`<span class="quota-legend-key"><i class="quota-swatch-proj${proj.willExhaustBeforeReset ? '' : ' is-safe'}"></i>${esc(t('TTE projection'))}</span>`);
+  }
+  legendParts.push(`<span class="quota-src-tag${win.src === 'log429' ? ' is-429' : ''}">${esc(quotaSourceLabel(win.src))}</span>`);
+  $('quota-curve-legend').innerHTML = legendParts.join('');
+
+  hideQuotaChartTooltip();
+}
+
+function renderQuotaWindowDetails(sel, nowSec) {
+  const { activeSeries: series, activeWindow: win, windows } = sel;
+  const { windowMin, pts } = decodeQuotaPoints(win, series);
+  const proj = computeQuotaProjection(win, series, pts, windowMin, nowSec);
+  const tone = quotaTone(proj.peakPct);
+  const pctStr = proj.peakPct.toFixed(1) + '%';
+  const acctMeta = quotaAccountMeta(series.a, series);
+  const plan = series.plan || acctMeta.plan || '';
+
+  // Header plan badge
+  const planBadge = $('quota-plan-badge');
+  if (planBadge) {
+    planBadge.hidden = !plan;
+    if (plan) planBadge.textContent = plan;
+  }
+
+  // Cell 1: Current / Peak used %
+  $('quota-kpi-used-label').textContent = t(proj.isLive ? 'Current used' : 'Peak used');
+  $('quota-kpi-used').innerHTML = `<span class="quota-kpi-main quota-tone-${tone}">${pctStr}</span>`
+    + (plan ? `<span class="quota-plan-badge" title="${esc(plan)}">${esc(plan)}</span>` : '')
+    + `<span class="quota-state-pill ${proj.isLive ? 'is-live' : 'is-reset'}">${esc(t(proj.isLive ? 'Live' : 'Reset'))}</span>`;
+  $('quota-kpi-used-sub').textContent = win.o ? `${t('Observed')} ${formatQuotaDateTime(win.o)}` : `${series.lb || series.pl} · ${series.k}`;
+
+  // Cell 2: Reset countdown / Reset window
+  $('quota-kpi-reset-label').textContent = t(proj.isLive ? 'Reset countdown' : 'Reset window');
+  const fullRangeStr = `${formatQuotaDateTime(win.s)} → ${formatQuotaDateTime(win.r)}`;
+  if (proj.isLive) {
+    const remSec = Math.max(0, win.r - nowSec);
+    const cdText = state.lang === 'zh'
+      ? `剩余 ${formatQuotaDurationSec(remSec)} · ${formatQuotaClock(win.r)}`
+      : `${formatQuotaDurationSec(remSec)} left · ${formatQuotaClock(win.r)}`;
+    $('quota-kpi-reset').innerHTML = `<span class="quota-kpi-main">${esc(cdText)}</span>`;
+    $('quota-kpi-reset').title = fullRangeStr;
+    $('quota-kpi-reset-sub').textContent = formatQuotaRange(win.s, win.r, series.k);
+  } else {
+    const compactRange = formatQuotaRange(win.s, win.r, series.k);
+    $('quota-kpi-reset').innerHTML = `<span class="quota-kpi-main">${esc(compactRange)}</span>`;
+    $('quota-kpi-reset').title = fullRangeStr;
+    $('quota-kpi-reset-sub').textContent = `${series.k} · ${quotaSourceLabel(win.src)}`;
+  }
+
+  // Cell 3: Burn pace (TTE) / Historical status
+  $('quota-kpi-pace-label').textContent = t(proj.isLive ? 'Burn pace (TTE)' : 'Window status');
+  if (proj.isLive) {
+    if (proj.peakPct >= 99.5) {
+      $('quota-kpi-pace').innerHTML = `<span class="quota-kpi-main quota-tone-danger">${esc(t('Exhausted'))}</span>`;
+      $('quota-kpi-pace-sub').textContent = `100% · ${quotaSourceLabel(win.src)}`;
+    } else if (proj.hasProjection && proj.ratePerHour !== null) {
+      if (proj.willExhaustBeforeReset) {
+        const dur = formatQuotaDurationMin(proj.beforeResetMin);
+        const label = state.lang === 'zh' ? `预计重置前 ${dur} 耗尽` : `Exhausts ${dur} before reset`;
+        $('quota-kpi-pace').innerHTML = `<span class="quota-kpi-main quota-tone-danger" title="${esc(label)}">${esc(label)}</span>`;
+        const clock = formatQuotaClock(proj.exhaustTsSec);
+        $('quota-kpi-pace-sub').textContent = state.lang === 'zh'
+          ? `${proj.ratePerHour.toFixed(1)}%/h · 预计 ${clock} 耗尽`
+          : `${proj.ratePerHour.toFixed(1)}%/h · ~${clock}`;
+      } else {
+        $('quota-kpi-pace').innerHTML = `<span class="quota-kpi-main quota-tone-ok">${esc(t('On pace · Safe'))}</span>`;
+        const endStr = state.lang === 'zh' ? `预计结束 ${proj.projEndPct.toFixed(0)}%` : `~${proj.projEndPct.toFixed(0)}% at reset`;
+        $('quota-kpi-pace-sub').textContent = `${proj.ratePerHour.toFixed(1)}%/h · ${endStr}`;
+      }
+    } else {
+      $('quota-kpi-pace').innerHTML = `<span class="quota-kpi-muted">${esc(t('Awaiting 2nd sample'))}</span>`;
+      $('quota-kpi-pace-sub').textContent = `${pts.length} pt · ${quotaSourceLabel(win.src)}`;
+    }
+  } else {
+    const hitLimit = win.u >= 990 || win.src === 'log429';
+    $('quota-kpi-pace').innerHTML = `<span class="quota-kpi-main ${hitLimit ? 'quota-tone-danger' : 'quota-tone-ok'}">${esc(t(hitLimit ? 'Hit 100% limit' : 'Under limit'))}</span>`;
+    $('quota-kpi-pace-sub').textContent = `${t('Peak used')} ${pctStr}`;
+  }
+
+  // Cell 4: Window usage (tokens & cost; highlight current user on single-user view)
+  const totalTok = win.t || 0;
+  const totalCost = win.c || 0;
+  if (totalTok > 0 || totalCost > 0) {
+    if (state.user !== 'all') {
+      const uEntry = win.m && Object.hasOwn(win.m, state.user) ? win.m[state.user] : null;
+      const uTok = Array.isArray(uEntry) ? (uEntry[0] || 0) : 0;
+      const uCost = Array.isArray(uEntry) ? (uEntry[1] || 0) : 0;
+      const uPct = totalTok > 0 ? (uTok / totalTok * 100).toFixed(1) : '0.0';
+      const uName = userById.get(state.user)?.name || state.user;
+      $('quota-kpi-usage').innerHTML = `<span class="quota-kpi-main">${compact(uTok)}</span><span class="quota-kpi-sub">/ ${compact(totalTok)}</span>`;
+      $('quota-kpi-usage').title = `${uName}: ${exact(uTok)} tokens (${money(uCost)}) / ${t('Total')}: ${exact(totalTok)} tokens (${money(totalCost)})`;
+      $('quota-kpi-usage-sub').textContent = `${uName} ${uPct}% (${money(uCost)}) · ${t('Total')} ${money(totalCost)}`;
+    } else {
+      $('quota-kpi-usage').innerHTML = `<span class="quota-kpi-main">${compact(totalTok)}</span><span class="quota-unit">Tokens</span>`;
+      $('quota-kpi-usage').title = `${exact(totalTok)} tokens · ${money(totalCost)}`;
+      $('quota-kpi-usage-sub').textContent = money(totalCost);
+    }
+  } else {
+    $('quota-kpi-usage').innerHTML = '<span class="quota-kpi-muted">—</span>';
+    $('quota-kpi-usage').title = '';
+    $('quota-kpi-usage-sub').textContent = t('No attributed tokens');
+  }
+
+  // Timeline strip metadata + active state
+  $('quota-strip-meta').textContent = `${windows.length} ${t(windows.length === 1 ? 'window' : 'windows')} · ${series.k}`;
+  $('quota-window-range-meta').textContent = formatQuotaRange(win.s, win.r, series.k);
+
+  // Per-member breakdown for selected window
+  const memberEntries = Object.entries(win.m || {})
+    .filter(([, vals]) => Array.isArray(vals) && ((vals[0] || 0) > 0 || (vals[1] || 0) > 0))
+    .map(([uid, vals]) => ({
+      id: uid,
+      name: userById.get(uid)?.name || uid,
+      color: userColor(uid),
+      tokens: vals[0] || 0,
+      cost: vals[1] || 0
+    }))
+    .sort((a, b) => (b.tokens - a.tokens) || (b.cost - a.cost) || a.name.localeCompare(b.name));
+
+  const membersWrap = $('quota-members-wrap');
+  if (memberEntries.length > 0) {
+    membersWrap.hidden = false;
+    const sumTok = memberEntries.reduce((s, m) => s + m.tokens, 0);
+    const sumCost = memberEntries.reduce((s, m) => s + m.cost, 0);
+    const denom = sumTok > 0 ? sumTok : sumCost;
+    $('quota-members-meta').textContent = `${memberEntries.length} ${t(memberEntries.length === 1 ? 'member' : 'members')} · ${compact(sumTok)} Tokens · ${money(sumCost)}`;
+    $('quota-members-bar').innerHTML = memberEntries.map((m) => {
+      const val = sumTok > 0 ? m.tokens : m.cost;
+      const pct = denom > 0 ? (val / denom * 100) : 0;
+      return `<div class="share-bar-segment" style="width:${pct.toFixed(2)}%;background:${m.color}" title="${esc(m.name)}: ${compact(m.tokens)} tokens · ${money(m.cost)} (${pct.toFixed(1)}%)"></div>`;
+    }).join('');
+    $('quota-members-chips').innerHTML = memberEntries.map((m) => {
+      const val = sumTok > 0 ? m.tokens : m.cost;
+      const pct = denom > 0 ? (val / denom * 100).toFixed(1) : '0.0';
+      const isCur = state.user !== 'all' && m.id === state.user;
+      return `<span class="quota-member-chip${isCur ? ' is-current-user' : ''}" title="${esc(m.name)}: ${exact(m.tokens)} tokens · ${money(m.cost)}"><i class="color-dot" style="background:${m.color}"></i><span>${esc(m.name)}</span><strong>${pct}%</strong><span>${compact(m.tokens)} · ${money(m.cost)}</span></span>`;
+    }).join('');
+  } else {
+    membersWrap.hidden = true;
+  }
+
+  // Render curve
+  renderQuotaChart();
+}
+
+function selectQuotaWindowInPlace(nextKey) {
+  if (!latestQuotaSelection) return;
+  const target = latestQuotaSelection.windows.find((w) => String(w.r) === String(nextKey));
+  if (!target) return;
+  state.quotaWindowKey = String(target.r);
+  latestQuotaSelection.activeWindow = target;
+
+  $('quota-window-strip')?.querySelectorAll('button[data-quota-window]').forEach((btn) => {
+    const active = btn.dataset.quotaWindow === state.quotaWindowKey;
+    btn.classList.toggle('is-selected', active);
+    btn.setAttribute('aria-selected', active);
+  });
+  $('quota-history-list')?.querySelectorAll('tr[data-quota-window]').forEach((row) => {
+    const active = row.dataset.quotaWindow === state.quotaWindowKey;
+    row.classList.toggle('is-selected', active);
+    row.setAttribute('aria-selected', active);
+  });
+
+  renderQuotaWindowDetails(latestQuotaSelection, Math.floor(Date.now() / 1000));
+}
+
+function renderQuotaView({ persist = false, snapIndicators = false } = {}) {
+  if (!state.data) return;
+  if (state.tab !== 'quota') {
+    dirtyViews.quota = true;
+    return;
+  }
+  const sel = resolveQuotaSelection();
+  latestQuotaSelection = sel;
+
+  const emptyEl = $('quota-empty');
+  const sections = ['quota-account-bar', 'quota-stats', 'quota-strip-section', 'quota-curve-section', 'quota-history-section'];
+  if (!sel || !sel.activeWindow) {
+    for (const id of sections) if ($(id)) $(id).hidden = true;
+    if ($('quota-members-wrap')) $('quota-members-wrap').hidden = true;
+    if (emptyEl) emptyEl.hidden = false;
+    hideQuotaChartTooltip();
+    return;
+  }
+  for (const id of sections) if ($(id)) $(id).hidden = false;
+  if (emptyEl) emptyEl.hidden = true;
+
+  if (persist) savePrefs();
+  syncUrl();
+
+  const nowSec = Math.floor(Date.now() / 1000);
+  const { availableProviders, effectiveProvider, providerSeries, acctOrder, acctKinds, poolSeries, activeSeries, windows, activeWindow } = sel;
+
+  // 1. Provider segmented toggle (hide unavailable providers gracefully)
+  const provContainer = $('quota-provider-tabs');
+  if (provContainer) {
+    const singleProv = availableProviders.length <= 1;
+    provContainer.querySelectorAll('button[data-quota-provider]').forEach((btn) => {
+      const pv = btn.dataset.quotaProvider;
+      const visible = pv === 'all' ? !singleProv : availableProviders.includes(pv);
+      btn.hidden = !visible;
+      const active = visible && (singleProv ? pv === effectiveProvider : pv === state.quotaProvider);
+      btn.classList.toggle('active', active);
+      btn.setAttribute('aria-pressed', active);
+    });
+  }
+
+  // 2. Window Kind segmented toggle (5h / 7d)
+  const kindContainer = $('quota-kind-tabs');
+  if (kindContainer) {
+    kindContainer.querySelectorAll('button[data-quota-kind]').forEach((btn) => {
+      const kv = btn.dataset.quotaKind;
+      const supported = acctKinds.includes(kv);
+      const active = kv === state.quotaKind;
+      btn.disabled = !supported;
+      btn.classList.toggle('active', active);
+      btn.setAttribute('aria-pressed', active);
+      btn.title = supported ? '' : t(kv === '5h' ? 'Only 7d windows available for this account' : 'Only 5h windows available for this account');
+    });
+  }
+
+  // 3. Pool pills (shown only when selected account + kind has > 1 pool)
+  const poolEl = $('quota-pool-pills');
+  if (poolEl) {
+    poolEl.hidden = poolSeries.length <= 1;
+    if (poolSeries.length > 1) {
+      poolEl.innerHTML = poolSeries.map((s) => {
+        const active = s.pl === state.quotaPool;
+        return `<button type="button" class="quota-pool-pill${active ? ' active' : ''}" data-quota-pool="${esc(s.pl)}" aria-pressed="${active}">${esc(s.lb || s.pl)}</button>`;
+      }).join('');
+    }
+  }
+
+  // 4. Account quick-switch pills with live % badges
+  const acctPillsEl = $('quota-account-pills');
+  if (acctPillsEl) {
+    const showProvTag = availableProviders.length > 1 && state.quotaProvider === 'all';
+    acctPillsEl.innerHTML = acctOrder.map((acctId) => {
+      const aSeriesList = providerSeries.filter((s) => s.a === acctId);
+      const meta = quotaAccountMeta(acctId, aSeriesList[0]);
+      const matchExact = aSeriesList.find((s) => s.k === state.quotaKind && s.pl === state.quotaPool);
+      const matchKind = aSeriesList.filter((s) => s.k === state.quotaKind);
+      const candidateList = matchExact ? [matchExact] : (matchKind.length ? matchKind : aSeriesList);
+      let badgeWin = null;
+      let badgeSeries = candidateList[0];
+      let bestU = -1;
+      for (const s of candidateList) {
+        const sortedW = getSortedSeriesWindows(s);
+        const latest = sortedW[sortedW.length - 1];
+        if (!latest) continue;
+        const uVal = Number(latest.u) || 0;
+        if (badgeWin === null || uVal > bestU) {
+          bestU = uVal;
+          badgeWin = latest;
+          badgeSeries = s;
+        }
+      }
+      const pct = badgeWin ? Math.max(0, Math.min(100, (badgeWin.u || 0) / 10)) : null;
+      const pctLabel = pct === null ? '—' : `${Math.round(pct)}%`;
+      const isLiveBadge = Boolean(badgeWin && badgeWin.r > nowSec);
+      const toneClass = pct === null ? 'tone-muted' : `tone-${quotaTone(pct)}`;
+      const kindSuffix = badgeSeries && badgeSeries.k !== state.quotaKind ? ` ${badgeSeries.k}` : '';
+      const active = acctId === state.quotaAccount;
+      const titleStr = `${meta.alias}${meta.plan ? ' · ' + meta.plan : ''}${pct !== null ? ` · ${pct.toFixed(1)}% (${badgeSeries.k} · ${t(isLiveBadge ? 'Current live window' : 'Last window peak (reset)')})` : ''}`;
+      return `<button type="button" class="quota-account-pill${active ? ' active' : ''}" data-quota-account="${esc(acctId)}" aria-pressed="${active}" title="${esc(titleStr)}">`
+        + (showProvTag ? `<span class="quota-prov-tag">${esc(quotaProviderShort(meta.provider))}</span>` : '')
+        + `<span class="quota-account-name">${esc(meta.alias)}</span>`
+        + `<span class="quota-pct-badge ${toneClass}">${esc(pctLabel + kindSuffix)}</span>`
+        + `</button>`;
+    }).join('');
+  }
+
+  // 5. Official Window Timeline Selector Strip (oldest left -> newest right)
+  const stripEl = $('quota-window-strip');
+  const stripKey = `${activeSeries.pr}|${activeSeries.a}|${activeSeries.pl}|${activeSeries.k}|${windows.length}|${windows.at(-1)?.r || 0}`;
+  if (stripEl) {
+    stripEl.innerHTML = windows.map((w) => {
+      const pct = Math.max(0, Math.min(100, (w.u || 0) / 10));
+      const tone = quotaTone(pct);
+      const isLive = w.r > nowSec;
+      const isFull = (w.u || 0) >= 990;
+      const is429 = w.src === 'log429';
+      const selected = String(w.r) === state.quotaWindowKey;
+      const barH = Math.max(4, Math.round(pct));
+      const shortLabel = activeSeries.k === '7d' ? formatQuotaShortDate(w.s) : formatQuotaClock(w.s);
+      const tip = `${formatQuotaDateTime(w.s)} → ${formatQuotaDateTime(w.r)} · ${pct.toFixed(1)}%${w.t ? ' · ' + compact(w.t) + ' tokens' : ''}`;
+      return `<button type="button" role="option" class="quota-bar-btn${selected ? ' is-selected' : ''}${isLive ? ' is-live' : ''}${isFull ? ' is-full' : ''}${is429 ? ' is-429' : ''}" data-quota-window="${w.r}" aria-selected="${selected}" title="${esc(tip)}">`
+        + `<span class="quota-bar-pct">${Math.round(pct)}%</span>`
+        + `<span class="quota-bar-track"><span class="quota-bar-fill tone-${tone}" style="height:${barH}%"></span>${isFull ? '<span class="quota-bar-cap"></span>' : ''}</span>`
+        + `<span class="quota-bar-label">${isLive ? '<i class="quota-live-dot"></i>' : ''}${esc(shortLabel)}</span>`
+        + `</button>`;
+    }).join('');
+    if (stripKey !== lastQuotaStripKey) {
+      lastQuotaStripKey = stripKey;
+      requestAnimationFrame(() => {
+        if (stripEl.scrollWidth > stripEl.clientWidth + 1) stripEl.scrollLeft = stripEl.scrollWidth;
+      });
+    }
+  }
+
+  // 6. Official Window History Table (newest first)
+  const historyList = $('quota-history-list');
+  if (historyList) {
+    const descWindows = windows.slice().reverse();
+    $('quota-history-meta').textContent = `${descWindows.length} ${t(descWindows.length === 1 ? 'window' : 'windows')}`;
+    historyList.innerHTML = descWindows.map((w) => {
+      const pct = Math.max(0, Math.min(100, (w.u || 0) / 10));
+      const tone = quotaTone(pct);
+      const isLive = w.r > nowSec;
+      const selected = String(w.r) === state.quotaWindowKey;
+      const mEntries = Object.entries(w.m || {})
+        .filter(([, vals]) => Array.isArray(vals) && ((vals[0] || 0) > 0 || (vals[1] || 0) > 0))
+        .sort((a, b) => ((b[1][0] || 0) - (a[1][0] || 0)) || ((b[1][1] || 0) - (a[1][1] || 0)));
+      const totalM = mEntries.reduce((s, [, vals]) => s + (vals[0] || 0), 0);
+      let topMemberHtml = '—';
+      if (mEntries.length > 0) {
+        const [topUid, topVals] = mEntries[0];
+        const topName = userById.get(topUid)?.name || topUid;
+        const topPct = totalM > 0 ? ((topVals[0] || 0) / totalM * 100).toFixed(0) + '%' : '';
+        topMemberHtml = `<span class="quota-top-member"><i class="color-dot" style="background:${userColor(topUid)}"></i><span>${esc(topName)}</span>${topPct ? `<span class="share-stat-sub">${topPct}</span>` : ''}</span>`;
+      }
+      let tokCell = w.t > 0 ? compact(w.t) : '—';
+      let tokTitle = w.t > 0 ? exact(w.t) : '';
+      if (state.user !== 'all' && w.t > 0) {
+        const uVals = w.m && Object.hasOwn(w.m, state.user) ? w.m[state.user] : null;
+        const uTok = Array.isArray(uVals) ? (uVals[0] || 0) : 0;
+        tokCell = `${compact(uTok)} <span class="share-stat-sub">/ ${compact(w.t)}</span>`;
+        tokTitle = `${userById.get(state.user)?.name || state.user}: ${exact(uTok)} / ${exact(w.t)}`;
+      }
+      return `<tr class="quota-history-row${selected ? ' is-selected' : ''}" data-quota-window="${w.r}" tabindex="0" aria-selected="${selected}">`
+        + `<td><span class="quota-window-cell" title="${esc(formatQuotaDateTime(w.s) + ' → ' + formatQuotaDateTime(w.r))}">${esc(formatQuotaRange(w.s, w.r, activeSeries.k))}${isLive ? `<span class="quota-state-pill is-live">${esc(t('Live'))}</span>` : ''}</span></td>`
+        + `<td><span class="share-pct-cell"><strong class="quota-tone-${tone}">${pct.toFixed(1)}%</strong><span class="share-mini-bar"><i style="width:${pct.toFixed(1)}%;background:${quotaStrokeVar(tone)}"></i></span></span></td>`
+        + `<td title="${esc(tokTitle)}">${tokCell}</td>`
+        + `<td>${(w.c > 0 || w.t > 0) ? money(w.c || 0) : '—'}</td>`
+        + `<td>${topMemberHtml}</td>`
+        + `<td><span class="quota-src-tag${w.src === 'log429' ? ' is-429' : ''}">${esc(quotaSourceLabel(w.src))}</span></td>`
+        + `</tr>`;
+    }).join('');
+  }
+
+  // 7. KPI strip, member breakdown, and primary SVG curve
+  renderQuotaWindowDetails(sel, nowSec);
+  syncQuotaSegmentedIndicators(snapIndicators);
+}
+
 let uploadData = null;
 let uploadFetching = false;
 let uploadFailed = false;
@@ -2922,7 +3999,8 @@ async function refreshUploads() {
 
 function renderDevices() {
   const isShareMode = state.tab === 'share' && state.user === 'all';
-  const list = isShareMode
+  const isOverviewQuotaMode = state.tab === 'quota' && state.user === 'all';
+  const list = (isShareMode || isOverviewQuotaMode)
     ? allDevicesList
     : users().flatMap((user) => user.devices.map((device) => ({ ...device, owner: user.name })));
   $('devices-total').textContent = list.length + ' ' + t('connected'); $('devices-empty').hidden = list.length > 0;
@@ -2948,6 +4026,11 @@ function renderControls({ includeNav = false, navImmediate = false, immediateAll
   lastUserForControls = state.user;
   const shareTabBtn = $('tab-share');
   if (shareTabBtn) shareTabBtn.hidden = state.user !== 'all';
+  const quotaTabBtn = $('tab-quota');
+  const quotaTabVisible = Boolean(state.data && hasQuotaForUser(state.user));
+  const quotaTabVisChanged = quotaTabVisible !== lastQuotaTabVisible;
+  lastQuotaTabVisible = quotaTabVisible;
+  if (quotaTabBtn) quotaTabBtn.hidden = !quotaTabVisible;
   for (const [attribute, prop, value] of [
     ['tab', 'tab', state.tab],
     ['period', 'period', state.period],
@@ -2965,15 +4048,16 @@ function renderControls({ includeNav = false, navImmediate = false, immediateAll
   $('usage-view').hidden = state.tab !== 'usage';
   $('models-view').hidden = state.tab !== 'models';
   $('share-view').hidden = state.tab !== 'share';
+  if ($('quota-view')) $('quota-view').hidden = state.tab !== 'quota';
   const rangeTabs = document.querySelector('.range-tabs');
-  if (rangeTabs) rangeTabs.hidden = state.tab === 'share';
-  if (tabChanged) triggerViewReveal(state.tab === 'usage' ? $('usage-view') : state.tab === 'models' ? $('models-view') : $('share-view'));
+  if (rangeTabs) rangeTabs.hidden = state.tab === 'share' || state.tab === 'quota';
+  if (tabChanged) triggerViewReveal(state.tab === 'usage' ? $('usage-view') : state.tab === 'models' ? $('models-view') : state.tab === 'share' ? $('share-view') : $('quota-view'));
   const items = [];
   if (includeNav) items.push({ container: $('user-tabs'), selector: 'button.active', indicatorClass: 'nav-indicator', immediate: immediateAll || navImmediate });
   document.querySelectorAll('.segmented').forEach((seg) => {
     const snapSeg = immediateAll
-      || (userChanged && seg.classList.contains('section-tabs'))
-      || (tabChanged && (seg.closest('#usage-view') !== null || seg.closest('#share-view') !== null));
+      || ((userChanged || quotaTabVisChanged) && seg.classList.contains('section-tabs'))
+      || (tabChanged && (seg.closest('#usage-view') !== null || seg.closest('#share-view') !== null || seg.closest('#quota-view') !== null));
     items.push({ container: seg, selector: 'button.active', indicatorClass: 'seg-indicator', immediate: snapSeg });
   });
   syncIndicators(items);
@@ -3002,6 +4086,14 @@ function flushActiveTab() {
     }
     renderMonthlyShare();
     dirtyViews.share = false;
+  } else if (state.tab === 'quota') {
+    if (!dirtyViews.quota) {
+      syncUrl();
+      syncQuotaSegmentedIndicators(true);
+      return;
+    }
+    renderQuotaView({ snapIndicators: true });
+    dirtyViews.quota = false;
   }
 }
 
@@ -3012,6 +4104,9 @@ function validateStateForData() {
     contextChanged = true;
   }
   if (state.user !== 'all' && state.tab === 'share') {
+    state.tab = 'usage';
+  }
+  if (state.tab === 'quota' && !hasQuotaForUser(state.user)) {
     state.tab = 'usage';
   }
   if (state.device !== 'all' && !deviceIndexByScope.get(state.user)?.has(state.device)) {
@@ -3060,6 +4155,7 @@ function render({ immediateIndicators = false } = {}) {
   dirtyViews.usage = true;
   dirtyViews.models = true;
   dirtyViews.share = true;
+  dirtyViews.quota = true;
   dirtyUsage.heat = true;
   dirtyUsage.day = true;
   dirtyUsage.chart = true;
@@ -3074,6 +4170,9 @@ function render({ immediateIndicators = false } = {}) {
   }
   if (state.tab !== 'share') {
     hideShareChartTooltip();
+  }
+  if (state.tab !== 'quota') {
+    hideQuotaChartTooltip();
   }
   flushActiveTab();
   renderDevices();
@@ -3106,8 +4205,66 @@ async function refresh() {
 
 document.addEventListener('click', (event) => {
   if (suppressHeat3dClick && event.target.closest('#heat-3d')) return;
-  const target = event.target.closest('[data-user],[data-tab],[data-period],[data-view],[data-metric],[data-share-metric],[data-share-curve],[data-share-scope],[data-share-series],[data-day],[data-sort],[data-series],[data-share-user],#share-select-all,#share-deselect-all,#share-legend-hide-all,#share-legend-reset,#legend-more,#legend-hide-all,#legend-reset');
+  const target = event.target.closest('[data-user],[data-tab],[data-period],[data-view],[data-metric],[data-share-metric],[data-share-curve],[data-share-scope],[data-share-series],[data-quota-provider],[data-quota-kind],[data-quota-pool],[data-quota-account],[data-quota-window],[data-day],[data-sort],[data-series],[data-share-user],#share-open-quota,#share-select-all,#share-deselect-all,#share-legend-hide-all,#share-legend-reset,#legend-more,#legend-hide-all,#legend-reset');
   if (!target || target.disabled || !state.data) return;
+  if (target.id === 'share-open-quota') {
+    const acctId = target.dataset.openQuotaAccount;
+    if (!acctId) return;
+    const allSeries = getQuotaSeriesForUser('all');
+    const matched = allSeries.filter((s) => s.a === acctId);
+    if (matched.length === 0) return;
+    hideShareChartTooltip();
+    state.quotaProvider = matched[0].pr || 'antigravity';
+    state.quotaAccount = acctId;
+    state.quotaWindowKey = '';
+    if (matched.some((s) => s.k === '5h')) state.quotaKind = '5h';
+    else state.quotaKind = matched[0].k || '7d';
+    state.tab = 'quota';
+    dirtyViews.quota = true;
+    renderProfile({ syncNav: false });
+    renderDevices();
+    renderControls();
+    renderQuotaView({ persist: true, snapIndicators: true });
+    dirtyViews.quota = false;
+    return;
+  }
+  if (target.dataset.quotaProvider !== undefined) {
+    const nextProv = target.dataset.quotaProvider;
+    if (state.quotaProvider === nextProv) return;
+    state.quotaProvider = nextProv;
+    state.quotaWindowKey = '';
+    renderQuotaView({ persist: true });
+    return;
+  }
+  if (target.dataset.quotaKind !== undefined) {
+    const nextKind = target.dataset.quotaKind;
+    if (state.quotaKind === nextKind) return;
+    state.quotaKind = nextKind;
+    state.quotaWindowKey = '';
+    renderQuotaView({ persist: true });
+    return;
+  }
+  if (target.dataset.quotaPool !== undefined) {
+    const nextPool = target.dataset.quotaPool;
+    if (state.quotaPool === nextPool) return;
+    state.quotaPool = nextPool;
+    state.quotaWindowKey = '';
+    renderQuotaView({ persist: true });
+    return;
+  }
+  if (target.dataset.quotaAccount !== undefined) {
+    const nextAcct = target.dataset.quotaAccount;
+    if (state.quotaAccount === nextAcct) return;
+    state.quotaAccount = nextAcct;
+    state.quotaWindowKey = '';
+    renderQuotaView({ persist: true });
+    return;
+  }
+  if (target.dataset.quotaWindow !== undefined) {
+    if (state.quotaWindowKey === target.dataset.quotaWindow) return;
+    selectQuotaWindowInPlace(target.dataset.quotaWindow);
+    return;
+  }
   if (target.dataset.shareScope !== undefined) {
     const nextScope = target.dataset.shareScope;
     if (state.shareScope === nextScope) return;
@@ -3251,6 +4408,7 @@ document.addEventListener('click', (event) => {
   if (target.dataset.tab) {
     const nextTab = target.dataset.tab;
     if (nextTab === 'share' && state.user !== 'all') return;
+    if (nextTab === 'quota' && !hasQuotaForUser(state.user)) return;
     if (state.tab === nextTab) return;
     const prevTab = state.tab;
     if (prevTab === 'usage') {
@@ -3260,12 +4418,14 @@ document.addEventListener('click', (event) => {
       hideChartTooltip();
     } else if (prevTab === 'share') {
       hideShareChartTooltip();
+    } else if (prevTab === 'quota') {
+      hideQuotaChartTooltip();
     }
     state.tab = nextTab;
     savePrefs();
     syncUrl();
     if (prevTab === 'share') renderProfile({ syncNav: false });
-    if (prevTab === 'share' || nextTab === 'share') renderDevices();
+    if (prevTab === 'share' || nextTab === 'share' || prevTab === 'quota' || nextTab === 'quota') renderDevices();
     renderControls();
     flushActiveTab();
     return;
@@ -3313,6 +4473,8 @@ document.addEventListener('click', (event) => {
     if (state.user === target.dataset.user) return;
     state.user = target.dataset.user;
     if (state.user !== 'all' && state.tab === 'share') state.tab = 'usage';
+    if (state.tab === 'quota' && !hasQuotaForUser(state.user)) state.tab = 'usage';
+    state.quotaWindowKey = '';
     state.device = 'all';
     state.provider = 'all';
     state.showAllLegend = false;
@@ -3550,9 +4712,50 @@ $('share-daily-chart').addEventListener('keydown', (event) => {
   event.preventDefault();
   inspectShareChart(Math.max(0, Math.min(state.shareChartRows.length - 1, index)));
 });
+$('quota-window-chart').addEventListener('pointerenter', (event) => { if (event.pointerType !== 'touch') measureQuotaChartRect(); });
+$('quota-window-chart').addEventListener('pointermove', (event) => {
+  if (event.pointerType === 'touch' || !state.quotaChartPoints.length) return;
+  pendingQuotaChartMoveX = event.clientX;
+  if (quotaChartMoveRaf) return;
+  quotaChartMoveRaf = requestAnimationFrame(() => {
+    quotaChartMoveRaf = 0;
+    if (pendingQuotaChartMoveX === null) return;
+    const x = pendingQuotaChartMoveX;
+    pendingQuotaChartMoveX = null;
+    const idx = quotaPointIndexFromClientX(x);
+    if (idx !== lastQuotaHoveredIndex) inspectQuotaChart(idx);
+  });
+});
+$('quota-window-chart').addEventListener('pointerleave', (event) => { if (event.pointerType !== 'touch') hideQuotaChartTooltip(); });
+$('quota-window-chart').addEventListener('pointercancel', hideQuotaChartTooltip);
+$('quota-window-chart').addEventListener('click', (event) => {
+  measureQuotaChartRect();
+  const index = quotaPointIndexFromClientX(event.clientX);
+  if (state.quotaChartPoints[index]) inspectQuotaChart(index);
+});
+$('quota-window-chart').addEventListener('keydown', (event) => {
+  if (!state.quotaChartPoints.length) return;
+  let index = lastQuotaHoveredIndex;
+  if (event.key === 'ArrowRight') index = index < 0 ? 0 : index + 1;
+  else if (event.key === 'ArrowLeft') index = index < 0 ? state.quotaChartPoints.length - 1 : index - 1;
+  else if (event.key === 'Home') index = 0;
+  else if (event.key === 'End') index = state.quotaChartPoints.length - 1;
+  else if (event.key === 'Escape') { hideQuotaChartTooltip(); return; }
+  else return;
+  event.preventDefault();
+  inspectQuotaChart(Math.max(0, Math.min(state.quotaChartPoints.length - 1, index)));
+});
+$('quota-history-list').addEventListener('keydown', (event) => {
+  if (event.key !== 'Enter' && event.key !== ' ') return;
+  const row = event.target.closest('tr[data-quota-window]');
+  if (!row) return;
+  event.preventDefault();
+  selectQuotaWindowInPlace(row.dataset.quotaWindow);
+});
 document.addEventListener('pointerdown', (event) => {
   if (!event.target.closest('#usage-chart,#chart-tooltip')) hideChartTooltip();
   if (!event.target.closest('#share-daily-chart,#share-chart-tooltip')) hideShareChartTooltip();
+  if (!event.target.closest('#quota-window-chart,#quota-chart-tooltip')) hideQuotaChartTooltip();
 });
 $('heatmap').addEventListener('keydown', (event) => {
   const delta = { ArrowLeft: -7, ArrowRight: 7, ArrowUp: -1, ArrowDown: 1 }[event.key];
@@ -3603,6 +4806,7 @@ function handleResize() {
   resizeRaf = 0;
   chartRectCache = null;
   shareChartRectCache = null;
+  quotaChartRectCache = null;
   if (!state.data) return;
   if (state.tab === 'usage') {
     const svg = $('usage-chart');
@@ -3613,16 +4817,26 @@ function handleResize() {
     if (isOverflow && !heatScrollWasOverflow) scrollHeatToEnd();
     heatScrollWasOverflow = isOverflow;
     dirtyViews.share = true;
+    dirtyViews.quota = true;
   } else if (state.tab === 'share') {
     dirtyUsage.chart = true;
     dirtyViews.usage = true;
+    dirtyViews.quota = true;
     const shareSvg = $('share-daily-chart');
     const nextShareWidth = shareSvg ? Math.round(shareSvg.getBoundingClientRect().width) : 0;
     if (nextShareWidth > 0 && nextShareWidth !== lastShareChartRenderWidth) renderShareChart({ animate: false });
+  } else if (state.tab === 'quota') {
+    dirtyUsage.chart = true;
+    dirtyViews.usage = true;
+    dirtyViews.share = true;
+    const quotaSvg = $('quota-window-chart');
+    const nextQuotaWidth = quotaSvg ? Math.round(quotaSvg.getBoundingClientRect().width) : 0;
+    if (nextQuotaWidth > 0 && nextQuotaWidth !== lastQuotaChartRenderWidth) renderQuotaChart({ animate: false });
   } else {
     dirtyUsage.chart = true;
     dirtyViews.usage = true;
     dirtyViews.share = true;
+    dirtyViews.quota = true;
   }
   syncAllIndicators(true);
 }

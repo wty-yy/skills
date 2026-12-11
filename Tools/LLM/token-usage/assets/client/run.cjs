@@ -48,6 +48,16 @@ function getAgyAccounts() {
   return agyAccounts;
 }
 
+let quotaWindows = null;
+let quotaWindowsLoaded = false;
+function getQuotaWindows() {
+  if (!quotaWindowsLoaded) {
+    quotaWindowsLoaded = true;
+    try { quotaWindows = require('./quota-windows.cjs'); } catch {}
+  }
+  return quotaWindows;
+}
+
 const MAX_JSON_BODY_BYTES = 2 * 1024 * 1024;
 const AGY_BUDGET_MARGIN_BYTES = 16 * 1024;
 const GZIP_MIN_BYTES = 1024;
@@ -439,24 +449,26 @@ function isIdleDeltaPatch(patch) {
   return patch.every((op) => op && op.path === '/updatedAt');
 }
 
-function patchGlobalFetch({ autoUpdateEnabled = false, isOnce = false, localClientVersion = null } = {}) {
+function patchGlobalFetch({ autoUpdateEnabled = false, isOnce = false, isDryRun = false, localClientVersion = null } = {}) {
   const originalFetch = globalThis.fetch;
   if (typeof originalFetch !== 'function') return;
 
   let targetKey = null;
-  let hubCaps = { gzip: 0, heartbeat: 0, agyDelta: 0 };
+  let hubCaps = { gzip: 0, heartbeat: 0, agyDelta: 0, quotaWindows: 0 };
   let gzipRejected = false;
   let ackedAgyDayHashes = new Map();
   let ackedAgyAccountsKey = '';
+  let ackedQuotaWindowHashes = new Map();
   let lastSentDisplayName = undefined;
 
   const autoUpdateActive = Boolean(autoUpdateEnabled && updater && localClientVersion);
 
   const resetHubState = () => {
-    hubCaps = { gzip: 0, heartbeat: 0, agyDelta: 0 };
+    hubCaps = { gzip: 0, heartbeat: 0, agyDelta: 0, quotaWindows: 0 };
     gzipRejected = false;
     ackedAgyDayHashes = new Map();
     ackedAgyAccountsKey = '';
+    ackedQuotaWindowHashes = new Map();
     lastSentDisplayName = undefined;
   };
 
@@ -467,6 +479,7 @@ function patchGlobalFetch({ autoUpdateEnabled = false, isOnce = false, localClie
     hubCaps.gzip = !gzipRejected && (caps.gzip === 1 || caps.gzip === true) ? 1 : 0;
     hubCaps.heartbeat = caps.heartbeat === 1 || caps.heartbeat === true ? 1 : 0;
     hubCaps.agyDelta = caps.agyDelta === 1 || caps.agyDelta === true ? 1 : 0;
+    hubCaps.quotaWindows = caps.quotaWindows === 1 || caps.quotaWindows === true ? 1 : 0;
   };
 
   const extractAuthHeaders = (hdrs) => {
@@ -570,6 +583,8 @@ function patchGlobalFetch({ autoUpdateEnabled = false, isOnce = false, localClie
     const configuredName = process.env.TOKEN_MONITOR_DEVICE_NAME || '';
     const agy = getAgyAccounts();
     const agyEnabled = Boolean(agy && String(process.env.TOKEN_MONITOR_AGY_ACCOUNTS_ENABLED ?? '1') !== '0');
+    const qwMod = getQuotaWindows();
+    const quotaEnabled = Boolean(qwMod && String(process.env.TOKEN_MONITOR_QUOTA_WINDOWS_ENABLED ?? '1') !== '0');
 
     if (isFullIngest) {
       if (Array.isArray(parsed?.history?.daily)) {
@@ -603,6 +618,28 @@ function patchGlobalFetch({ autoUpdateEnabled = false, isOnce = false, localClie
         } catch {}
       }
 
+      const pendingQuotaHashes = new Map();
+      if (quotaEnabled) {
+        try {
+          const baseBytes = Buffer.byteLength(changed ? JSON.stringify(nextPayload) : options.body, 'utf8');
+          const quotaBudget = Math.min(512 * 1024, Math.max(0, MAX_JSON_BODY_BYTES - AGY_BUDGET_MARGIN_BYTES - baseBytes));
+          if (quotaBudget > 256) {
+            const qw = await qwMod.collectQuotaWindowsPayload({
+              stateDir,
+              historyDaily: Array.isArray(latestHistoryDaily) ? latestHistoryDaily : [],
+              maxBytes: quotaBudget,
+              collectWindowHashes: pendingQuotaHashes,
+              fetchFn: originalFetch,
+              skipLiveProbes: isDryRun
+            });
+            if (qw && Array.isArray(qw.windows) && qw.windows.length > 0) {
+              nextPayload = { ...nextPayload, quotaWindows: qw };
+              changed = true;
+            }
+          }
+        } catch {}
+      }
+
       const bodyStr = changed ? JSON.stringify(nextPayload) : options.body;
       const res = await sendWithOptionalGzip(parsedUrl.toString(), options, headers, bodyStr);
       if (res.status === 409) {
@@ -610,6 +647,7 @@ function patchGlobalFetch({ autoUpdateEnabled = false, isOnce = false, localClie
       } else if (res.ok) {
         ackedAgyDayHashes = pendingDayHashes;
         ackedAgyAccountsKey = pendingAccountsKey;
+        ackedQuotaWindowHashes = pendingQuotaHashes;
         if (configuredName) lastSentDisplayName = configuredName;
         if (typeof res.clone === 'function') {
           const ack = await res.clone().json().catch(() => null);
@@ -654,11 +692,37 @@ function patchGlobalFetch({ autoUpdateEnabled = false, isOnce = false, localClie
       } catch {}
     }
 
+    const pendingQuotaHashes = new Map();
+    let hasQuotaSidecar = false;
+    if (quotaEnabled && hubCaps.quotaWindows === 1) {
+      try {
+        const baseBytes = Buffer.byteLength(changed ? JSON.stringify(nextPayload) : options.body, 'utf8');
+        const quotaBudget = Math.min(512 * 1024, Math.max(0, MAX_JSON_BODY_BYTES - AGY_BUDGET_MARGIN_BYTES - baseBytes));
+        if (quotaBudget > 256) {
+          const qw = await qwMod.collectQuotaWindowsPayload({
+            stateDir,
+            historyDaily: Array.isArray(latestHistoryDaily) ? latestHistoryDaily : [],
+            maxBytes: quotaBudget,
+            ackedWindowHashes: ackedQuotaWindowHashes,
+            collectWindowHashes: pendingQuotaHashes,
+            fetchFn: originalFetch,
+            skipLiveProbes: isDryRun
+          });
+          if (qw && Array.isArray(qw.windows) && qw.windows.length > 0) {
+            nextPayload = { ...nextPayload, quotaWindows: qw };
+            hasQuotaSidecar = true;
+            changed = true;
+          }
+        }
+      } catch {}
+    }
+
     // Idle heartbeat conversion when delta only touches /updatedAt (or empty) and zero sidecar changes
     if (
       hubCaps.heartbeat === 1
       && !sendDisplayName
       && !hasAgySidecar
+      && !hasQuotaSidecar
       && isIdleDeltaPatch(parsed.patch)
       && typeof parsed.deviceId === 'string' && parsed.deviceId.length > 0
       && typeof parsed.baseRevision === 'string' && parsed.baseRevision.length > 0
@@ -693,6 +757,9 @@ function patchGlobalFetch({ autoUpdateEnabled = false, isOnce = false, localClie
         ackedAgyDayHashes.set(date, hash);
       }
       if (pendingAccountsKey) ackedAgyAccountsKey = pendingAccountsKey;
+      for (const [winKey, hash] of pendingQuotaHashes.entries()) {
+        ackedQuotaWindowHashes.set(winKey, hash);
+      }
       if (sendDisplayName) lastSentDisplayName = configuredName;
       if (typeof res.clone === 'function') {
         const ack = await res.clone().json().catch(() => null);
@@ -713,7 +780,7 @@ function applyPreloadPatches(explicitRoot, { autoUpdateEnabled = false, isOnce =
     try { agy.startAuthWatcher({ stateDir }); } catch {}
   }
 
-  patchGlobalFetch({ autoUpdateEnabled, isOnce, localClientVersion });
+  patchGlobalFetch({ autoUpdateEnabled, isOnce, isDryRun, localClientVersion });
 
   const tmRoot = resolveTokenMonitorRoot(explicitRoot);
   if (tmRoot) {

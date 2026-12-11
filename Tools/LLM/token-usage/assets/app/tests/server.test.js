@@ -478,7 +478,7 @@ test('gzip ingest charges wire bytes, rejects zip bombs with 413 and unsupported
   assert.equal(okRes.status, 200);
   const okAck = await okRes.json();
   assert.equal(okAck.ok, true);
-  assert.deepEqual(okAck.capabilities, { gzip: 1, heartbeat: 1, agyDelta: 1 });
+  assert.deepEqual(okAck.capabilities, { gzip: 1, heartbeat: 1, agyDelta: 1, quotaWindows: 1 });
 
   const traffic = await (await request('/api/public/uploads')).json();
   assert.equal(traffic.todayBytes, gzipped.length);
@@ -546,7 +546,7 @@ test('delta ingest, sidecar agyAccounts/displayName, legacy client compat gate a
   assert.equal(legacyRes.status, 200);
   const legacyAck = await legacyRes.json();
   assert.equal(legacyAck.upload, undefined, 'legacy client with displayName must not get upload baseline');
-  assert.deepEqual(legacyAck.capabilities, { gzip: 1, heartbeat: 1, agyDelta: 1 });
+  assert.deepEqual(legacyAck.capabilities, { gzip: 1, heartbeat: 1, agyDelta: 1, quotaWindows: 1 });
 
   // Stock upstream client with neither displayName nor agyAccounts DOES get upload baseline
   const stockRes = await fetch(baseUrl + '/api/ingest', {
@@ -725,7 +725,7 @@ test('heartbeat echoes baseline, rejects midnight rollover with 409, and expired
     ok: true,
     deviceId: 'hb-dev-1',
     upload: { version: 1, revision: rev },
-    capabilities: { gzip: 1, heartbeat: 1, agyDelta: 1 }
+    capabilities: { gzip: 1, heartbeat: 1, agyDelta: 1, quotaWindows: 1 }
   });
   const afterHb = await (await request('/api/public/stats')).json();
   assert.equal(afterHb.users[0].devices[0].updatedAt, '2026-12-11T15:30:00.000Z');
@@ -978,7 +978,7 @@ test('client-update API advertises clientVersion in ingest/delta/heartbeat ACKs 
   });
   assert.equal(ingestRes.status, 200);
   const ingestAck = await ingestRes.json();
-  assert.deepEqual(ingestAck.capabilities, { gzip: 1, heartbeat: 1, agyDelta: 1, clientVersion: v1 });
+  assert.deepEqual(ingestAck.capabilities, { gzip: 1, heartbeat: 1, agyDelta: 1, quotaWindows: 1, clientVersion: v1 });
 
   const p2 = structuredClone(p1);
   p2.today.totalTokens = 200;
@@ -997,7 +997,7 @@ test('client-update API advertises clientVersion in ingest/delta/heartbeat ACKs 
   });
   assert.equal(deltaRes.status, 200);
   const deltaAck = await deltaRes.json();
-  assert.deepEqual(deltaAck.capabilities, { gzip: 1, heartbeat: 1, agyDelta: 1, clientVersion: v1 });
+  assert.deepEqual(deltaAck.capabilities, { gzip: 1, heartbeat: 1, agyDelta: 1, quotaWindows: 1, clientVersion: v1 });
 
   const hbRes = await fetch(baseUrl + '/api/ingest/heartbeat', {
     method: 'POST',
@@ -1006,7 +1006,7 @@ test('client-update API advertises clientVersion in ingest/delta/heartbeat ACKs 
   });
   assert.equal(hbRes.status, 200);
   const hbAck = await hbRes.json();
-  assert.deepEqual(hbAck.capabilities, { gzip: 1, heartbeat: 1, agyDelta: 1, clientVersion: v1 });
+  assert.deepEqual(hbAck.capabilities, { gzip: 1, heartbeat: 1, agyDelta: 1, quotaWindows: 1, clientVersion: v1 });
 
   // Gzipped 200 response with ETag and Cache-Control: no-store
   const gzResp = await rawHttpGet(port, '/api/client-update', {
@@ -1142,4 +1142,564 @@ test('client-update hot-reloads after 5s throttle and safely returns 404 on miss
   const missingResp = await missingFix.request('/api/client-update', users[0]);
   assert.equal(missingResp.status, 404);
   assert.equal((await missingResp.json()).error, 'client_release_unavailable');
+});
+
+test('quotaWindows ingest/delta merge, jitter clustering, monotonic envelope, multi-user idempotency, aliases and hint isolation', async (t) => {
+  const nowMs = Date.parse('2026-12-11T15:00:00Z');
+  const nowSec = Math.floor(nowMs / 1000);
+  const agyShared = 'agy_a1b2c3d4e5f6';
+  const agyUnconf = 'agy_223344556677';
+  const codexNamed = 'codex_112233445566';
+  const codexAuto = 'codex_6677889900aa';
+
+  const groupsDir = fs.mkdtempSync(path.join(os.tmpdir(), 'token-quota-groups-'));
+  t.after(() => fs.rmSync(groupsDir, { recursive: true, force: true }));
+  const groupsFile = path.join(groupsDir, 'groups.json');
+  fs.writeFileSync(groupsFile, JSON.stringify({
+    accounts: {
+      [agyShared]: { alias: '共享账号 Alpha' },
+      [codexNamed]: { alias: '共享 Codex Pro' }
+    },
+    groups: []
+  }));
+
+  const { app, request, dir } = await fixture(t, { groupsFile, now: () => nowMs });
+  const baseUrl = `http://127.0.0.1:${app.server.address().port}`;
+
+  // Empty server omits quotaWindows completely
+  const emptyStats = await (await request('/api/public/stats')).json();
+  assert.equal(Object.hasOwn(emptyStats, 'quotaWindows'), false);
+
+  const w5hStart = nowSec - 120 * 60;
+  const w5hReset = w5hStart + 300 * 60;
+  const w5hLog429Start = w5hStart - 10 * 3600;
+  const w5hLog429Reset = w5hLog429Start + 300 * 60;
+  const w7dStart = nowSec - 2 * 86400;
+  const w7dReset = w7dStart + 10080 * 60;
+
+  const baseA = payload('pc-a1', 1000);
+  const firstIngest = await fetch(baseUrl + '/api/ingest', {
+    method: 'POST',
+    headers: {
+      Authorization: `Bearer ${users[0].token}`,
+      'content-type': 'application/json',
+      'x-token-monitor-upload': '1',
+      'x-token-usage-agy-delta': '1',
+      'x-token-monitor-response': 'minimal'
+    },
+    body: JSON.stringify({
+      ...baseA,
+      quotaWindows: {
+        version: 1,
+        accounts: {
+          [agyShared]: { provider: 'antigravity', hint: 'a***1@e***', plan: 'Google AI Ultra' },
+          [agyUnconf]: { provider: 'antigravity', hint: 'b***9@e***', plan: 'Google AI Ultra' },
+          [codexNamed]: { provider: 'codex', hint: 'c***x@o***', plan: 'Pro' },
+          [codexAuto]: { provider: 'codex', hint: 'd***2@o***', plan: 'Plus' }
+        },
+        windows: [
+          {
+            provider: 'antigravity',
+            accountKey: agyShared,
+            pool: 'gemini',
+            poolLabel: 'Gemini',
+            kind: '5h',
+            windowMin: 300,
+            startSec: w5hStart,
+            resetSec: w5hReset,
+            plan: 'Google AI Ultra',
+            source: 'oauth',
+            observedAtSec: nowSec - 600,
+            pts: [[15, 125], [75, 372]],
+            tokens: 100_000,
+            cost: 1.23456,
+            messages: 10
+          },
+          {
+            provider: 'antigravity',
+            accountKey: agyUnconf,
+            pool: 'gemini',
+            poolLabel: 'Gemini',
+            kind: '5h',
+            windowMin: 300,
+            startSec: w5hLog429Start,
+            resetSec: w5hLog429Reset,
+            plan: 'Google AI Ultra',
+            source: 'log429',
+            observedAtSec: w5hLog429Reset - 3600,
+            pts: [[240, 1000]],
+            tokens: 50_000,
+            cost: 0.5,
+            messages: 5
+          },
+          {
+            provider: 'codex',
+            accountKey: codexNamed,
+            pool: 'codex',
+            poolLabel: 'Codex',
+            kind: '7d',
+            windowMin: 10080,
+            startSec: w7dStart,
+            resetSec: w7dReset,
+            plan: 'Pro',
+            source: 'codex_jsonl',
+            observedAtSec: nowSec - 300,
+            // Stale-session drop: 420 -> 210 must be flattened by monotonic running-max!
+            pts: [[60, 100], [180, 420], [240, 210], [300, 500]],
+            tokens: 250_000,
+            cost: 4.5,
+            messages: 20
+          },
+          {
+            provider: 'codex',
+            accountKey: codexAuto,
+            pool: 'codex',
+            poolLabel: 'Codex',
+            kind: '7d',
+            windowMin: 10080,
+            startSec: w7dStart,
+            resetSec: w7dReset,
+            plan: 'Plus',
+            source: 'codex_jsonl',
+            observedAtSec: nowSec - 300,
+            pts: [[120, 300]],
+            tokens: 10_000,
+            cost: 0.2,
+            messages: 2
+          }
+        ]
+      }
+    })
+  });
+  assert.equal(firstIngest.status, 200);
+  const firstAck = await firstIngest.json();
+  assert.equal(firstAck.capabilities.quotaWindows, 1);
+  assert.ok(firstAck.upload?.revision);
+
+  // Repeating identical captureQuotaWindows is idempotent (changed === false)
+  const repeatRes = app.archive.captureQuotaWindows('user-a', 'pc-a1', {
+    version: 1,
+    windows: [{
+      provider: 'codex',
+      accountKey: codexAuto,
+      pool: 'codex',
+      poolLabel: 'Codex',
+      kind: '7d',
+      windowMin: 10080,
+      startSec: w7dStart,
+      resetSec: w7dReset,
+      plan: 'Plus',
+      source: 'codex_jsonl',
+      observedAtSec: nowSec - 300,
+      pts: [[120, 300]],
+      tokens: 10_000,
+      cost: 0.2,
+      messages: 2
+    }]
+  }, nowMs);
+  assert.equal(repeatRes.changed, false);
+
+  // Delta ingest from user-a:pc-a1 with:
+  // - +120s jitter on 5h window (<= 300s -> merges into same window, replaces usage idempotently!)
+  // - oauth upgrading log429 window within +200s -> source becomes 'oauth'
+  // - -600s jitter on 7d codex window (<= 900s -> merges into same 7d window!)
+  // - +600s shift on 5h window (> 300s -> creates distinct window!)
+  const nextA = structuredClone(baseA);
+  nextA.today.totalTokens = 1200;
+  nextA.month.totalTokens = 1200;
+  nextA.allTime.totalTokens = 1200;
+  const deltaRes = await fetch(baseUrl + '/api/ingest/delta', {
+    method: 'POST',
+    headers: {
+      Authorization: `Bearer ${users[0].token}`,
+      'content-type': 'application/json',
+      'x-token-monitor-upload': '1',
+      'x-token-usage-agy-delta': '1',
+      'x-token-monitor-response': 'minimal'
+    },
+    body: JSON.stringify({
+      deviceId: 'pc-a1',
+      baseRevision: firstAck.upload.revision,
+      patch: statsPatch(baseA, nextA),
+      quotaWindows: {
+        version: 1,
+        windows: [
+          {
+            provider: 'antigravity',
+            accountKey: agyShared,
+            pool: 'gemini',
+            poolLabel: 'Gemini',
+            kind: '5h',
+            windowMin: 300,
+            startSec: w5hStart + 120,
+            resetSec: w5hReset + 120,
+            plan: 'Google AI Ultra',
+            source: 'log429', // lower precedence than existing oauth -> must keep 'oauth'!
+            observedAtSec: nowSec - 200,
+            pts: [[73, 350], [120, 500]], // 73+2=75 (350<372 -> stays 372), 120+2=122 (500)
+            tokens: 120_000, // replaces 100_000, does NOT sum to 220_000!
+            cost: 1.5,
+            messages: 12
+          },
+          {
+            provider: 'antigravity',
+            accountKey: agyUnconf,
+            pool: 'gemini',
+            poolLabel: 'Gemini',
+            kind: '5h',
+            windowMin: 300,
+            startSec: w5hLog429Start + 200,
+            resetSec: w5hLog429Reset + 200,
+            plan: 'Google AI Ultra',
+            source: 'oauth', // upgrades existing log429!
+            observedAtSec: w5hLog429Reset - 100,
+            pts: [[100, 600]],
+            tokens: 55_000,
+            cost: 0.55,
+            messages: 6
+          },
+          {
+            provider: 'codex',
+            accountKey: codexNamed,
+            pool: 'codex',
+            poolLabel: 'Codex',
+            kind: '7d',
+            windowMin: 10080,
+            startSec: w7dStart - 600,
+            resetSec: w7dReset - 600,
+            plan: 'Pro',
+            source: 'codex_jsonl',
+            observedAtSec: nowSec - 100,
+            pts: [[400, 620]],
+            tokens: 300_000,
+            cost: 5.25,
+            messages: 25
+          },
+          {
+            provider: 'antigravity',
+            accountKey: agyShared,
+            pool: 'gemini',
+            poolLabel: 'Gemini',
+            kind: '5h',
+            windowMin: 300,
+            startSec: w5hStart + 600,
+            resetSec: w5hReset + 600, // >300s away -> distinct window
+            plan: 'Google AI Ultra',
+            source: 'rpc',
+            observedAtSec: nowSec,
+            pts: [[10, 50]],
+            tokens: 5_000,
+            cost: 0.05,
+            messages: 1
+          }
+        ]
+      }
+    })
+  });
+  assert.equal(deltaRes.status, 200);
+
+  // Second device for user-a AND another user (user-b) contribute to same shared 5h window
+  assert.equal((await request('/api/ingest', users[0], {
+    ...payload('pc-a2', 200),
+    quotaWindows: {
+      version: 1,
+      windows: [{
+        provider: 'antigravity',
+        accountKey: agyShared,
+        pool: 'gemini',
+        poolLabel: 'Gemini',
+        kind: '5h',
+        windowMin: 300,
+        startSec: w5hStart,
+        resetSec: w5hReset,
+        source: 'oauth',
+        observedAtSec: nowSec - 150,
+        pts: [[150, 410]], // stale drop from 500 -> clamped to 500
+        tokens: 20_000,
+        cost: 0.25,
+        messages: 3
+      }]
+    }
+  })).status, 200);
+
+  assert.equal((await request('/api/ingest', users[1], {
+    ...payload('pc-b1', 300),
+    quotaWindows: {
+      version: 1,
+      windows: [{
+        provider: 'antigravity',
+        accountKey: agyShared,
+        pool: 'gemini',
+        poolLabel: 'Gemini',
+        kind: '5h',
+        windowMin: 300,
+        startSec: w5hStart,
+        resetSec: w5hReset,
+        source: 'oauth',
+        observedAtSec: nowSec - 50,
+        pts: [[191, 840]],
+        tokens: 39_300,
+        cost: 0.55555,
+        messages: 7
+      }]
+    }
+  })).status, 200);
+
+  // Private metadata persisted with 0600 permissions for BOTH agy_* and codex_*
+  const privFile = path.join(dir, 'agy-accounts-private.json');
+  assert.equal(fs.statSync(privFile).mode & 0o777, 0o600);
+  const privMeta = JSON.parse(fs.readFileSync(privFile, 'utf8'));
+  assert.equal(privMeta[agyShared].hint, 'a***1@e***');
+  assert.equal(privMeta[codexNamed].hint, 'c***x@o***');
+  assert.equal(privMeta[codexNamed].provider, 'codex');
+  assert.equal(privMeta[codexNamed].plan, 'Pro');
+
+  // Verify public projection
+  const stats = await (await request('/api/public/stats')).json();
+  const rawStats = JSON.stringify(stats);
+  for (const secret of ['a***1@e***', 'b***9@e***', 'c***x@o***', 'd***2@o***', '"hint"']) {
+    assert.equal(rawStats.includes(secret), false, `private data leaked: ${secret}`);
+  }
+  // snapshot.accounts stays AGY-only (codex_* must not pollute AGY monthly-share accounts)
+  assert.equal(stats.accounts.some((a) => a.id.startsWith('codex_')), false);
+
+  const qw = stats.quotaWindows;
+  assert.equal(qw.v, 1);
+  const acctById = new Map(qw.accounts.map((a) => [a.id, a]));
+  assert.equal(acctById.get(agyShared).alias, '共享账号 Alpha');
+  assert.equal(acctById.get(agyShared).provider, 'antigravity');
+  assert.equal(acctById.get(agyShared).plan, 'Google AI Ultra');
+  assert.equal(acctById.get(agyUnconf).alias, 'AGY 账号 #1');
+  assert.equal(acctById.get(codexNamed).alias, '共享 Codex Pro');
+  assert.equal(acctById.get(codexNamed).provider, 'codex');
+  assert.equal(acctById.get(codexAuto).alias, 'Codex 账号 #1');
+
+  // Check shared AGY 5h series: 2 distinct windows (first jitter-merged, second >300s away)
+  const agySharedSeries = qw.series.find((s) => s.pr === 'antigravity' && s.a === agyShared && s.pl === 'gemini' && s.k === '5h');
+  assert.ok(agySharedSeries);
+  assert.equal(agySharedSeries.w.length, 2);
+  const merged5h = agySharedSeries.w[0];
+  assert.equal(merged5h.s, w5hStart);
+  assert.equal(merged5h.r, w5hReset);
+  assert.equal(merged5h.u, 840);
+  assert.equal(merged5h.src, 'oauth'); // preserved over lower-precedence log429
+  // Monotonic non-decreasing usedTenths in flattened p:
+  for (let i = 3; i < merged5h.p.length; i += 2) {
+    assert.ok(merged5h.p[i] >= merged5h.p[i - 2], `non-monotonic curve: ${JSON.stringify(merged5h.p)}`);
+  }
+  assert.equal(merged5h.p[merged5h.p.length - 1], 840);
+  // Multi-device + multi-user aggregation (user-a = 120k + 20k = 140k, user-b = 39.3k)
+  assert.deepEqual(merged5h.m, {
+    'user-a': [140_000, 1.75],
+    'user-b': [39_300, 0.5556]
+  });
+  assert.equal(merged5h.t, 179_300);
+  assert.equal(merged5h.c, 2.3056);
+
+  // Check log429 upgraded to oauth
+  const agyUnconfSeries = qw.series.find((s) => s.a === agyUnconf && s.k === '5h');
+  assert.equal(agyUnconfSeries.w.length, 1);
+  assert.equal(agyUnconfSeries.w[0].src, 'oauth');
+  assert.equal(agyUnconfSeries.w[0].u, 1000);
+
+  // Check Codex 7d series: jitter-merged (-600s within 900s), monotonic envelope eliminated 420->210 drop
+  const codexSeries = qw.series.find((s) => s.pr === 'codex' && s.a === codexNamed && s.k === '7d');
+  assert.equal(codexSeries.w.length, 1);
+  assert.equal(codexSeries.w[0].u, 620);
+  assert.equal(codexSeries.w[0].t, 300_000);
+  assert.equal(codexSeries.w[0].c, 5.25);
+  for (let i = 3; i < codexSeries.w[0].p.length; i += 2) {
+    assert.ok(codexSeries.w[0].p[i] >= codexSeries.w[0].p[i - 2]);
+  }
+});
+
+test('quotaWindows validation bounds, retention/thinning caps, DELETE cleanup, 60d prune and v1/v2 parity', async (t) => {
+  let nowMs = Date.parse('2026-12-11T15:00:00Z');
+  const nowSec = Math.floor(nowMs / 1000);
+  const { app, request } = await fixture(t, { now: () => nowMs });
+  const agyKey = 'agy_111122223333';
+  const codexKey = 'codex_444455556666';
+
+  const validWin = (overrides = {}) => ({
+    provider: 'antigravity',
+    accountKey: agyKey,
+    pool: 'gemini',
+    poolLabel: 'Gemini',
+    kind: '5h',
+    windowMin: 300,
+    startSec: nowSec - 18000,
+    resetSec: nowSec,
+    plan: 'Google AI Ultra',
+    source: 'oauth',
+    observedAtSec: nowSec - 60,
+    pts: [[30, 200]],
+    tokens: 1000,
+    cost: 0.1,
+    messages: 2,
+    ...overrides
+  });
+
+  // Strict validation rejections -> 400 with zero archive side effects
+  const invalidPayloads = [
+    { version: 2, windows: [validWin()] },
+    { version: 1, accounts: { bad_key: { provider: 'codex' } }, windows: [] },
+    { version: 1, accounts: Object.fromEntries(Array.from({ length: 65 }, (_, i) => [`codex_${i.toString(16).padStart(12, '0')}`, { provider: 'codex' }])), windows: [] },
+    { version: 1, windows: Array.from({ length: 129 }, () => validWin()) },
+    { version: 1, windows: [validWin({ provider: 'openai' })] },
+    { version: 1, windows: [validWin({ accountKey: 'leak@gmail.com' })] },
+    { version: 1, windows: [validWin({ pool: 'Bad Pool!' })] },
+    { version: 1, windows: [validWin({ kind: '24h' })] },
+    { version: 1, windows: [validWin({ windowMin: 30 })] },
+    { version: 1, windows: [validWin({ windowMin: 20161 })] },
+    { version: 1, windows: [validWin({ startSec: nowSec, resetSec: nowSec })] },
+    { version: 1, windows: [validWin({ startSec: nowSec - 70 * 86400 - 18000, resetSec: nowSec - 70 * 86400 })] },
+    { version: 1, windows: [validWin({ startSec: nowSec + 15 * 86400, resetSec: nowSec + 15 * 86400 + 18000 })] },
+    { version: 1, windows: [validWin({ source: 'unknown' })] },
+    { version: 1, windows: [validWin({ pts: Array.from({ length: 49 }, (_, i) => [i * 5, i * 10]) })] },
+    { version: 1, windows: [validWin({ pts: [[316, 100]] })] },
+    { version: 1, windows: [validWin({ pts: [[10, 1001]] })] },
+    { version: 1, windows: [validWin({ tokens: -1 })] },
+    { version: 1, windows: [validWin({ cost: -0.01 })] },
+    { version: 1, windows: [validWin({ messages: -5 })] }
+  ];
+  for (const bad of invalidPayloads) {
+    const res = await request('/api/ingest', users[0], { ...payload('bad-dev', 10), quotaWindows: bad });
+    assert.equal(res.status, 400, `expected 400 for ${JSON.stringify(bad).slice(0, 120)}`);
+  }
+  assert.equal(app.archive.readQuotaWindows(nowMs).length, 0);
+
+  // Retention cap (28 5h windows -> public keeps 24 most recent) + thinning (45 pts -> <=20/36 stored, <=16/32 public)
+  const pts45_5h = Array.from({ length: 45 }, (_, i) => [i * 6, i * 20]);
+  const pts45_7d = Array.from({ length: 45 }, (_, i) => [i * 200, i * 20]);
+  const many5h = Array.from({ length: 28 }, (_, i) => {
+    const r = nowSec - (27 - i) * 6 * 3600;
+    return validWin({
+      startSec: r - 18000,
+      resetSec: r,
+      observedAtSec: r - 60,
+      pts: i === 27 ? pts45_5h : [[30, 100 + i * 10]],
+      tokens: 1000 + i,
+      cost: 0.1
+    });
+  });
+  const win7d = validWin({
+    provider: 'codex',
+    accountKey: codexKey,
+    pool: 'codex',
+    poolLabel: 'Codex',
+    kind: '7d',
+    windowMin: 10080,
+    startSec: nowSec - 10080 * 60,
+    resetSec: nowSec,
+    source: 'codex_jsonl',
+    pts: pts45_7d,
+    tokens: 9000,
+    cost: 0.9
+  });
+  assert.equal((await request('/api/ingest', users[0], {
+    ...payload('dev-cap', 500),
+    quotaWindows: { version: 1, windows: [...many5h, win7d] }
+  })).status, 200);
+
+  const storedRows = app.archive.readQuotaWindows(nowMs);
+  const stored5hLatest = storedRows.filter((r) => r.windowKind === '5h').at(-1);
+  const stored7d = storedRows.find((r) => r.windowKind === '7d');
+  assert.ok(stored5hLatest.pts.length <= 20);
+  assert.ok(stored7d.pts.length <= 36);
+
+  const pubCap = await (await request('/api/public/stats')).json();
+  const s5h = pubCap.quotaWindows.series.find((s) => s.k === '5h');
+  const s7d = pubCap.quotaWindows.series.find((s) => s.k === '7d');
+  assert.equal(s5h.w.length, 24);
+  assert.ok(s5h.w.at(-1).p.length <= 32);
+  assert.equal(s5h.w.at(-1).p.at(-1), 44 * 20);
+  assert.ok(s7d.w[0].p.length <= 64);
+  assert.equal(s7d.w[0].p.at(-1), 44 * 20);
+
+  // DELETE /api/devices/:id cleanup semantics
+  const delFix = await fixture(t, { now: () => nowMs });
+  const winShared = validWin({ pool: 'shared_pool', startSec: nowSec - 18000, resetSec: nowSec, pts: [[20, 300]], tokens: 500, cost: 0.5 });
+  const winCurveOnly = validWin({ pool: 'curve_pool', startSec: nowSec - 18000, resetSec: nowSec, pts: [[20, 400]], tokens: 200, cost: 0.2 });
+  const winEmptyPts = validWin({ pool: 'empty_pts_pool', startSec: nowSec - 18000, resetSec: nowSec, pts: [], tokens: 100, cost: 0.1 });
+  assert.equal((await delFix.request('/api/ingest', users[0], {
+    ...payload('dev-del-1', 100),
+    quotaWindows: { version: 1, windows: [winShared, winCurveOnly, winEmptyPts] }
+  })).status, 200);
+  assert.equal((await delFix.request('/api/ingest', users[1], {
+    ...payload('dev-keep-2', 100),
+    quotaWindows: { version: 1, windows: [{ ...winShared, tokens: 300, cost: 0.3 }] }
+  })).status, 200);
+
+  assert.equal((await delFix.request('/api/devices/dev-del-1', users[0], null, 'DELETE')).status, 200);
+  const afterDel = await (await delFix.request('/api/public/stats')).json();
+  const sharedAfter = afterDel.quotaWindows.series.find((s) => s.pl === 'shared_pool');
+  const curveAfter = afterDel.quotaWindows.series.find((s) => s.pl === 'curve_pool');
+  const emptyAfter = afterDel.quotaWindows.series.find((s) => s.pl === 'empty_pts_pool');
+  assert.deepEqual(sharedAfter.w[0].m, { 'user-b': [300, 0.3] });
+  assert.equal(sharedAfter.w[0].t, 300);
+  assert.ok(curveAfter, 'row with pts must remain intact even after last device deleted');
+  assert.equal(curveAfter.w[0].u, 400);
+  assert.equal(curveAfter.w[0].t, 0);
+  assert.deepEqual(curveAfter.w[0].m, {});
+  assert.equal(emptyAfter, undefined, 'row with empty devices AND empty pts must be deleted');
+  assert.equal(delFix.app.archive.db.prepare("SELECT COUNT(*) AS n FROM quota_windows WHERE pool='empty_pts_pool'").get().n, 0);
+
+  // 60-day throttled prune removes expired windows from SQLite once now advances > 60d
+  nowMs += 61 * 86400 * 1000;
+  const futureSec = Math.floor(nowMs / 1000);
+  assert.equal((await delFix.request('/api/ingest', users[1], {
+    ...payload('dev-keep-2', 200),
+    quotaWindows: {
+      version: 1,
+      windows: [validWin({
+        pool: 'fresh_pool',
+        startSec: futureSec - 18000,
+        resetSec: futureSec,
+        observedAtSec: futureSec - 60,
+        pts: [[10, 150]],
+        tokens: 400,
+        cost: 0.4
+      })]
+    }
+  })).status, 200);
+  const remainingPools = delFix.app.archive.db.prepare('SELECT pool FROM quota_windows ORDER BY pool').all().map((r) => r.pool);
+  assert.deepEqual(remainingPools, ['fresh_pool']);
+
+  // Schema v1 and v2 projection parity for quotaWindows
+  const parityNow = Date.parse('2026-12-11T15:00:00Z');
+  const paritySec = Math.floor(parityNow / 1000);
+  const parityRec = {
+    ...payload('parity-dev', 300),
+    quotaWindows: {
+      version: 1,
+      accounts: { [agyKey]: { provider: 'antigravity', hint: 'p***1@g***', plan: 'Google AI Ultra' } },
+      windows: [{
+        provider: 'antigravity',
+        accountKey: agyKey,
+        pool: 'gemini',
+        poolLabel: 'Gemini',
+        kind: '5h',
+        windowMin: 300,
+        startSec: paritySec - 18000,
+        resetSec: paritySec,
+        plan: 'Google AI Ultra',
+        source: 'oauth',
+        observedAtSec: paritySec - 30,
+        pts: [[15, 125], [191, 840]],
+        tokens: 159_300,
+        cost: 6.84,
+        messages: 77
+      }]
+    }
+  };
+  const v1Fix = await fixture(t, { now: () => parityNow, publicStatsSchema: 1 });
+  const v2Fix = await fixture(t, { now: () => parityNow, publicStatsSchema: 2 });
+  assert.equal((await v1Fix.request('/api/ingest', users[0], parityRec)).status, 200);
+  assert.equal((await v2Fix.request('/api/ingest', users[0], parityRec)).status, 200);
+  const v1Pub = await (await v1Fix.request('/api/public/stats')).json();
+  const v2Pub = await (await v2Fix.request('/api/public/stats')).json();
+  assert.equal(v1Pub.schemaVersion, undefined);
+  assert.equal(v2Pub.schemaVersion, 2);
+  assert.deepEqual(v2Pub.quotaWindows, v1Pub.quotaWindows);
+  assert.equal(v2Pub.quotaWindows.series.length, 1);
 });

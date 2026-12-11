@@ -57,6 +57,75 @@ class PublishTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, 'Email address'):
             push.assert_public({'alias': 'leak@gmail.com'})
 
+    def test_quota_windows_snapshot_passes_public_guard_and_rejects_leaks(self):
+        snapshot = {
+            'schemaVersion': 2,
+            'generatedAt': '2026-12-11T15:00:00.000Z',
+            'timeZone': 'Asia/Shanghai',
+            'users': [],
+            'accounts': [{'id': 'agy_a1b2c3d4e5f6', 'alias': '共享账号 Alpha'}],
+            'groups': [],
+            'history': {},
+            'quotaWindows': {
+                'v': 1,
+                'accounts': [
+                    {'id': 'agy_a1b2c3d4e5f6', 'alias': '共享账号 Alpha', 'provider': 'antigravity', 'plan': 'Google AI Ultra'},
+                    {'id': 'codex_112233445566', 'alias': 'Codex 账号 #1', 'provider': 'codex', 'plan': 'Pro'},
+                ],
+                'series': [
+                    {
+                        'pr': 'antigravity',
+                        'a': 'agy_a1b2c3d4e5f6',
+                        'pl': 'gemini',
+                        'lb': 'Gemini',
+                        'k': '5h',
+                        'wm': 300,
+                        'plan': 'Google AI Ultra',
+                        'w': [
+                            {
+                                's': 1765448508,
+                                'r': 1765466508,
+                                'u': 840,
+                                'o': 1765460000,
+                                'src': 'oauth',
+                                'p': [15, 125, 75, 372, 191, 840],
+                                't': 159300000,
+                                'c': 68.42,
+                                'm': {'user-a': [120000000, 51.2], 'user-b': [39300000, 17.22]},
+                            }
+                        ],
+                    },
+                    {
+                        'pr': 'codex',
+                        'a': 'codex_112233445566',
+                        'pl': 'codex',
+                        'lb': 'Codex',
+                        'k': '7d',
+                        'wm': 10080,
+                        'plan': 'Pro',
+                        'w': [
+                            {
+                                's': 1764860000,
+                                'r': 1765464800,
+                                'u': 760,
+                                'o': 1765460000,
+                                'src': 'codex_jsonl',
+                                'p': [60, 120, 2880, 540, 8640, 760],
+                                't': 85000000,
+                                'c': 31.5,
+                                'm': {'user-a': [85000000, 31.5]},
+                            }
+                        ],
+                    },
+                ],
+            },
+        }
+        push.assert_public(snapshot)
+        with self.assertRaisesRegex(ValueError, 'Private field'):
+            push.assert_public({'quotaWindows': {'accounts': [{'id': 'codex_112233445566', 'hint': 'a***1@e***'}]}})
+        with self.assertRaisesRegex(ValueError, 'Email address'):
+            push.assert_public({'quotaWindows': {'accounts': [{'id': 'codex_112233445566', 'alias': 'raw@example.com'}]}})
+
     def test_uses_origin_etag_and_reads_deployment_once(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)

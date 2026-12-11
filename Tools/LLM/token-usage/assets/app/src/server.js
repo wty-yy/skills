@@ -17,10 +17,16 @@ const { applyStatsPatch } = require('../vendor/token-monitor/src/shared/hubDelta
 const { isPeriodExpired, stripSessionTextFromDeviceRecord } = require('../vendor/token-monitor/src/shared/usage');
 const {
   ACCOUNT_KEY_RE,
+  QUOTA_ACCOUNT_KEY_RE,
+  QUOTA_PROVIDERS,
+  QUOTA_WINDOW_KINDS,
+  QUOTA_SOURCES,
+  QUOTA_POOL_RE,
   cleanLabel,
   publicUser,
   publicDeviceId,
   combinePeriods,
+  buildPublicQuotaWindows,
   projectPublicStats,
   buildPublicAccounts,
   normalizeGroupsConfig,
@@ -40,7 +46,12 @@ const DEFAULT_USER_UPLOAD_LIMIT_BYTES = 500 * 1024 * 1024;
 const MAX_DELTA_PATCH_OPS = 5000;
 const MAX_DELTA_POINTER_DEPTH = 32;
 const PUBLIC_CACHE_CONTROL = 'public, max-age=60, s-maxage=300, stale-while-revalidate=60';
-const SERVER_CAPABILITIES = Object.freeze({ gzip: 1, heartbeat: 1, agyDelta: 1 });
+const SERVER_CAPABILITIES = Object.freeze({ gzip: 1, heartbeat: 1, agyDelta: 1, quotaWindows: 1 });
+const QUOTA_MAX_WINDOWS = 128;
+const QUOTA_MAX_ACCOUNTS = 64;
+const QUOTA_MAX_PTS_INCOMING = 48;
+const QUOTA_PAST_WINDOW_SEC = 65 * 86400;
+const QUOTA_FUTURE_WINDOW_SEC = 14 * 86400;
 const CLIENT_FILE_RE = /^[a-z0-9][a-z0-9._-]*\.cjs$/;
 const CLIENT_VERSION_RE = /^[0-9a-f]{16,64}$/;
 const CLIENT_SHA256_RE = /^[0-9a-f]{64}$/;
@@ -331,10 +342,13 @@ function readRawBody(req, maxBytes, onChunkBytes) {
 
 function stripWrapperFields(payload) {
   if (!payload || typeof payload !== 'object') return payload;
-  if (!Object.hasOwn(payload, 'displayName') && !Object.hasOwn(payload, 'agyAccounts')) return payload;
+  if (!Object.hasOwn(payload, 'displayName')
+    && !Object.hasOwn(payload, 'agyAccounts')
+    && !Object.hasOwn(payload, 'quotaWindows')) return payload;
   const copy = { ...payload };
   delete copy.displayName;
   delete copy.agyAccounts;
+  delete copy.quotaWindows;
   return copy;
 }
 
@@ -512,8 +526,11 @@ async function createApp(options = {}) {
     if (publicCache && now < publicCache.nextExpiryAt) return publicCache;
 
     const bulk = archive.readAllSnapshotData();
+    const quotaRows = archive.readQuotaWindows(now);
     const accounts = buildPublicAccounts(bulk.accountKeys, groupsConfig, privateAccounts);
     const groups = normalizeGroupsConfig(groupsConfig, users, accounts);
+    const validUserIds = new Set(users.map((u) => u.id));
+    const quotaWindows = buildPublicQuotaWindows(quotaRows, groupsConfig, privateAccounts, validUserIds, accounts);
     let nextExpiryAt = Infinity;
     const trackExpiry = (ts) => {
       if (ts < nextExpiryAt) nextExpiryAt = ts;
@@ -550,7 +567,8 @@ async function createApp(options = {}) {
           monthly: uHist.monthly,
           ...(hasAccounts ? { accounts: { daily: uAcct.daily, monthly: uAcct.monthly } } : {})
         }];
-      }))
+      })),
+      ...(quotaWindows ? { quotaWindows } : {})
     };
 
     const value = projectPublicStats(internal, publicStatsSchema);
@@ -645,6 +663,9 @@ async function createApp(options = {}) {
   }
 
   function applyDeviceSidecars(user, targetDeviceId, incoming, now) {
+    let changed = false;
+    let metaChanged = false;
+    const nowIso = new Date(now).toISOString();
     const key = nameKey(user.id, targetDeviceId);
     if (Object.hasOwn(incoming, 'displayName')) {
       const name = cleanLabel(incoming.displayName, 80);
@@ -653,17 +674,17 @@ async function createApp(options = {}) {
         if (prev !== name) {
           deviceNames[key] = name;
           writeJsonAtomic(namesFile, deviceNames);
+          changed = true;
         }
       } else if (Object.hasOwn(deviceNames, key)) {
         delete deviceNames[key];
         writeJsonAtomic(namesFile, deviceNames);
+        changed = true;
       }
     }
     const agyAccounts = incoming.agyAccounts || null;
     if (agyAccounts) {
-      archive.captureAccounts(user.id, targetDeviceId, agyAccounts);
-      let metaChanged = false;
-      const nowIso = new Date(now).toISOString();
+      if (archive.captureAccounts(user.id, targetDeviceId, agyAccounts)) changed = true;
       for (const [rawKey, meta] of Object.entries(agyAccounts.accounts || {})) {
         const acctKey = String(rawKey || '').trim().toLowerCase();
         if (!ACCOUNT_KEY_RE.test(acctKey)) continue;
@@ -673,6 +694,7 @@ async function createApp(options = {}) {
         const prevSeenBy = prev.seenBy?.[user.id];
         if (nextHint !== prev.hint || nextLast !== prev.lastSeen || prevSeenBy !== nextLast || !privateAccounts[acctKey]) {
           privateAccounts[acctKey] = {
+            ...prev,
             hint: nextHint,
             firstSeen: prev.firstSeen || nowIso,
             lastSeen: nextLast > (prev.lastSeen || '') ? nextLast : (prev.lastSeen || nextLast),
@@ -681,19 +703,171 @@ async function createApp(options = {}) {
           metaChanged = true;
         }
       }
-      if (metaChanged) {
-        writeJsonAtomic(privateAccountsFile, privateAccounts);
-        try { fs.chmodSync(privateAccountsFile, 0o600); } catch {}
+    }
+    const quotaWindows = incoming.quotaWindows || null;
+    if (quotaWindows) {
+      const captureRes = archive.captureQuotaWindows(user.id, targetDeviceId, quotaWindows, now);
+      if (captureRes.changed) changed = true;
+      for (const [rawKey, meta] of Object.entries(quotaWindows.accounts || {})) {
+        const acctKey = String(rawKey || '').trim().toLowerCase();
+        if (!QUOTA_ACCOUNT_KEY_RE.test(acctKey)) continue;
+        const prev = privateAccounts[acctKey] || { hint: '', firstSeen: nowIso, lastSeen: nowIso, seenBy: {} };
+        const nextHint = cleanLabel(meta?.hint || '', 40) || prev.hint || '';
+        const nextPlan = cleanLabel(meta?.plan || '', 48) || prev.plan || '';
+        const nextProvider = QUOTA_PROVIDERS.has(meta?.provider)
+          ? meta.provider
+          : (prev.provider || (acctKey.startsWith('codex_') ? 'codex' : 'antigravity'));
+        const nextLast = (typeof meta?.lastSeen === 'string' && meta.lastSeen) || nowIso;
+        const prevSeenBy = prev.seenBy?.[user.id];
+        if (nextHint !== prev.hint
+          || nextPlan !== (prev.plan || '')
+          || nextProvider !== (prev.provider || '')
+          || nextLast !== prev.lastSeen
+          || prevSeenBy !== nextLast
+          || !privateAccounts[acctKey]) {
+          privateAccounts[acctKey] = {
+            ...prev,
+            provider: nextProvider,
+            hint: nextHint,
+            ...(nextPlan ? { plan: nextPlan } : {}),
+            firstSeen: prev.firstSeen || nowIso,
+            lastSeen: nextLast > (prev.lastSeen || '') ? nextLast : (prev.lastSeen || nextLast),
+            seenBy: { ...(prev.seenBy || {}), [user.id]: nextLast }
+          };
+          metaChanged = true;
+        }
+      }
+    }
+    if (metaChanged) {
+      writeJsonAtomic(privateAccountsFile, privateAccounts);
+      try { fs.chmodSync(privateAccountsFile, 0o600); } catch {}
+      changed = true;
+    }
+    return changed;
+  }
+
+  function validateQuotaWindows(qw, now) {
+    if (!isPlainObject(qw)) {
+      throw new Error('quotaWindows must be an object');
+    }
+    if (qw.version !== 1) {
+      throw new Error('quotaWindows.version must be 1');
+    }
+    if (qw.accounts !== undefined) {
+      if (!isPlainObject(qw.accounts)) {
+        throw new Error('quotaWindows.accounts must be an object');
+      }
+      const acctKeys = Object.keys(qw.accounts);
+      if (acctKeys.length > QUOTA_MAX_ACCOUNTS) {
+        throw new Error('quotaWindows.accounts exceeds max limit');
+      }
+      for (const acctKey of acctKeys) {
+        if (!QUOTA_ACCOUNT_KEY_RE.test(acctKey)) {
+          throw new Error('Invalid quotaWindows account key');
+        }
+        const meta = qw.accounts[acctKey];
+        if (!isPlainObject(meta)) {
+          throw new Error('Invalid quotaWindows account metadata');
+        }
+        if (meta.provider !== undefined && !QUOTA_PROVIDERS.has(meta.provider)) {
+          throw new Error('Invalid quotaWindows account provider');
+        }
+        if (meta.hint !== undefined && (typeof meta.hint !== 'string' || meta.hint.length > 128)) {
+          throw new Error('Invalid quotaWindows account hint');
+        }
+        if (meta.plan !== undefined && (typeof meta.plan !== 'string' || meta.plan.length > 128)) {
+          throw new Error('Invalid quotaWindows account plan');
+        }
+        if (meta.lastSeen !== undefined && (typeof meta.lastSeen !== 'string' || meta.lastSeen.length > 64)) {
+          throw new Error('Invalid quotaWindows account lastSeen');
+        }
+      }
+    }
+    if (qw.windows !== undefined) {
+      if (!Array.isArray(qw.windows)) {
+        throw new Error('quotaWindows.windows must be an array');
+      }
+      if (qw.windows.length > QUOTA_MAX_WINDOWS) {
+        throw new Error('quotaWindows.windows exceeds max limit');
+      }
+      const nowSec = Math.floor(now / 1000);
+      const minResetSec = nowSec - QUOTA_PAST_WINDOW_SEC;
+      const maxResetSec = nowSec + QUOTA_FUTURE_WINDOW_SEC;
+      for (const win of qw.windows) {
+        if (!isPlainObject(win)) {
+          throw new Error('Invalid quota window entry');
+        }
+        if (!QUOTA_PROVIDERS.has(win.provider)) {
+          throw new Error('Invalid quota window provider');
+        }
+        if (typeof win.accountKey !== 'string' || !QUOTA_ACCOUNT_KEY_RE.test(win.accountKey)) {
+          throw new Error('Invalid quota window accountKey');
+        }
+        if (typeof win.pool !== 'string' || !QUOTA_POOL_RE.test(win.pool)) {
+          throw new Error('Invalid quota window pool');
+        }
+        if (win.poolLabel !== undefined && (typeof win.poolLabel !== 'string' || win.poolLabel.length > 128)) {
+          throw new Error('Invalid quota window poolLabel');
+        }
+        if (!QUOTA_WINDOW_KINDS.has(win.kind)) {
+          throw new Error('Invalid quota window kind');
+        }
+        if (typeof win.windowMin !== 'number' || !Number.isInteger(win.windowMin) || win.windowMin < 60 || win.windowMin > 20160) {
+          throw new Error('Invalid quota window windowMin');
+        }
+        if (typeof win.startSec !== 'number' || !Number.isSafeInteger(win.startSec) || win.startSec <= 0) {
+          throw new Error('Invalid quota window startSec');
+        }
+        if (typeof win.resetSec !== 'number' || !Number.isSafeInteger(win.resetSec) || win.startSec >= win.resetSec) {
+          throw new Error('Invalid quota window resetSec');
+        }
+        if (win.resetSec < minResetSec || win.resetSec > maxResetSec) {
+          throw new Error('Quota window resetSec out of allowed range');
+        }
+        if (win.plan !== undefined && (typeof win.plan !== 'string' || win.plan.length > 128)) {
+          throw new Error('Invalid quota window plan');
+        }
+        if (!QUOTA_SOURCES.has(win.source)) {
+          throw new Error('Invalid quota window source');
+        }
+        if (win.observedAtSec !== undefined
+          && (typeof win.observedAtSec !== 'number' || !Number.isSafeInteger(win.observedAtSec) || win.observedAtSec <= 0 || win.observedAtSec > maxResetSec)) {
+          throw new Error('Invalid quota window observedAtSec');
+        }
+        if (!Array.isArray(win.pts) || win.pts.length > QUOTA_MAX_PTS_INCOMING) {
+          throw new Error('Invalid quota window pts');
+        }
+        for (const pt of win.pts) {
+          if (!Array.isArray(pt) || pt.length !== 2) {
+            throw new Error('Invalid quota window pt entry');
+          }
+          const [dtMin, usedTenths] = pt;
+          if (typeof dtMin !== 'number' || !Number.isFinite(dtMin) || dtMin < 0 || dtMin > win.windowMin + 15) {
+            throw new Error('Invalid quota window pt dtMin');
+          }
+          if (typeof usedTenths !== 'number' || !Number.isFinite(usedTenths) || usedTenths < 0 || usedTenths > 1000) {
+            throw new Error('Invalid quota window pt usedTenths');
+          }
+        }
+        for (const field of ['tokens', 'cost', 'messages']) {
+          const val = win[field];
+          if (val !== undefined && (typeof val !== 'number' || !Number.isFinite(val) || val < 0)) {
+            throw new Error(`Invalid quota window ${field}`);
+          }
+        }
       }
     }
   }
 
-  function validateSidecars(incoming) {
+  function validateSidecars(incoming, now) {
     if (Object.hasOwn(incoming, 'displayName') && typeof incoming.displayName !== 'string') {
       throw new Error('displayName must be a string');
     }
     if (Object.hasOwn(incoming, 'agyAccounts') && (typeof incoming.agyAccounts !== 'object' || incoming.agyAccounts === null || Array.isArray(incoming.agyAccounts))) {
       throw new Error('agyAccounts must be an object');
+    }
+    if (Object.hasOwn(incoming, 'quotaWindows') && incoming.quotaWindows !== undefined) {
+      validateQuotaWindows(incoming.quotaWindows, now);
     }
   }
 
@@ -825,7 +999,7 @@ async function createApp(options = {}) {
         });
       }
 
-      validateSidecars(incoming);
+      validateSidecars(incoming, now);
       const isDelta = pathname === '/api/ingest/delta';
       let basePayload;
       if (isDelta) {
@@ -844,7 +1018,9 @@ async function createApp(options = {}) {
 
       const wantsAgyDelta = headerValue(req, 'x-token-usage-agy-delta') === '1';
       const wantsUploadDelta = headerValue(req, UPLOAD_HEADER) === UPLOAD_VERSION;
-      const hasWrapperFields = Object.hasOwn(incoming, 'displayName') || Object.hasOwn(incoming, 'agyAccounts');
+      const hasWrapperFields = Object.hasOwn(incoming, 'displayName')
+        || Object.hasOwn(incoming, 'agyAccounts')
+        || Object.hasOwn(incoming, 'quotaWindows');
       const allowDeltaBaseline = isDelta || wantsAgyDelta || (wantsUploadDelta && !hasWrapperFields);
       let upload;
       if (allowDeltaBaseline) {

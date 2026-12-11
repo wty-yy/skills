@@ -1669,6 +1669,126 @@ function summarizeLocalAccounts(options = {}) {
   return [...totals.values()].sort((a, b) => b.tokens - a.tokens || a.accountKey.localeCompare(b.accountKey));
 }
 
+function loadTimelineReadOnly(stateDir, mem) {
+  const timelineFile = path.join(stateDir, 'agy-auth-timeline.json');
+  const diskStamp = fileStamp(timelineFile);
+  if (mem.timeline && mem.timelineFileStamp === diskStamp) {
+    return mem.timeline;
+  }
+  if (!diskStamp) return mem.timeline || { version: TIMELINE_VERSION, trackingSinceMs: 0, sources: {}, events: [] };
+  const timeline = readJsonSafe(timelineFile, null);
+  if (timeline && timeline.version === TIMELINE_VERSION && Array.isArray(timeline.events)) {
+    mem.timeline = timeline;
+    mem.timelineFileStamp = diskStamp;
+    return timeline;
+  }
+  return mem.timeline || { version: TIMELINE_VERSION, trackingSinceMs: 0, sources: {}, events: [] };
+}
+
+function getCachedGenerations(options = {}) {
+  const stateDir = defaultStateDir(options);
+  const mem = getMemState(stateDir);
+  if (options.ensureFresh === true) {
+    scanAgyAccounts({ ...options, persist: options.persist ?? false });
+  }
+  const cacheFile = path.join(stateDir, 'agy-account-cache.json');
+  let cache = mem.cache;
+  if (!cache) {
+    if (!fileStamp(cacheFile)) return [];
+    cache = loadOrCreateCache(stateDir, mem).cache;
+  } else if (options.checkDiskStamp === true) {
+    const diskStamp = fileStamp(cacheFile);
+    if (diskStamp && mem.cacheFileStamp !== diskStamp) {
+      cache = loadOrCreateCache(stateDir, mem).cache;
+    }
+  }
+  if (!cache || cache.version !== CACHE_VERSION || !Array.isArray(cache.models)) return [];
+
+  const timeline = loadTimelineReadOnly(stateDir, mem);
+  const minTsSec = Number.isFinite(options.minTsSec) ? options.minTsSec : 0;
+  const maxTsSec = Number.isFinite(options.maxTsSec) ? options.maxTsSec : Infinity;
+  const models = cache.models;
+
+  const windowsByConv = new Map();
+  for (const cached of Object.values(cache.logs || {})) {
+    const wins = cached?.windows || [];
+    for (let i = 0; i < wins.length; i += 1) {
+      const w = wins[i];
+      let list = windowsByConv.get(w[0]);
+      if (!list) { list = []; windowsByConv.set(w[0], list); }
+      list.push([w[1], w[2], w[3]]);
+    }
+  }
+
+  const ideEvents = extractIdeEvents(timeline);
+  const seenResponseIds = new Set();
+  const out = [];
+
+  for (const [fp, cached] of Object.entries(cache.dbs || {})) {
+    if (!cached || !Array.isArray(cached.records)) continue;
+    const convId = path.basename(fp, '.db').toLowerCase();
+    const hoistedRoot = cached.rootId;
+    const recs = cached.records;
+    for (let i = 0; i < recs.length; i += 1) {
+      const rec = recs[i];
+      const respHash = rec[0];
+      if (respHash) {
+        if (seenResponseIds.has(respHash)) continue;
+        seenResponseIds.add(respHash);
+      }
+      const tsSec = rec[1];
+      if (!tsSec || tsSec < minTsSec || tsSec > maxTsSec) continue;
+      const inputTokens = rec[4] || 0;
+      const outputTokens = rec[5] || 0;
+      const cacheReadTokens = rec[6] || 0;
+      const cacheWriteTokens = rec[7] || 0;
+      const tokens = inputTokens + outputTokens + cacheReadTokens + cacheWriteTokens;
+      if (tokens <= 0) continue;
+      const tsMs = tsSec * 1000;
+      const model = models[rec[2]] || 'unknown';
+      const isCli = rec[3];
+      const rootId = hoistedRoot === null ? (rec[8] || '') : hoistedRoot;
+
+      let accountKey = matchCliWindow(windowsByConv, convId, tsMs);
+      if (!accountKey && rootId) accountKey = matchCliWindow(windowsByConv, rootId, tsMs);
+      if (!accountKey && !isCli) accountKey = matchIdeTimeline(timeline, tsMs, ideEvents);
+      if (!accountKey) accountKey = 'unattributed';
+      out.push({ tsSec, accountKey, model, tokens, inputTokens, outputTokens, cacheReadTokens, cacheWriteTokens });
+    }
+  }
+
+  for (const cached of Object.values(cache.ide || {})) {
+    if (!cached || !Array.isArray(cached.records)) continue;
+    const convId = cached.convId || '';
+    const recs = cached.records;
+    for (let i = 0; i < recs.length; i += 1) {
+      const rec = recs[i];
+      const respHash = rec[0];
+      if (respHash) {
+        if (seenResponseIds.has(respHash)) continue;
+        seenResponseIds.add(respHash);
+      }
+      const tsSec = rec[1];
+      if (!tsSec || tsSec < minTsSec || tsSec > maxTsSec) continue;
+      const inputTokens = rec[3] || 0;
+      const outputTokens = rec[4] || 0;
+      const cacheReadTokens = rec[5] || 0;
+      const cacheWriteTokens = rec[6] || 0;
+      const tokens = inputTokens + outputTokens + cacheReadTokens + cacheWriteTokens;
+      if (tokens <= 0) continue;
+      const tsMs = tsSec * 1000;
+      const model = models[rec[2]] || 'unknown';
+
+      let accountKey = matchCliWindow(windowsByConv, convId, tsMs);
+      if (!accountKey) accountKey = matchIdeTimeline(timeline, tsMs, ideEvents);
+      if (!accountKey) accountKey = 'unattributed';
+      out.push({ tsSec, accountKey, model, tokens, inputTokens, outputTokens, cacheReadTokens, cacheWriteTokens });
+    }
+  }
+
+  return out;
+}
+
 function resetMemoryCaches(stateDir) {
   if (stateDir) memStateByDir.delete(path.resolve(stateDir));
   else memStateByDir.clear();
@@ -1683,12 +1803,17 @@ module.exports = {
   compactRespId,
   databaseStamp,
   discoverAgySources,
+  readIdeStateEmail,
+  readOauthEmail,
+  parseGlogTs,
+  weightedUnits,
   sampleAuthSources,
   parseCliLogFile,
   parseConversationDb,
   parseIdeCacheFile,
   localDateKey,
   scanAgyAccounts,
+  getCachedGenerations,
   buildAgyAccountsPayload,
   enrichIngestPayload,
   startAuthWatcher,

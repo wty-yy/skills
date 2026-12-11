@@ -26,14 +26,14 @@ npm run preview
 
 安装从官方 GitHub 提交解析 `token-monitor` 依赖，并固定其兼容的 Tokscale 基础版本。`--omit=dev` 不安装 Electron。生成的 `package-lock.json` 留在客户端目录，不放入 skill。
 
-生成目录中的 `run.cjs` 以**单进程模式**运行：加载同目录 `.env`（缺省回退 `TOKEN_MONITOR_WATCH=0`、`TOKEN_MONITOR_INTERVAL_MS=3600000`、`TOKEN_MONITOR_LIMITS_ENABLED=0`、`RAYON_NUM_THREADS=2`）并在进程内直接挂载官方 `agent.js`（不再常驻额外包装父进程，减少约 45 MiB RSS），同时在 `agent.js` 加载前注入 5 项运行时轻量补丁（无本地 Cursor 数据时静默跳过避免轮询风暴、定价目录按 `mtime/size` 跳过冗余重写、关闭未使用的原生范围扫描、`opencode.db` WAL 感知缓存，以及拦截 `syncPayload` 在增量上传时保留 `history.daily` 费用基准）。网络传输通过首次全量 `POST /api/ingest`（携带 `x-token-usage-agy-delta: 1`）的 200 ACK 动态协商服务端 `capabilities`（`gzip` / `heartbeat` / `agyDelta` / `clientVersion`）：后续变更走 gzip 压缩（`>= 1 KiB`）的 `POST /api/ingest/delta`（仅附带变更日的 `agyAccounts` 与变更时的 `displayName`），无数据变化时自动降级为 ~78 B 的 `POST /api/ingest/heartbeat`；上传后按需触发异步空闲堆回收。默认开启历史与删除会话归档，关闭项目、会话标题和供应商额度采集。用户需要这些附加功能时再单独配置。
+生成目录中的 `run.cjs` 以**单进程模式**运行：加载同目录 `.env`（缺省回退 `TOKEN_MONITOR_WATCH=0`、`TOKEN_MONITOR_INTERVAL_MS=3600000`、`TOKEN_MONITOR_LIMITS_ENABLED=0`、`RAYON_NUM_THREADS=2`）并在进程内直接挂载官方 `agent.js`（不再常驻额外包装父进程，减少约 45 MiB RSS），同时在 `agent.js` 加载前注入 5 项运行时轻量补丁（无本地 Cursor 数据时静默跳过避免轮询风暴、定价目录按 `mtime/size` 跳过冗余重写、关闭未使用的原生范围扫描、`opencode.db` WAL 感知缓存，以及拦截 `syncPayload` 在增量上传时保留 `history.daily` 费用基准）。网络传输通过首次全量 `POST /api/ingest`（携带 `x-token-usage-agy-delta: 1`）的 200 ACK 动态协商服务端 `capabilities`（`gzip` / `heartbeat` / `agyDelta` / `quotaWindows` / `clientVersion`）：后续变更走 gzip 压缩（`>= 1 KiB`）的 `POST /api/ingest/delta`（仅附带变更日的 `agyAccounts`、未确认变更的 `quotaWindows` 与变更时的 `displayName`），无数据变化时自动降级为 ~78 B 的 `POST /api/ingest/heartbeat`；上传后按需触发异步空闲堆回收。默认开启历史与删除会话归档，关闭项目、会话标题和旧版供应商额度采集（官方 5h/7d 配额窗口由内置 `quota-windows.cjs` 独立负责，默认开启）。用户需要这些附加功能时再单独配置。
 
 ### 客户端自动更新（`updater.cjs`）与原地升级
 
 - **零额外请求探测**：客户端随 `run.cjs` 内置 `updater.cjs`，启动时按本地全部受管 `.cjs` 文件计算规范版本哈希，并与每次上传/心跳 ACK 返回的 `capabilities.clientVersion` 比对；版本一致时 **0 额外网络请求**。
 - **校验、沙箱测试与原子替换**：检测到 Hub 发布新版本时，常驻模式附带随机错峰抖动（默认 `TOKEN_MONITOR_UPDATE_JITTER_MS=15000`，`--once` 模式为 `0`），携带用户密钥与 `If-None-Match` 向 `GET /api/client-update` 拉取 gzip 包；严格校验每个 `.cjs` 文件的 SHA-256、规范版本哈希及 `minNodeMajor`，写入临时目录执行 `node --check` 与 `node --test *.test.cjs`（剥离 `TOKEN_MONITOR_*` 环境变量并复用本地 `node_modules`）。通过后备份旧文件至 `state/update-backup/`、写入 `state/update-state.json`（`pendingVerify: true`）再原子替换。
 - **跨平台重启与自动回滚**：Linux systemd / macOS launchd 由服务管理器接管重启（`exit(0)`），Windows/独立常驻进程延迟 2 秒 `detached` 重启新实例，`--once` 定时任务自然退出并在下次调度生效；新版本首次成功上传或心跳即清除 `pendingVerify`，若连续超过 2 次启动未能完成健康上报则自动还原 `state/update-backup/` 并对该版本冷却 6 小时。
-- **开关与测试**：可在 `.env` 中设置 `TOKEN_MONITOR_AUTO_UPDATE=0` 关闭自动更新（`--dry-run` 与 `--accounts` 模式自动跳过）。在客户端目录运行 `npm test`（执行 `node --test name.test.cjs agy-accounts.test.cjs updater.test.cjs`）可验证全套客户端逻辑。
+- **开关、换行规范与测试**：可在 `.env` 中设置 `TOKEN_MONITOR_AUTO_UPDATE=0` 关闭自动更新（`--dry-run` 与 `--accounts` 模式自动跳过）。仓库通过 `assets/client/.gitattributes`（`*.cjs text eol=lf`）与 `manage.py` 二进制写入统一标准化 `.cjs` 为纯 LF，避免 Windows `autocrlf` 导致与服务端 `client-release` 规范哈希不一致。在客户端目录运行 `npm test`（执行 `node --test name.test.cjs agy-accounts.test.cjs updater.test.cjs quota-windows.test.cjs`，在 Windows 下完整隔离 `USERPROFILE`/`APPDATA`/`LOCALAPPDATA`）可验证全套客户端逻辑。
 - **已有机器原地升级**：若本机已存在指向目标 Hub 的采集器，**必须**在原目录原地升级并保留原有 `.env` 与 `TOKEN_MONITOR_DEVICE_ID`（不要新建第二个采集器或更换设备 ID）；升级到含 `updater.cjs` 的版本后，后续客户端脚本升级将自动完成，无需再手动跑 skill。
 
 ### 多 Antigravity（AGY）账号自动识别（支持切号与同机双开）
@@ -42,6 +42,16 @@ npm run preview
 - **AGY CLI 单号切换与同机多开（如 `agy` + `agy2`）**：自动读取主目录 `~/.gemini/antigravity-cli/log/cli-*.log`、自动发现 `~/.agy*-home/.gemini/antigravity-cli/log/`（亦可通过 `--agy-homes` 或 `.env` 中 `TOKEN_MONITOR_AGY_HOMES=路径1,路径2` 指定自定义多配置目录），结合对话 `.db` 中 `gen_metadata`、`steps.metadata` 时间戳与 `root_cascade_id`（子 Agent / Swarm 自动继承父会话归属），即使同一会话在不同时间切换不同 Gmail 也能按每次生成精准拆分。
 - **AGY IDE 跨平台切号**：自动每 30 秒轻量检测 `state.vscdb`（Linux `~/.config/Antigravity/...`、macOS `~/Library/Application Support/Antigravity/...`、Windows `%APPDATA%\Antigravity\...`）主文件与 `-wal` 时间戳，仅在账号变更时原子更新本地切号时间线（`state/agy-auth-timeline.json`），将后续 IDE 会话自动归属到对应账号；启用追踪前的历史 IDE 会话诚实计入 `unattributed`，不误归当前账号。
 - **低开销与隐私脱敏**：本地在 `state/agy-account-cache.json` 使用**无损 v2 增量缓存**（模型索引表 + 提升 `rootCascadeId` + 秒级时间戳 + 内存态缓存 + WAL 感知 SQLite 校验与读取失败不投毒），缓存体积减半且热扫描低于 20 ms；上传时仅携带确定性哈希 ID（`agy_<12位sha256>`，同一 Gmail 在不同用户/不同电脑上生成相同 ID，便于服务端自动汇总共享号）和强脱敏提示（如 `w***1@g***`，仅存服务端私有文件供管理员辨认别名，绝不进入公开接口）。可运行 `npm run accounts` 查看本机识别到的脱敏账号 ID。
+
+### 官方 5h / 7d 配额重置窗口采集（`quota-windows.cjs`）
+
+客户端内置 `quota-windows.cjs`，与上传周期同步执行（**零额外常驻定时器**，无窗口变化时自动省略字段并完整保留 ~78 B 空闲心跳；如需关闭可在 `.env` 设置 `TOKEN_MONITOR_QUOTA_WINDOWS_ENABLED=0`）：
+- **Codex 本地增量 JSONL 扫描（零网络请求）**：增量解析本地 Codex 会话 JSONL 中的 `rate_limits`（5h / 7d 官方已用百分比与重置时间），本地维护增量缓存，热扫描 `< 5 ms`；账号仅以确定性哈希 `codex_<12位sha256>` 上报，不外传原始会话、账号 UUID 或邮箱。
+- **Antigravity 多账号分级探测与历史锚点**：
+  - **Tier 1 直连 OAuth**：读取主目录与多配置目录（支持无头服务器与 `switch-agy` 切号账号）的本地凭证，仅在内存中刷新访问令牌（绝不改写磁盘 OAuth 文件），查询各模型池官方剩余配额与重置时刻；
+  - **Tier 2 本地 RPC**：无直连 OAuth 凭证时回退查询本机运行的 Antigravity RPC；
+  - **`log429` 历史锚点与池级归因**：结合本地日志中的 429 限流时间戳重建历史耗尽锚点，并关联每次配额窗口内的分模型池 Token / 估算费用消耗。
+- **按窗口哈希增量上报**：本地记录服务端已确认的窗口摘要（`ackedWindowHashes`），仅在服务端声明 `capabilities.quotaWindows: 1` 且窗口数据发生变化时随 `/api/ingest` 或 `/api/ingest/delta` 附带 `quotaWindows`，避免重复上传与打破空闲心跳。
 
 首次安装未指定名称时，脚本在交互终端询问；非交互运行缺少名称时会停止，由 agent 询问用户后以 `--name` 重试。名称保存在 `.env` 的 `TOKEN_MONITOR_DEVICE_NAME`，上传时作为 `displayName` 附加到原生协议。
 

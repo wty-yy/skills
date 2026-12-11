@@ -831,7 +831,19 @@ test('run.cjs end-to-end --once integration awaits update inside fetch ACK, hono
   });
   t.after(() => server.close());
 
-  const baseEnv = { ...process.env, TEST_HUB_ORIGIN: server.origin };
+  const home = path.join(root, 'home');
+  fs.mkdirSync(home, { recursive: true });
+  const baseEnv = {
+    ...process.env,
+    HOME: home,
+    USERPROFILE: home,
+    APPDATA: path.join(home, 'AppData', 'Roaming'),
+    LOCALAPPDATA: path.join(home, 'AppData', 'Local'),
+    XDG_CONFIG_HOME: path.join(home, '.config'),
+    CODEX_HOME: path.join(home, '.codex'),
+    GEMINI_CLI_HOME: path.join(home, '.gemini'),
+    TEST_HUB_ORIGIN: server.origin
+  };
   delete baseEnv.TOKEN_MONITOR_AUTO_UPDATE;
   delete baseEnv.TOKEN_MONITOR_STARTUP_JITTER_MS;
 
@@ -925,7 +937,18 @@ test('run.cjs triggers crash-loop auto-rollback BEFORE loading broken agy-accoun
     appliedAt: Date.now()
   });
 
-  const baseEnv = { ...process.env };
+  const home = path.join(root, 'home');
+  fs.mkdirSync(home, { recursive: true });
+  const baseEnv = {
+    ...process.env,
+    HOME: home,
+    USERPROFILE: home,
+    APPDATA: path.join(home, 'AppData', 'Roaming'),
+    LOCALAPPDATA: path.join(home, 'AppData', 'Local'),
+    XDG_CONFIG_HOME: path.join(home, '.config'),
+    CODEX_HOME: path.join(home, '.codex'),
+    GEMINI_CLI_HOME: path.join(home, '.gemini')
+  };
   delete baseEnv.TOKEN_MONITOR_AUTO_UPDATE;
   delete baseEnv.TOKEN_MONITOR_STARTUP_JITTER_MS;
 
@@ -1007,14 +1030,14 @@ test('staged test runner scrubs live TOKEN_MONITOR_* secrets & opts (including A
   t.after(() => server.close());
 
   const pollutedEnv = {
-    PATH: process.env.PATH,
-    HOME: process.env.HOME,
+    ...process.env,
     TOKEN_MONITOR_AGY_ACCOUNTS_ENABLED: '0',
     TOKEN_MONITOR_SECRET: 'synthetic-live-secret-must-not-leak',
     TOKEN_MONITOR_HUB_URL: 'http://127.0.0.1:17320',
     RAYON_NUM_THREADS: '1',
     TOKSCALE_CONFIG_DIR: '/tmp/polluted-tokscale-cfg'
   };
+  delete pollutedEnv.NODE_TEST_CONTEXT;
 
   // Real agy-accounts.test.cjs + env-scrub.test.cjs must pass even when caller env has AGY_ACCOUNTS_ENABLED=0 & secrets
   const res = await updater.maybeUpdate({

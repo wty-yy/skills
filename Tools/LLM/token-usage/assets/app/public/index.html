@@ -73,6 +73,7 @@
         <button aria-selected="true" class="active" data-i18n="Usage" data-tab="usage" id="tab-usage" role="tab" type="button">Usage</button>
         <button aria-selected="false" data-i18n="Models" data-tab="models" id="tab-models" role="tab" type="button">Models</button>
         <button aria-selected="false" data-i18n="Monthly share" data-tab="share" id="tab-share" role="tab" type="button">Monthly share</button>
+        <button aria-selected="false" data-i18n="Quota" data-tab="quota" hidden="" id="tab-quota" role="tab" type="button">Quota</button>
       </div>
       <div aria-label="用量时间范围" class="segmented range-tabs" role="group">
         <button data-i18n="Lifetime" data-period="lifetime" type="button">Lifetime</button>
@@ -300,6 +301,7 @@
             <span data-i18n="Tool">Tool</span>
             <select aria-label="Tool filter" id="share-client"></select>
           </label>
+          <button class="secondary-button share-quota-link" hidden="" id="share-open-quota" type="button"><span data-i18n="View 5h/7d quota →">View 5h/7d quota →</span></button>
           <button class="secondary-button" id="share-copy" type="button"><span data-i18n="Copy summary">Copy summary</span></button>
         </div>
       </div>
@@ -386,6 +388,115 @@
         </table>
       </div>
       <div class="empty-state" data-i18n="No usage recorded for this selection and month." hidden="" id="share-empty">No usage recorded for this selection and month.</div>
+    </section>
+
+    <section aria-labelledby="tab-quota" class="panel quota-panel" hidden="" id="quota-view" role="tabpanel">
+      <div class="quota-header">
+        <div class="panel-heading-copy">
+          <div class="heading-inline">
+            <h2 data-i18n="Quota windows">Quota windows</h2>
+            <span class="meta-badge" hidden="" id="quota-plan-badge"></span>
+          </div>
+          <p data-i18n="Official 5h / 7d provider quota curves across accounts and reset intervals." id="quota-subtitle">Official 5h / 7d provider quota curves across accounts and reset intervals.</p>
+        </div>
+        <div class="quota-controls">
+          <div aria-label="Quota provider" class="segmented tiny" id="quota-provider-tabs" role="group">
+            <button class="active" data-i18n="All" data-quota-provider="all" type="button">All</button>
+            <button data-i18n="Antigravity" data-quota-provider="antigravity" type="button">Antigravity</button>
+            <button data-i18n="Codex" data-quota-provider="codex" type="button">Codex</button>
+          </div>
+          <div aria-label="Window period" class="segmented tiny" id="quota-kind-tabs" role="group">
+            <button class="active" data-quota-kind="5h" type="button">5h</button>
+            <button data-quota-kind="7d" type="button">7d</button>
+          </div>
+          <div aria-label="Quota pool" class="quota-pool-pills" hidden="" id="quota-pool-pills" role="group"></div>
+        </div>
+      </div>
+
+      <div class="quota-account-bar" id="quota-account-bar">
+        <div aria-label="Quota accounts" class="quota-account-pills" id="quota-account-pills" role="group"></div>
+      </div>
+
+      <dl class="share-stats quota-stats" id="quota-stats">
+        <div>
+          <dt data-i18n="Current used" id="quota-kpi-used-label">Current used</dt>
+          <dd id="quota-kpi-used">—</dd>
+          <span class="quota-kpi-subline" id="quota-kpi-used-sub"></span>
+        </div>
+        <div>
+          <dt data-i18n="Reset countdown" id="quota-kpi-reset-label">Reset countdown</dt>
+          <dd id="quota-kpi-reset">—</dd>
+          <span class="quota-kpi-subline" id="quota-kpi-reset-sub"></span>
+        </div>
+        <div>
+          <dt data-i18n="Burn pace (TTE)" id="quota-kpi-pace-label">Burn pace (TTE)</dt>
+          <dd id="quota-kpi-pace">—</dd>
+          <span class="quota-kpi-subline" id="quota-kpi-pace-sub"></span>
+        </div>
+        <div>
+          <dt data-i18n="Window usage" id="quota-kpi-usage-label">Window usage</dt>
+          <dd id="quota-kpi-usage">—</dd>
+          <span class="quota-kpi-subline" id="quota-kpi-usage-sub"></span>
+        </div>
+      </dl>
+
+      <div class="quota-strip-section" id="quota-strip-section">
+        <div class="quota-section-head">
+          <div class="share-subhead-copy">
+            <h3 data-i18n="Official reset intervals">Official reset intervals</h3>
+            <span class="share-submeta" id="quota-strip-meta"></span>
+          </div>
+          <span class="share-submeta" id="quota-window-range-meta"></span>
+        </div>
+        <div aria-label="Official reset intervals" class="quota-window-strip" id="quota-window-strip" role="listbox"></div>
+      </div>
+
+      <div class="quota-curve-section" id="quota-curve-section">
+        <div class="quota-section-head">
+          <div class="share-subhead-copy">
+            <h3 data-i18n="Quota curve">Quota curve</h3>
+            <span class="share-submeta" id="quota-curve-meta"></span>
+          </div>
+          <div class="quota-curve-legend" id="quota-curve-legend"></div>
+        </div>
+        <div class="chart-container quota-chart-container">
+          <svg aria-label="Quota reset window curve" id="quota-window-chart" role="img" viewBox="0 0 760 248"></svg>
+          <div class="chart-tooltip" hidden="" id="quota-chart-tooltip"></div>
+          <div class="chart-empty" data-i18n="No quota windows available." hidden="" id="quota-chart-empty">No quota windows available.</div>
+        </div>
+      </div>
+
+      <div class="quota-members-wrap" hidden="" id="quota-members-wrap">
+        <div class="quota-members-head">
+          <h3 data-i18n="Member breakdown (this window)">Member breakdown (this window)</h3>
+          <span class="share-submeta" id="quota-members-meta"></span>
+        </div>
+        <div class="share-bar" id="quota-members-bar"></div>
+        <div class="quota-members-chips" id="quota-members-chips"></div>
+      </div>
+
+      <div class="quota-history-section" id="quota-history-section">
+        <div class="quota-section-head">
+          <h3 data-i18n="Window history">Window history</h3>
+          <span class="share-submeta" id="quota-history-meta"></span>
+        </div>
+        <div class="table-scroll">
+          <table class="quota-history-table">
+            <thead>
+              <tr>
+                <th data-i18n="Window [Start → Reset]">Window [Start → Reset]</th>
+                <th data-i18n="Peak used %">Peak used %</th>
+                <th data-i18n="Tokens">Tokens</th>
+                <th data-i18n="Cost">Cost</th>
+                <th data-i18n="Top member">Top member</th>
+                <th data-i18n="Source">Source</th>
+              </tr>
+            </thead>
+            <tbody id="quota-history-list"></tbody>
+          </table>
+        </div>
+      </div>
+      <div class="empty-state" data-i18n="No quota windows available." hidden="" id="quota-empty">No quota windows available.</div>
     </section>
 
     <section class="panel devices-panel">
