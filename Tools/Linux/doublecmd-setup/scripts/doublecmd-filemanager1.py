@@ -67,7 +67,11 @@ class FileManager1Bridge:
         """Initialize D-Bus introspection metadata and start the idle timer."""
         self.loop = loop
         self.idle_source_id: int | None = None
-        self.doublecmd_bin = shutil.which("doublecmd") or "/usr/bin/doublecmd"
+        user_wrapper = os.path.expanduser("~/.local/bin/doublecmd")
+        if os.path.isfile(user_wrapper) and os.access(user_wrapper, os.X_OK):
+            self.doublecmd_bin = user_wrapper
+        else:
+            self.doublecmd_bin = shutil.which("doublecmd") or "/usr/bin/doublecmd"
         self.node_info = Gio.DBusNodeInfo.new_for_xml(IFACE_XML)
         self.iface_info = self.node_info.lookup_interface("org.freedesktop.FileManager1")
         self.reset_idle_timer()

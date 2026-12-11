@@ -2,12 +2,15 @@
 """Configure Double Commander as the default Linux file manager with ergonomic defaults.
 
 Overview:
-    Installs user-level XDG MIME and D-Bus org.freedesktop.FileManager1 overrides
+    Installs user-level Qt5 wrapper (~/.local/bin/doublecmd with adwaita-dark and
+    QT_X11_NO_MITSHM=1), XDG MIME, and D-Bus org.freedesktop.FileManager1 overrides
     so opening folders and clicking "Show in Folder" across browsers, Zotero, and
     IDEs exclusively opens Double Commander in a new tab (-C -T) without spawning
-    GNOME Nautilus. Patches ~/.config/doublecmd/doublecmd.xml idempotently to enable
-    single-instance mode, stem-only F2 rename selection, full filename column layout,
-    hidden-file visibility, and move-on-drag-and-drop.
+    GNOME Nautilus. Patches ~/.config/doublecmd/doublecmd.xml and shortcuts.scf
+    idempotently to enable single-instance mode, stem-only F2 rename selection,
+    full filename column layout, hidden-file visibility, move-on-drag-and-drop,
+    embedded Operations Panel progress (ProgressKind=2, preventing X11/NVIDIA
+    TfrmFileOp black screens), and Fcitx5 F1/F2-F9 IME collision protection.
 
 Quick Start:
     python3 setup_doublecmd.py --apply --restart
@@ -50,7 +53,10 @@ XML_SETTINGS: dict[str, str] = {
     "FileOperations/RenameSelOnlyName": "True",
     "FileOperations/DefaultDropEffect": "False",
     "FileOperations/ShowDialogOnDragDrop": "False",
+    "FileOperations/ProgressKind": "2",
 }
+
+F_KEY_SCOPED: set[str] = {f"F{i}" for i in range(2, 10)}
 
 
 class DoubleCmdConfigurator:
@@ -64,12 +70,14 @@ class DoubleCmdConfigurator:
         """Resolve all target configuration and desktop integration paths."""
         self.home = home_dir.expanduser().resolve()
         self.script_dir = script_dir.resolve()
-        self.doublecmd_bin = shutil.which("doublecmd") or "/usr/bin/doublecmd"
-
         self.bin_dir = self.home / ".local" / "bin"
         self.apps_dir = self.home / ".local" / "share" / "applications"
         self.dbus_dir = self.home / ".local" / "share" / "dbus-1" / "services"
         self.dc_config_dir = self.home / ".config" / "doublecmd"
+
+        self.dc_wrapper_dst = self.bin_dir / "doublecmd"
+        self.system_doublecmd_bin = self._resolve_system_binary()
+        self.doublecmd_bin = str(self.dc_wrapper_dst)
 
         self.fm1_script_dst = self.bin_dir / "doublecmd-filemanager1.py"
         self.open_wrapper_dst = self.bin_dir / "doublecmd-open"
@@ -77,14 +85,28 @@ class DoubleCmdConfigurator:
         self.desktop_file_dst = self.apps_dir / "doublecmd.desktop"
         self.mimeapps_path = self.home / ".config" / "mimeapps.list"
         self.dc_xml_path = self.dc_config_dir / "doublecmd.xml"
+        self.shortcuts_scf_path = self.dc_config_dir / "shortcuts.scf"
+
+    def _resolve_system_binary(self) -> str:
+        """Locate the real system doublecmd executable (excluding ~/.local/bin/doublecmd)."""
+        wrapper_resolved = self.dc_wrapper_dst.resolve()
+        for candidate in ("/usr/bin/doublecmd", "/usr/local/bin/doublecmd"):
+            p = Path(candidate)
+            if p.exists() and p.resolve() != wrapper_resolved:
+                return candidate
+        which_bin = shutil.which("doublecmd")
+        if which_bin and Path(which_bin).resolve() != wrapper_resolved:
+            return which_bin
+        return "/usr/bin/doublecmd"
 
     def check_prerequisites(self) -> list[str]:
         """Return missing system package diagnostics if prerequisites are absent."""
         issues: list[str] = []
-        if not Path(self.doublecmd_bin).exists():
+        if not Path(self.system_doublecmd_bin).exists():
             issues.append(
-                "Double Commander binary not found. Install via: "
-                "sudo apt update && sudo apt install -y doublecmd-gtk"
+                "Double Commander binary not found. Install the Qt5 build via OBS "
+                "(doublecmd-qt 1.2.11 + libqt5pas1) or: "
+                "sudo apt update && sudo apt install -y doublecmd-qt adwaita-qt"
             )
         sys_py = Path("/usr/bin/python3")
         if not sys_py.exists():
@@ -173,10 +195,19 @@ class DoubleCmdConfigurator:
         )
 
     def install_desktop_and_dbus(self) -> None:
-        """Write helper scripts, D-Bus FileManager1 override, desktop file, and MIME association."""
+        """Write Qt5 wrapper, helper scripts, D-Bus FileManager1 override, desktop file, and MIME association."""
         self.bin_dir.mkdir(parents=True, exist_ok=True)
         self.apps_dir.mkdir(parents=True, exist_ok=True)
         self.dbus_dir.mkdir(parents=True, exist_ok=True)
+
+        dc_wrapper = (
+            "#!/bin/sh\n"
+            'export QT_STYLE_OVERRIDE="${QT_STYLE_OVERRIDE:-adwaita-dark}"\n'
+            'export QT_X11_NO_MITSHM="${QT_X11_NO_MITSHM:-1}"\n'
+            f'exec {self.system_doublecmd_bin} "$@"\n'
+        )
+        self.dc_wrapper_dst.write_text(dc_wrapper, encoding="utf-8")
+        self.dc_wrapper_dst.chmod(0o755)
 
         fm1_src = self.script_dir / "doublecmd-filemanager1.py"
         shutil.copyfile(fm1_src, self.fm1_script_dst)
@@ -328,6 +359,81 @@ class DoubleCmdConfigurator:
         tree.write(self.dc_xml_path, encoding="UTF-8", xml_declaration=True)
         return self.dc_xml_path
 
+    def patch_shortcuts_scf(self) -> Path | None:
+        """Remove F1 help popup and scope F2-F9 to Files Panel to prevent Qt5 Fcitx5 collisions.
+
+        Returns:
+            Path to patched shortcuts.scf, or None if the file does not exist yet.
+        """
+        if not self.shortcuts_scf_path.exists():
+            return None
+
+        backup_path = self.shortcuts_scf_path.with_suffix(".scf.bak")
+        shutil.copy2(self.shortcuts_scf_path, backup_path)
+        tree = ET.parse(self.shortcuts_scf_path)
+        for form in tree.getroot().findall(".//Form"):
+            if form.get("Name") != "Main":
+                continue
+            for hk in list(form.findall("Hotkey")):
+                sc = (hk.findtext("Shortcut") or "").strip()
+                cmd = (hk.findtext("Command") or "").strip()
+                if sc == "F1" and cmd == "cm_HelpIndex":
+                    form.remove(hk)
+                elif sc in F_KEY_SCOPED:
+                    controls = {(c.text or "").strip() for c in hk.findall("Control")}
+                    if "Files Panel" not in controls:
+                        ET.SubElement(hk, "Control").text = "Files Panel"
+
+        ET.indent(tree, space="  ")
+        tree.write(self.shortcuts_scf_path, encoding="UTF-8", xml_declaration=True)
+        return self.shortcuts_scf_path
+
+    def _check_wrapper_script(self) -> tuple[bool, str]:
+        """Verify ~/.local/bin/doublecmd exists, is executable, and sets Qt5 env overrides."""
+        if not self.dc_wrapper_dst.exists():
+            return False, f"missing ({self.dc_wrapper_dst})"
+        if not os.access(self.dc_wrapper_dst, os.X_OK):
+            return False, f"not executable ({self.dc_wrapper_dst})"
+        txt = self.dc_wrapper_dst.read_text(encoding="utf-8", errors="ignore")
+        has_style = "QT_STYLE_OVERRIDE" in txt and "adwaita-dark" in txt
+        has_shm = "QT_X11_NO_MITSHM" in txt
+        if has_style and has_shm:
+            return True, f"{self.dc_wrapper_dst} (adwaita-dark + QT_X11_NO_MITSHM=1)"
+        missing = []
+        if not has_style:
+            missing.append("QT_STYLE_OVERRIDE=adwaita-dark")
+        if not has_shm:
+            missing.append("QT_X11_NO_MITSHM=1")
+        return False, f"{self.dc_wrapper_dst} missing {', '.join(missing)}"
+
+    def _check_shortcuts_scf(self) -> tuple[bool, str]:
+        """Verify shortcuts.scf has F1 cm_HelpIndex removed and F2-F9 scoped to Files Panel."""
+        if not self.shortcuts_scf_path.exists():
+            return False, f"missing ({self.shortcuts_scf_path})"
+        tree = ET.parse(self.shortcuts_scf_path)
+        bad_f1 = False
+        unscoped: list[str] = []
+        for form in tree.getroot().findall(".//Form"):
+            if form.get("Name") != "Main":
+                continue
+            for hk in form.findall("Hotkey"):
+                sc = (hk.findtext("Shortcut") or "").strip()
+                cmd = (hk.findtext("Command") or "").strip()
+                if sc == "F1" and cmd == "cm_HelpIndex":
+                    bad_f1 = True
+                elif sc in F_KEY_SCOPED:
+                    controls = {(c.text or "").strip() for c in hk.findall("Control")}
+                    if "Files Panel" not in controls:
+                        unscoped.append(sc)
+        if not bad_f1 and not unscoped:
+            return True, f"{self.shortcuts_scf_path} (F1 removed, F2-F9 scoped to Files Panel)"
+        parts = []
+        if bad_f1:
+            parts.append("F1 cm_HelpIndex still present")
+        if unscoped:
+            parts.append(f"unscoped: {','.join(sorted(set(unscoped)))}")
+        return False, "; ".join(parts)
+
     def _bootstrap_initial_xml(self) -> None:
         """Generate native initial doublecmd.xml briefly if GUI session is available."""
         if self.home != Path.home().resolve():
@@ -429,8 +535,10 @@ class DoubleCmdConfigurator:
     def status(self) -> int:
         """Print current configuration state and return 0 if fully configured."""
         all_ok = True
+        wrap_ok, wrap_detail = self._check_wrapper_script()
         checks = [
-            ("doublecmd binary", Path(self.doublecmd_bin).exists(), self.doublecmd_bin),
+            ("System doublecmd binary", Path(self.system_doublecmd_bin).exists(), self.system_doublecmd_bin),
+            ("Qt5 wrapper script", wrap_ok, wrap_detail),
             ("FileManager1 bridge script", self.fm1_script_dst.exists(), str(self.fm1_script_dst)),
             ("FileManager1 D-Bus service", self.dbus_service_dst.exists(), str(self.dbus_service_dst)),
             ("Desktop launcher override", self.desktop_file_dst.exists(), str(self.desktop_file_dst)),
@@ -458,11 +566,16 @@ class DoubleCmdConfigurator:
             print(f"[MISSING] doublecmd.xml: {self.dc_xml_path}")
             all_ok = False
 
+        scf_ok, scf_detail = self._check_shortcuts_scf()
+        print(f"[{'OK' if scf_ok else 'DIFF'}] shortcuts.scf IME fix: {scf_detail}")
+        all_ok = all_ok and scf_ok
+
         return 0 if all_ok else 1
 
     def revert(self) -> None:
-        """Remove user-level D-Bus and desktop overrides and reload session services."""
+        """Remove user-level wrapper, D-Bus, and desktop overrides and reload session services."""
         for path in (
+            self.dc_wrapper_dst,
             self.dbus_service_dst,
             self.fm1_script_dst,
             self.open_wrapper_dst,
@@ -534,7 +647,11 @@ def main() -> int:
 
     configurator.install_desktop_and_dbus()
     xml_path = configurator.patch_doublecmd_xml()
-    print(f"Configured Double Commander integration and patched {xml_path}")
+    scf_path = configurator.patch_shortcuts_scf()
+    if scf_path is not None:
+        print(f"Configured Double Commander integration and patched {xml_path} & {scf_path}")
+    else:
+        print(f"Configured Double Commander integration and patched {xml_path} (shortcuts.scf not present yet)")
 
     if is_live_home and args.restart:
         configurator.launch_detached()
