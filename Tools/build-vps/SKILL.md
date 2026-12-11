@@ -1,6 +1,6 @@
 ---
 name: build-vps
-description: Bootstrap a user-owned VPS with key-only SSH, nftables, RAM-tiered BBR kernel tuning, hardened 3x-ui, dual-origin Cloudflare proxying (pure-AAAA + v4 fallback) with Port-443 Origin Rules, unified Port-443 VLESS Reality + CF VMess/XHTTP tiered hybrid Clash/Mihomo profiles (split DNS, sniffer, proxy-only QUIC reject), and hardened dual-stack RackNerd usage subscriptions. Use for this provisioning workflow or its maintenance, not unrelated server administration.
+description: Bootstrap a user-owned VPS with key-only SSH, nftables, RAM-tiered BBR kernel tuning, hardened 3x-ui, dual-origin Cloudflare proxying (pure-AAAA + v4 fallback) with Port-443 Origin Rules, 3-tier Hysteria2 v2.14 + VLESS Reality + CF VMess/XHTTP hybrid Clash/Mihomo profiles (IPv4-first, Google/Gemini/OpenAI/Claude ForceIPv4, split DNS, sniffer, proxy-only QUIC reject), and hardened dual-stack RackNerd usage subscriptions. Use for this provisioning workflow or its maintenance, not unrelated server administration.
 ---
 
 # Build VPS
@@ -118,11 +118,14 @@ listeners bind dual-stack (`*:port` / `::` with `IPV6_V6ONLY=0`):
 - Use **Cloudflare Free Origin Rules** so every Cloudflare client tier and
   subscription endpoint dials **Edge `:443`**: `/<WS_PATH>` → `:8443`,
   `/<XHTTP_PATH>` → `:2053`, `/sub/` → `:2087`, and optional panel → `:2096`.
-- Default to a **Cloudflare Origin CA 15-year wildcard** certificate
-  (`*.<NODE_DOMAIN>` + `<NODE_DOMAIN>`, zone SSL `Full (strict)`) for
-  Cloudflare-only TLS. Use **`acme.sh --dns dns_cf`** + unified reload hook
-  (`systemctl reload racknerd-subscription` + `x-ui` restart) when direct non-CF
-  TLS (such as optional Hysteria2) is needed; retire fragile port-80 HTTP-01.
+- Default to a publicly trusted **Let's Encrypt** wildcard/SAN certificate via
+  **`acme.sh --dns dns_cf`** (`Zone:DNS:Edit` token, retiring fragile port-80
+  HTTP-01) staged into `/etc/tls-certs/racknerd-sub/` (`root:tls-cert`) with a
+  unified reload hook covering `racknerd-subscription` (`SIGHUP`), `x-ui`, and
+  `hysteria-server` — this serves direct Hysteria2 UDP/QUIC, Cloudflare `Full
+  (strict)` origins, and subscription HTTPS from one cert. Use a **Cloudflare
+  Origin CA 15-year wildcard** (`*.<NODE_DOMAIN>` + `<NODE_DOMAIN>`) only when
+  omitting Hysteria2 and all direct non-CF TLS listeners.
 - Apply the Cloudflare Free Zone baseline (disable Bot Fight Mode, BIC, Rocket
   Loader; enable WebSockets, HTTP/2, HTTP/2-to-Origin, TLS 1.3, plus HTTP/3 and
   gRPC on `:443`).
@@ -135,10 +138,10 @@ A saved orange-cloud DNS record alone does not prove connectivity.
 
 | Option | Intended use | Essential parameters |
 | --- | --- | --- |
-| VLESS + TCP + Reality | Direct dual-stack tiers (VPS `:443`; legacy `:24443` migration only) | Shared `:443`, `xtls-rprx-vision`, `minClientVer: "1.8.0"`, client `support-x25519mlkem768: true`, `packet-encoding: xudp`, verified `<20ms` MLKEM768 `dest` |
-| VMess + WS + TLS | Default Cloudflare-proxied tiers (Edge `:443` → origin `:8443`) | AEAD, `alterId: 0`, `alpn: [http/1.1]`, 0-RTT `max-early-data: 2048` (`Sec-WebSocket-Protocol`), server `heartbeatPeriod: 30`, wildcard/dual `Host` |
-| VLESS + XHTTP + TLS | Cloudflare upgrade tier (Edge `:443` → origin `:2053`) | `alpn: [h2]`, `packet-encoding: xudp`, server `mode: "auto"`, client `mode: packet-up`, XMUX `max-connections: "2-4"` (no `max-concurrency`), `x-padding-bytes: "100-1000"`, `sc-min-posts-interval-ms: 30`, wildcard/dual `Host` |
-| Hysteria2 (optional) | Additive high-loss (`5–20%`) / high-throughput UDP tier | `v2.14+` dual-stack UDP (`:34443` + `nftables` `udp 443 → :34443` for IPv6 ISP compatibility), `auth.userpass`, zero-RAM inline `acl.rules` (`direct_v4` AI + per-user `bindIPv6` `mode: 64`), `--disable-update-check`, 16 MB UDP buffers, Let's Encrypt cert; always keep TCP/CF fallback |
+| Hysteria2 (default tier 1) | Primary high-throughput / high-loss (`5–20%`) UDP/QUIC tier | `v2.14+` dual-stack UDP (`:34443` + `nftables` `udp 443 → :34443` dual-stack + IPv4-only `35000-44999 → :34443` port hopping), RAM-calibrated `quic:` windows, `up: "150 Mbps"` / `down: "500 Mbps"`, explicit `ip-version`, `auth.userpass`, zero-RAM inline `acl.rules` (`direct_v4` Google/Gemini/OpenAI/Claude/AI + per-user `bindIPv6` `mode: 64`), `--disable-update-check`, 16 MB UDP buffers, Let's Encrypt cert; always paired with TCP/CF fallback |
+| VLESS + TCP + Reality (default tier 2) | Direct dual-stack TCP fallback tier (VPS `:443`; legacy `:24443` migration only) | Shared `:443`, `xtls-rprx-vision`, `minClientVer: "1.8.0"`, client `support-x25519mlkem768: true`, `packet-encoding: xudp`, verified `<20ms` MLKEM768 `dest` |
+| VMess + WS + TLS (default tier 3) | Default Cloudflare-proxied rescue tier (Edge `:443` → origin `:8443`) | AEAD, `alterId: 0`, `alpn: [http/1.1]`, 0-RTT `max-early-data: 2048` (`Sec-WebSocket-Protocol`), server `heartbeatPeriod: 30`, wildcard/dual `Host` |
+| VLESS + XHTTP + TLS (tier 3 upgrade) | Cloudflare HTTP/2 upgrade tier (Edge `:443` → origin `:2053`) | `alpn: [h2]`, `packet-encoding: xudp`, server `mode: "auto"`, client `mode: packet-up`, XMUX `max-connections: "2-4"` (no `max-concurrency`), `x-padding-bytes: "100-1000"`, `sc-min-posts-interval-ms: 30`, wildcard/dual `Host` |
 
 Check the actual client core version (Reality with
 `support-x25519mlkem768: true`, XHTTP XMUX, and `AND` rules require Mihomo
@@ -156,45 +159,52 @@ continue within the authorized scope using
   `/etc/sysctl.d/99-proxy-tuning.conf` (16 MB UDP buffers, RAM-capped `tcp_rmem`/
   `tcp_wmem` + explicit `net.ipv4.tcp_mem` to prevent `PruneCalled`/`TCPOFODrop`
   starvation, `tcp_slow_start_after_idle=0`, `tcp_mtu_probing=1`,
-  `tcp_notsent_lowat=131072`, `tcp_retries2=8`, `ip_nonlocal_bind=1`,
-  conntrack/FD limits). Configure Xray `sockopt` (`tcpUserTimeout: 15000`,
+  `tcp_notsent_lowat=131072`, `tcp_retries2=8`, `ip_nonlocal_bind=1`, RAM-tiered
+  `nf_conntrack_max` [`32768` on 512 MB, `65536` on 1–2 GB] + shortened UDP/TCP
+  conntrack timeouts, FD limits). Configure Xray `sockopt` (`tcpUserTimeout: 15000`,
   `tcpNoDelay`, keepalives), fast US Anycast `dns.servers` + cache, `policy`
   (`handshake: 4`, `bufferSize: 128–256`), standardized `sniffing`
-  (`routeOnly: false`), trimmed access logs, and expanded Google/AI `ForceIPv4`
-  overrides ahead of per-user IPv6 egress rules.
+  (`routeOnly: false`), trimmed access logs, and expanded Google/Gemini/OpenAI/
+  Claude/AI `ForceIPv4` overrides ahead of per-user IPv6 egress rules.
 - **Tiered Hybrid Clash/Mihomo profile**: Emit `ipv6: true`,
   `tcp-concurrent: true`, `unified-delay: true`, `find-process-mode: off`,
   `geodata-loader: standard`, `keep-alive-idle: 30`, `keep-alive-interval: 15`,
   `geodata-mode: true`, `geo-auto-update: true`, Clash-Verge-safe split `dns:`
   (`ipv6: false` to prevent phantom `fake-ip-range6` AAAA breakage while
   top-level `ipv6: true` keeps IPv6 proxy dialing active, `fake-ip`,
-  `fake-ip-ttl: 60`, `arc`, `respect-rules: false`, `prefer-h3: false`,
+  `fake-ip-ttl: 300`, `arc`, `respect-rules: false`, `prefer-h3: false`,
   `+.local: [rcode://name_error]` FIRST ahead of `private-domain` — never
-  `system`, which deadlocks under Linux TUN — `#DIRECT`/`#PROXY` DoH, domestic
-  DoH `proxy-server-nameserver`, multi-label `fake-ip-filter`), and `sniffer:`
-  (omitting `tun:`, `dns.listen:`, and `profile.store-selected`). Keep one
-  visible entry per logical node/user in `PROXY`, backed by a **Tiered Hybrid**
-  hierarchy where every proxy dials `:443` (plus optional HY2 IPv4 port):
-  - Optional hidden `*-HY2-Auto` (`url-test`, `interval: 60`, `timeout: 4500`,
-    `tolerance: 40`, `max-failed-times: 2`, `expected-status: 204`, `lazy: true`):
-    IPv4 HY2 (`<SERVER_IPV4>:<HY2_PORT>`) + IPv6 HY2 (`<SERVER_IPV6>:443` →
-    `nftables` redirect) — list IPv4 first so IPv4-only/no-IPv6-gateway clients
-    do not hit a 60s cold-start `fallback(url-test)` drop to CF (unless the
+  `system`, which deadlocks under Linux TUN — `#DIRECT` domestic DoH for all
+  Chinese AND `fake-ip-filter` system/NTP/NCSI/ZeroTier/RustDesk/STUN domains,
+  `tls://1.1.1.1:853#PROXY` + `tls://8.8.8.8:853#PROXY` DoT for foreign queries,
+  domestic DoH `proxy-server-nameserver`, multi-label `fake-ip-filter`), and
+  `sniffer:` (keeping `QUIC` sniffing for domestic HTTP/3 while omitting `tun:`,
+  `dns.listen:`, and `profile.store-selected`). Keep one visible entry per
+  logical node/user in `PROXY`, backed by a default 3-tier **Tiered Hybrid**
+  hierarchy (`HY2 → Direct Reality → CF`):
+  - Hidden `VPS-HY2-Auto` (`url-test`, `interval: 90`, `timeout: 4500`,
+    `tolerance: 80`, `max-failed-times: 2`, `expected-status: 204`, `lazy: true`):
+    IPv4 HY2 (`<SERVER_IPV4>:34443`, `ports: "35000-44999"`, `hop-interval: 30`,
+    `ip-version: ipv4`, `up: "150 Mbps"`, `down: "500 Mbps"`) + IPv6 HY2
+    (`<SERVER_IPV6>:443` → `nftables` redirect, `ip-version: ipv6`, single port
+    `443` with no high-port hopping) — list IPv4 first so IPv4-only/no-IPv6-gateway
+    clients do not hit a cold-start `fallback(url-test)` drop to CF (unless the
     VPS's IPv4 is GFW-blocked, in which case list IPv6 first).
-  - Hidden `VPS-Direct-Auto` (`url-test`, `interval: 60`, `timeout: 4500`,
-    `tolerance: 40`, `max-failed-times: 2`, `expected-status: 204`, `lazy: true`):
+  - Hidden `VPS-Direct-Auto` (`url-test`, `interval: 90`, `timeout: 4500`,
+    `tolerance: 80`, `max-failed-times: 2`, `expected-status: 204`, `lazy: true`):
     IPv4 Direct (`ip-version: ipv4`) + IPv6 Direct (`ip-version: ipv6`) (same
     IPv4-first cold-start rule; dual-stack clients auto-select faster IPv6
     within ~2s).
-  - Hidden `*-CF` (`url-test`, `interval: 90`, `timeout: 5000`, `tolerance: 50`,
+  - Hidden `*-CF` (`url-test`, `interval: 90`, `timeout: 5000`, `tolerance: 80`,
     `max-failed-times: 2`, `expected-status: 204`, `lazy: true`): primary/backup
     optimized CF edges (or self-owned ISP-measured `opt-v4`/`opt-v6` pools),
     `<NODE_DOMAIN>` pure-`AAAA`, and `v4.<NODE_DOMAIN>` pure-`A` fallback.
-  - Logical node group (`fallback`, `interval: 60`, `timeout: 5000`,
+  - Logical node group (`fallback`, `interval: 90`, `timeout: 5000`,
     `max-failed-times: 2`, `expected-status: 204`, `lazy: true`):
-    `[*-HY2-Auto, VPS-Direct-Auto, *-CF]` (or `[VPS-Direct-Auto, *-CF]` when HY2
-    is omitted; `4500`/`5000` ms accommodates `unified-delay`'s two sequential
-    HTTPS probes over trans-Pacific links).
+    `[VPS-HY2-Auto, VPS-Direct-Auto, *-CF]` (omit `VPS-HY2-Auto` only when no
+    domain/Let's Encrypt cert is available; keep `4500`/`5000` ms — never shrink
+    to `2500` ms — to accommodate `unified-delay`'s two sequential HTTPS probes
+    over trans-Pacific links).
 
 For multiple dedicated IPv6 exits, configure every allocated address using
 [references/ipv6.md](references/ipv6.md), share one `:443` Reality inbound with
@@ -252,15 +262,20 @@ the downloaded filename or imported profile name.
   and active `BBR + fq` (not `pfifo_fast`) are persisted and verified; IPv6
   cloud-init lock, `ip_nonlocal_bind=1`, and NDP keepalive timer are in place.
 - `x-ui.service.d/20-x-ui-local.conf` (`LimitNOFILE=1048576`, calibrated `GOMEMLIMIT`,
-  `OOMScoreAdjust=-500`), 60s child-`xray` watchdog, SQLite WAL + online backup,
-  and hardened `racknerd-subscription.service` (`Type=notify`, dual-stack,
-  `racknerd-sub`) run and autostart. Origin CA or DNS-01 reload hooks cover
-  every certificate consumer (`systemctl reload racknerd-subscription` + `x-ui`).
+  `OOMScoreAdjust=-500`), 60s child-`xray` watchdog, `hysteria-server` +
+  `hysteria-port-redirect` (`table inet hy2_redirect` dual-stack `:443` +
+  IPv4-only `35000-44999` → `:34443`), SQLite WAL + online backup, and hardened
+  `racknerd-subscription.service` (`Type=notify`, dual-stack, `racknerd-sub`)
+  run and autostart. DNS-01 (or Origin CA when HY2 is omitted) reload hooks
+  cover every certificate consumer (`systemctl reload racknerd-subscription`,
+  `x-ui`, and `hysteria-server`).
 - The downloaded profile passes `mihomo -t` with `ipv6: true`,
   `tcp-concurrent: true`, `unified-delay: true`, split `dns:`, `sniffer:`, and
-  Tiered Hybrid failover on `:443`. Select and test each retained tier in an
-  isolated local core, confirming outbound IPv4, per-user IPv6, and Google/AI
-  `ForceIPv4` exits. Verify Reality (`:443`, `xtls-rprx-vision`,
+  3-tier Hybrid failover (`HY2 → Direct Reality → CF`). Select and test each
+  retained tier in an isolated local core, confirming outbound IPv4, per-user
+  IPv6, and Google/Gemini/OpenAI/Claude `ForceIPv4` exits. Verify Hysteria2
+  (`:34443`, `:443` redirect, IPv4 `35000-44999` hopping, `tx=62500000`,
+  `hysteria acl test`), Reality (`:443`, `xtls-rprx-vision`,
   `minClientVer: "1.8.0"`, `support-x25519mlkem768: true`, `xudp`), CF Origin
   Rules `:443 -> 8443/2053/2087`, WS 0-RTT Early Data, XHTTP `mode: "auto"` +
   XMUX, pure-`AAAA` `<NODE_DOMAIN>` IPv6 origin logs, and `v4.<NODE_DOMAIN>`

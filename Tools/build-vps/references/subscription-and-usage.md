@@ -139,30 +139,31 @@ during migration before Origin Rules and `nftables` lockdown are active.
 
 Choose the certificate strategy matching the deployment's exposure:
 
-- **Default (100% Cloudflare-proxied HTTPS on `:443 -> :8443/:2053/:2087`)**:
-  Issue a free **15-year Cloudflare Origin CA wildcard** covering `*.<NODE_DOMAIN>`
-  and `<NODE_DOMAIN>` under SSL/TLS `Full (strict)`. Install to
-  `/etc/tls-certs/racknerd-sub/{fullchain,privkey}.pem` (`0644`/`0640 root:tls-cert`).
-  This eliminates 60-day ACME renewal risk and port-80 exposure. (Note: Origin CA
-  certs are trusted only by Cloudflare edges, not direct non-CF HTTPS clients.)
-- **Standard alternative (direct non-CF HTTPS / optional Hysteria2)**:
-  Issue a wildcard certificate via `acme.sh --dns dns_cf` using a Cloudflare API
-  token scoped strictly to `Zone:DNS:Edit` for the single zone (retiring fragile
-  port-80 standalone HTTP-01). Point only the node domain's `acme.sh`
+- **Default (full 3-tier stack with Hysteria2 UDP/QUIC + CF `Full (strict)`)**:
+  Issue a wildcard/SAN certificate via `acme.sh --dns dns_cf` using a Cloudflare
+  API token scoped strictly to `Zone:DNS:Edit` for the single zone (retiring
+  fragile port-80 standalone HTTP-01). Point only the node domain's `acme.sh`
   `--install-cert --reloadcmd` (do not alter unrelated co-hosted app certs) at a
   single atomic deploy hook (`/usr/local/sbin/deploy-tls-certs.sh`) that:
   1. Validates cert/key match (`openssl x509 -noout -pubkey` vs `openssl pkey -pubout`)
      and checks remaining validity (`> 30d`).
   2. Stages copies atomically from root-only paths (such as `/root/cert/<NODE_DOMAIN>/`)
      via temp file + `mv -f` into `/etc/tls-certs/racknerd-sub/` (`0750 root:tls-cert`,
-     `0644` cert / `0640` key) so `racknerd-sub` never needs `/root` traversal.
+     `0644` cert / `0640` key) so `racknerd-sub` and `hysteria` (`SupplementaryGroups=tls-cert`)
+     never need `/root` traversal.
   3. Runs zero-downtime `systemctl reload racknerd-subscription` (`SIGHUP`). Even
      if a 3x-ui upgrade overwrites `Le_ReloadCmd`, `subscription_server.py` also
      auto-reloads changed cert/key files within 60 seconds (deferring cleanly if
      files are mid-write).
-  4. Schedules `systemd-run --on-active=1s systemctl restart x-ui` (and reloads
-     any optional `hysteria-server` consumer).
+  4. Schedules `systemd-run --on-active=1s systemctl restart x-ui` and restarts
+     `hysteria-server` when active.
   5. Verifies the live TLS certificate serial on every listening HTTPS port
+- **Alternative (100% Cloudflare-proxied HTTPS + Reality only, omitting Hysteria2)**:
+  Issue a free **15-year Cloudflare Origin CA wildcard** covering `*.<NODE_DOMAIN>`
+  and `<NODE_DOMAIN>` under SSL/TLS `Full (strict)`. Install to
+  `/etc/tls-certs/racknerd-sub/{fullchain,privkey}.pem` (`0644`/`0640 root:tls-cert`).
+  This eliminates 60-day ACME renewal risk and port-80 exposure. (Note: Origin CA
+  certs are trusted only by Cloudflare edges, not direct Hysteria2 or non-CF HTTPS clients.)
      matches `/etc/tls-certs/racknerd-sub/fullchain.pem`.
 
 ## Download semantics
@@ -308,11 +309,15 @@ only — never auto-edit Netplan, firewall rules, or `x-ui.db`):
   root qdisc is `fq` (auto-run `tc qdisc replace dev <PRIMARY_IFACE> root fq` if
   reverted). Verify all assigned global IPv6 addresses are present (non-tentative)
   and pass outbound IPv6 check.
-- **Listeners & TLS**: Verify `x-ui`, child `xray`, and `racknerd-subscription`
-  listen dual-stack on expected ports (`443`, `8443`, `2053`, `2087`). Probe each
-  TLS listener locally to compare live served certificate serial against
-  `/etc/tls-certs/racknerd-sub/fullchain.pem` (auto-running `systemctl reload racknerd-subscription`
-  on mismatch) and alert if `notAfter < 14 days`.
+- **Listeners, HY2 & TLS**: Verify `x-ui`, child `xray`, and `racknerd-subscription`
+  listen dual-stack on expected TCP ports (`443`, `8443`, `2053`, `2087`), and
+  when Hysteria2 is deployed verify `hysteria-server.service` is active, UDP
+  `:34443` is listening, and `nft list table inet hy2_redirect` is present
+  (auto-restarting `hysteria-server` or `hysteria-port-redirect` if missing).
+  Probe each TLS listener locally to compare live served certificate serial
+  against `/etc/tls-certs/racknerd-sub/fullchain.pem` (auto-running
+  `systemctl reload racknerd-subscription` on mismatch) and alert if
+  `notAfter < 14 days`.
 - **Xray & Profile drift**: Check `/usr/local/x-ui/bin/config.json` invariants
   (`flow: xtls-rprx-vision`, `minClientVer: "1.8.0"`, client `enable: true`,
   per-user IPv6 outbound rules) and `/etc/racknerd-subscription/clash.yaml`

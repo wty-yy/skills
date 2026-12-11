@@ -157,14 +157,16 @@ to direct `VLESS + TCP + Reality` ([domain-and-nodes.md](domain-and-nodes.md)):
   behind a Cloudflare Origin Rule (`443 -> 2096`), locked to Cloudflare CIDRs in
   `nftables`.
 
-For TLS certificates, prefer a **Cloudflare Origin CA 15-year wildcard**
-certificate (`*.<NODE_DOMAIN>` and `<NODE_DOMAIN>`, zone SSL `Full (strict)`)
-for Cloudflare-only services. When any direct non-Cloudflare TLS listener is
-required (such as optional Hysteria2 or direct panel/subscription access),
-issue a Let's Encrypt wildcard via `acme.sh --dns dns_cf` (scoped
-`Zone:DNS:Edit` token) instead of fragile port-80 HTTP-01. Ensure renewal hooks
-reload every certificate consumer (`systemctl reload racknerd-subscription`,
-`systemctl restart x-ui`, and any direct TLS daemon). Confirm the actual
+For TLS certificates, default to a publicly trusted **Let's Encrypt**
+wildcard/SAN certificate issued via `acme.sh --dns dns_cf` (scoped
+`Zone:DNS:Edit` token, retiring fragile port-80 HTTP-01) so Hysteria2 UDP/QUIC,
+Cloudflare `Full (strict)` origins, and subscription HTTPS share one valid
+cert. Ensure renewal hooks reload every certificate consumer
+(`systemctl reload racknerd-subscription`, `systemctl restart x-ui`, and
+`systemctl restart hysteria-server`). When omitting Hysteria2 and all direct
+non-CF TLS listeners, a **Cloudflare Origin CA 15-year wildcard** certificate
+(`*.<NODE_DOMAIN>` and `<NODE_DOMAIN>`, zone SSL `Full (strict)`) is a clean
+zero-renewal alternative. Confirm the actual
 incoming address before IP certificate issuance when used only for bootstrap:
 outbound detection can report another NAT/routed address.
 

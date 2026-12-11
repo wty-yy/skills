@@ -25,7 +25,7 @@ dns:
   ipv6: false
   enhanced-mode: fake-ip
   fake-ip-range: 198.18.0.1/16
-  fake-ip-ttl: 60
+  fake-ip-ttl: 300
   cache-algorithm: arc
   respect-rules: false
   prefer-h3: false
@@ -64,9 +64,99 @@ dns:
     "+.qlogo.cn":
       - https://223.5.5.5/dns-query#DIRECT
       - https://1.12.12.12/dns-query#DIRECT
+    # Pin non-CN fake-ip-filter domains (NTP/NCSI/STUN/ZeroTier/RustDesk) to
+    # domestic #DIRECT DoH so real-IP lookups resolve locally in ~20-120ms
+    # instead of crossing the Pacific via #PROXY DNS (387-2427ms) with US GeoDNS.
+    "time.*.com":
+      - https://223.5.5.5/dns-query#DIRECT
+      - https://1.12.12.12/dns-query#DIRECT
+    "time.*.gov":
+      - https://223.5.5.5/dns-query#DIRECT
+      - https://1.12.12.12/dns-query#DIRECT
+    "time.*.edu.cn":
+      - https://223.5.5.5/dns-query#DIRECT
+      - https://1.12.12.12/dns-query#DIRECT
+    "time.*.apple.com":
+      - https://223.5.5.5/dns-query#DIRECT
+      - https://1.12.12.12/dns-query#DIRECT
+    "ntp.*.com":
+      - https://223.5.5.5/dns-query#DIRECT
+      - https://1.12.12.12/dns-query#DIRECT
+    "ntp.aliyun.com":
+      - https://223.5.5.5/dns-query#DIRECT
+      - https://1.12.12.12/dns-query#DIRECT
+    "ntp1.aliyun.com":
+      - https://223.5.5.5/dns-query#DIRECT
+      - https://1.12.12.12/dns-query#DIRECT
+    "ntp2.aliyun.com":
+      - https://223.5.5.5/dns-query#DIRECT
+      - https://1.12.12.12/dns-query#DIRECT
+    "ntp3.aliyun.com":
+      - https://223.5.5.5/dns-query#DIRECT
+      - https://1.12.12.12/dns-query#DIRECT
+    "time.aliyun.com":
+      - https://223.5.5.5/dns-query#DIRECT
+      - https://1.12.12.12/dns-query#DIRECT
+    "time1.aliyun.com":
+      - https://223.5.5.5/dns-query#DIRECT
+      - https://1.12.12.12/dns-query#DIRECT
+    "ntp.tencent.com":
+      - https://223.5.5.5/dns-query#DIRECT
+      - https://1.12.12.12/dns-query#DIRECT
+    "time1.cloud.tencent.com":
+      - https://223.5.5.5/dns-query#DIRECT
+      - https://1.12.12.12/dns-query#DIRECT
+    "ntp.ubuntu.com":
+      - https://223.5.5.5/dns-query#DIRECT
+      - https://1.12.12.12/dns-query#DIRECT
+    "time.windows.com":
+      - https://223.5.5.5/dns-query#DIRECT
+      - https://1.12.12.12/dns-query#DIRECT
+    "time.nist.gov":
+      - https://223.5.5.5/dns-query#DIRECT
+      - https://1.12.12.12/dns-query#DIRECT
+    "+.ntp.org":
+      - https://223.5.5.5/dns-query#DIRECT
+      - https://1.12.12.12/dns-query#DIRECT
+    "+.pool.ntp.org":
+      - https://223.5.5.5/dns-query#DIRECT
+      - https://1.12.12.12/dns-query#DIRECT
+    "stun.*.*":
+      - https://223.5.5.5/dns-query#DIRECT
+      - https://1.12.12.12/dns-query#DIRECT
+    "stun.*.*.*":
+      - https://223.5.5.5/dns-query#DIRECT
+      - https://1.12.12.12/dns-query#DIRECT
+    "+.stun.*.*":
+      - https://223.5.5.5/dns-query#DIRECT
+      - https://1.12.12.12/dns-query#DIRECT
+    "connectivity-check.ubuntu.com":
+      - https://223.5.5.5/dns-query#DIRECT
+      - https://1.12.12.12/dns-query#DIRECT
+    "+.msftconnecttest.com":
+      - https://223.5.5.5/dns-query#DIRECT
+      - https://1.12.12.12/dns-query#DIRECT
+    "+.msftncsi.com":
+      - https://223.5.5.5/dns-query#DIRECT
+      - https://1.12.12.12/dns-query#DIRECT
+    "dns.msftncsi.com":
+      - https://223.5.5.5/dns-query#DIRECT
+      - https://1.12.12.12/dns-query#DIRECT
+    "a39.d.akamai.net":
+      - https://223.5.5.5/dns-query#DIRECT
+      - https://1.12.12.12/dns-query#DIRECT
+    "localhost.ptlogin2.qq.com":
+      - https://223.5.5.5/dns-query#DIRECT
+      - https://1.12.12.12/dns-query#DIRECT
+    "+.zerotier.com":
+      - https://223.5.5.5/dns-query#DIRECT
+      - https://1.12.12.12/dns-query#DIRECT
+    "+.rustdesk.com":
+      - https://223.5.5.5/dns-query#DIRECT
+      - https://1.12.12.12/dns-query#DIRECT
   nameserver:
-    - https://1.1.1.1/dns-query#PROXY
-    - https://8.8.8.8/dns-query#PROXY
+    - tls://1.1.1.1:853#PROXY
+    - tls://8.8.8.8:853#PROXY
   # Mihomo "*" matches a single DNS label only; use multi-label patterns for NTP/STUN.
   # When merging clash-rules.yaml, also prepend "rule-set:private-domain" below.
   fake-ip-filter:
@@ -130,29 +220,33 @@ sniffer:
     - "::1/128"
 
 proxies:
-  # Optional additive Hysteria2 UDP/QUIC nodes (uncomment & include VPS-HY2-Auto
-  # first in fallback groups when hysteria-server + udp 443->34443 redirect is deployed;
-  # list IPv4 before IPv6 inside url-test groups unless the VPS IPv4 is GFW-blocked):
-  # - name: VPS-HY2-IPv4
-  #   type: hysteria2
-  #   server: "<SERVER_IPV4>"
-  #   port: 34443
-  #   password: "<HY2_USER>:<HY2_PASSWORD>"
-  #   sni: "<NODE_DOMAIN>"
-  #   alpn: [h3]
-  #   up: "100 Mbps"
-  #   down: "200 Mbps"
-  #   skip-cert-verify: false
-  # - name: VPS-HY2-IPv6
-  #   type: hysteria2
-  #   server: "<SERVER_IPV6>"
-  #   port: 443
-  #   password: "<HY2_USER>:<HY2_PASSWORD>"
-  #   sni: "<NODE_DOMAIN>"
-  #   alpn: [h3]
-  #   up: "100 Mbps"
-  #   down: "200 Mbps"
-  #   skip-cert-verify: false
+  # Default tier 1: Hysteria2 v2.14+ UDP/QUIC (with nftables udp 443->34443
+  # dual-stack + IPv4-only 35000-44999->34443 hopping; list IPv4 before IPv6
+  # unless the VPS IPv4 is GFW-blocked; NEVER hop high ports on IPv6):
+  - name: VPS-HY2-IPv4
+    type: hysteria2
+    server: "<SERVER_IPV4>"
+    port: 34443
+    ports: "35000-44999"
+    hop-interval: 30
+    password: "<HY2_USER>:<HY2_PASSWORD>"
+    sni: "<NODE_DOMAIN>"
+    alpn: [h3]
+    up: "150 Mbps"
+    down: "500 Mbps"
+    ip-version: ipv4
+    skip-cert-verify: false
+  - name: VPS-HY2-IPv6
+    type: hysteria2
+    server: "<SERVER_IPV6>"
+    port: 443
+    password: "<HY2_USER>:<HY2_PASSWORD>"
+    sni: "<NODE_DOMAIN>"
+    alpn: [h3]
+    up: "150 Mbps"
+    down: "500 Mbps"
+    ip-version: ipv6
+    skip-cert-verify: false
   - name: VPS-IPv4-Direct
     type: vless
     server: "<SERVER_IPV4>"
@@ -386,10 +480,11 @@ proxy-groups:
     lazy: true
     url: https://www.gstatic.com/generate_204
     expected-status: 204
-    interval: 60
+    interval: 90
     timeout: 5000
     max-failed-times: 2
     proxies:
+      - VPS-HY2-Auto
       - VPS-Direct-Auto
       - VPS-VMess-WS-CF
   - name: VPS-VLESS-XHTTP
@@ -398,21 +493,35 @@ proxy-groups:
     lazy: true
     url: https://www.gstatic.com/generate_204
     expected-status: 204
-    interval: 60
+    interval: 90
     timeout: 5000
     max-failed-times: 2
     proxies:
+      - VPS-HY2-Auto
       - VPS-Direct-Auto
       - VPS-VLESS-XHTTP-CF
+  - name: VPS-HY2-Auto
+    type: url-test
+    hidden: true
+    lazy: true
+    url: https://www.gstatic.com/generate_204
+    expected-status: 204
+    interval: 90
+    timeout: 4500
+    tolerance: 80
+    max-failed-times: 2
+    proxies:
+      - VPS-HY2-IPv4
+      - VPS-HY2-IPv6
   - name: VPS-Direct-Auto
     type: url-test
     hidden: true
     lazy: true
     url: https://www.gstatic.com/generate_204
     expected-status: 204
-    interval: 60
+    interval: 90
     timeout: 4500
-    tolerance: 40
+    tolerance: 80
     max-failed-times: 2
     proxies:
       - VPS-IPv4-Direct
@@ -425,7 +534,7 @@ proxy-groups:
     expected-status: 204
     interval: 90
     timeout: 5000
-    tolerance: 50
+    tolerance: 80
     max-failed-times: 2
     proxies:
       - VPS-VMess-WS-cf-opt
@@ -440,7 +549,7 @@ proxy-groups:
     expected-status: 204
     interval: 90
     timeout: 5000
-    tolerance: 50
+    tolerance: 80
     max-failed-times: 2
     proxies:
       - VPS-VLESS-XHTTP-cf-opt

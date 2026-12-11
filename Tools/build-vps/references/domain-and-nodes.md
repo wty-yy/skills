@@ -90,21 +90,19 @@ validated end-to-end. Retire fragile port-80 HTTP-01 (`acme.sh --standalone`
 breaks silently under Cloudflare `Always Use HTTPS` redirects, IPv6 `:80`
 filtering, or occupied ports) in favor of two clean options:
 
-1. **Default (100% CF-proxied TLS + Reality-only direct tiers): Cloudflare
-   Origin CA 15-year wildcard certificate** covering `*.<NODE_DOMAIN>` and
-   `<NODE_DOMAIN>` (`SSL/TLS -> Origin Server -> Create Certificate`). Works
-   natively with `Full (strict)`, eliminates port-80 exposure and 60-day renewal
-   `526` failures, and is excluded from public Certificate Transparency logs.
-   *Tradeoff:* Origin CA is trusted **only** by Cloudflare; direct non-CF HTTPS
-   clients (browsers/curl hitting VPS IP directly, or direct Hysteria2) fail
-   certificate verification.
-2. **Standard alternative (any direct non-CF TLS / optional Hysteria2 / direct
-   panel or subscription access): Let's Encrypt wildcard via
-   `acme.sh --dns dns_cf`** using a scoped Cloudflare `Zone:DNS:Edit` API token.
-   Requires no port `80`, covers `<NODE_DOMAIN>` + `v4.<NODE_DOMAIN>`, and
-   must run a unified reload hook covering every consumer
-   (`systemctl reload racknerd-subscription`, `x-ui` restart, plus
-   `hysteria-server` if installed).
+1. **Default (full 3-tier stack including direct Hysteria2 UDP/QUIC): Let's
+   Encrypt wildcard/SAN via `acme.sh --dns dns_cf`** using a scoped Cloudflare
+   `Zone:DNS:Edit` API token. Requires no port `80`, covers `<NODE_DOMAIN>` +
+   `v4.<NODE_DOMAIN>` (or `*.<NODE_DOMAIN>`), works natively with Cloudflare
+   `Full (strict)` **and** direct Hysteria2 clients, and must run a unified
+   reload hook covering every consumer (`systemctl reload racknerd-subscription`,
+   `x-ui` restart, and `hysteria-server` restart).
+2. **Alternative (CF-proxied TLS + Reality-only deployments omitting Hysteria2):
+   Cloudflare Origin CA 15-year wildcard certificate** covering
+   `*.<NODE_DOMAIN>` and `<NODE_DOMAIN>` (`SSL/TLS -> Origin Server -> Create
+   Certificate`). Eliminates 60-day ACME renewal risk and public CT logs, but is
+   trusted **only** by Cloudflare (direct Hysteria2 / non-CF HTTPS clients fail
+   certificate verification).
 
 **Mandatory Cloudflare Free Zone settings checklist:**
 - **Disable (prevent silent `403` / buffering / handshake breaks):**
@@ -294,8 +292,13 @@ sysctl --system
 tc qdisc replace dev <PRIMARY_IFACE> root fq
 ```
 
-If `nf_conntrack` is loaded (`lsmod | grep nf_conntrack`), also add
-`net.netfilter.nf_conntrack_max = 131072`,
+If `nf_conntrack` is loaded (`lsmod | grep nf_conntrack`, which is automatic
+whenever `nftables` NAT such as `hy2_redirect` or `ufw` is active), always raise
+`nf_conntrack_max` from the tiny low-RAM kernel defaults (`4096` on 512 MB /
+`8192` on 1 GB, which easily overflow under multi-user traffic or UDP port
+hopping) using RAM-tiered caps: **`32768`** on `512 MB` RAM, **`65536`** on
+`1–2 GB` RAM, or **`131072`** on `≥4 GB` RAM (avoid setting `262144` on ≤1 GB
+KVM, which can consume ~84 MiB of unswappable slab RAM), paired with
 `net.netfilter.nf_conntrack_tcp_timeout_established = 3600`,
 `net.netfilter.nf_conntrack_udp_timeout = 30`, and
 `net.netfilter.nf_conntrack_udp_timeout_stream = 60`. Setting
@@ -382,8 +385,8 @@ single visible entry per logical node/user in `PROXY` (`select`:
 structure (`fallback` over two hidden `url-test` pools) rather than one flat
 `300s` group:
 
-1. **`VPS-HY2-Auto` (optional) & `VPS-Direct-Auto`** (`url-test`, `hidden: true`,
-   `lazy: true`, `interval: 60`, `timeout: 4500`, `tolerance: 40`,
+1. **`VPS-HY2-Auto` & `VPS-Direct-Auto`** (`url-test`, `hidden: true`,
+   `lazy: true`, `interval: 90`, `timeout: 4500`, `tolerance: 80`,
    `max-failed-times: 2`, `expected-status: 204`): list **IPv4 first, IPv6
    second** (`[VPS-HY2-IPv4, VPS-HY2-IPv6]` and `[VPS-IPv4-Direct,
    VPS-IPv6-Direct]`). **Why IPv4-first matters under nested `fallback(url-test)`:**
@@ -392,13 +395,15 @@ structure (`fallback` over two hidden `url-test` pools) rather than one flat
    IPv6 is listed first on an IPv4-only host or a host missing an IPv6 default
    route, the outer `fallback`'s simultaneous cold probe hits IPv6 (`ENETUNREACH`
    in 1 ms → `0 ms`), falsely skips HY2/Direct, and pins new long-lived
-   connections to `*-CF` until the next `60s` outer probe interval. Putting IPv4
-   first avoids that 60s cold-start mis-fallback completely, while dual-stack
+   connections to `*-CF` until the next `90s` outer probe interval. Putting IPv4
+   first avoids that cold-start mis-fallback completely, while dual-stack
    clients with faster IPv6 still auto-switch to IPv6 within ~2 seconds once
    `url-test` completes. *(Exception: if the VPS's IPv4 is completely
-   GFW-blocked, put IPv6 first or omit the dead IPv4 leaf.)*
+   GFW-blocked, put IPv6 first or omit the dead IPv4 leaf, and omit
+   `IP-CIDR,<SERVER_IPV4>/32,DIRECT` so SSH to the VPS can still transit the
+   proxy when that profile is active.)*
 2. **`VPS-VMess-WS-CF` / `VPS-VLESS-XHTTP-CF`** (`url-test`, `hidden: true`,
-   `lazy: true`, `interval: 90`, `timeout: 5000`, `tolerance: 50`,
+   `lazy: true`, `interval: 90`, `timeout: 5000`, `tolerance: 80`,
    `max-failed-times: 2`, `expected-status: 204`): selects among 4 CF `:443`
    tiers:
    - `-cf-opt`: primary optimized edge (`opt-v4.<NODE_DOMAIN>` or `cloudflare.182682.xyz`, `ip-version: ipv4`)
@@ -406,10 +411,11 @@ structure (`fallback` over two hidden `url-test` pools) rather than one flat
    - `-origin`: self-contained `<NODE_DOMAIN>` (pure-`AAAA` origin, `ip-version: ipv4`)
    - `-origin-v4`: `v4.<NODE_DOMAIN>` (pure-`A` origin anti-SPOF fallback, `ip-version: ipv4`)
 3. **Logical `VPS-VMess-WS` / `VPS-VLESS-XHTTP`** (`fallback`, `hidden: true`,
-   `lazy: true`, `interval: 60`, `timeout: 5000`, `max-failed-times: 2`,
-   `expected-status: 204`): prefers `[VPS-Direct-Auto, VPS-*-CF]`. Direct
-   Reality stays preferred whenever healthy (avoiding CDN detours), and hard
-   drops fail over to Cloudflare within **~9–10s** (`max-failed-times: 2`).
+   `lazy: true`, `interval: 90`, `timeout: 5000`, `max-failed-times: 2`,
+   `expected-status: 204`): prefers `[VPS-HY2-Auto, VPS-Direct-Auto, VPS-*-CF]`
+   (or `[VPS-Direct-Auto, VPS-*-CF]` without HY2). Direct/HY2 stays preferred
+   whenever healthy (avoiding CDN detours), and hard drops fail over to
+   Cloudflare within **~9–10s** (`max-failed-times: 2`).
 
 **Why `timeout: 4500` / `5000` is required with `unified-delay: true`:**
 When `unified-delay: true` is paired with an `https://` probe URL, Mihomo runs
@@ -493,9 +499,15 @@ Use this routing order after existing safety rules:
 1. **AI/Google/IPv6-hostile `ForceIPv4` override** (no `inboundTag` restriction
    so both Reality and CF inbounds match): route `geosite:google`,
    `domain:gemini.google.com`, `domain:aistudio.google.com`,
-   `domain:googleapis.com`, `geosite:openai`, `domain:anthropic.com`,
-   `domain:claude.ai`, and any user-verified IPv6-blocked streaming domains to
-   a shared `ForceIPv4` Freedom outbound.
+   `domain:googleapis.com`, `domain:googleusercontent.com`, `domain:gstatic.com`,
+   `domain:google.com`, `domain:g.co`, `domain:goo.gl`, `domain:withgoogle.com`,
+   `domain:deepmind.com`, `domain:deepmind.google`, `domain:labs.google`,
+   `domain:notebooklm.google`, `domain:notebooklm.google.com`,
+   `domain:antigravity.google`, `geosite:openai`, `domain:openai.com`,
+   `domain:chatgpt.com`, `domain:oaistatic.com`, `domain:oaiusercontent.com`,
+   `domain:anthropic.com`, `domain:claude.ai`, `domain:claude.com`,
+   `domain:claudeusercontent.com`, and any user-verified IPv6-blocked streaming
+   domains to a shared `ForceIPv4` Freedom outbound.
 2. For each managed user/inbound, match destination `ip: ["::/0"]` and select
    its dedicated IPv6 `ForceIPv6` outbound.
 3. Follow that rule with the same user/inbound's catch-all to a shared IPv4
@@ -575,36 +587,55 @@ Multi-user & 3x-ui v3 operational notes:
   `VPS-HY2-IPv6` first (or omit the dead IPv4 leaf) so cold-start `fallback`
   probes hit reachable IPv6 immediately without a 60s detour to CF.
 
-### Optional additive Hysteria2 tier (high-throughput / high-loss UDP/QUIC)
+### Default Tier 1: Hysteria2 v2.14+ (high-throughput / high-loss UDP/QUIC)
 
 On CN↔US paths where TCP slow-start caps single-stream throughput (~`15–45 Mbps`)
-or peak-hour loss reaches `5–20%`, an **additive** dual-stack **Hysteria2 v2.14+**
-tier (QUIC + Brutal CC) recovers **2x–10x+** single-stream throughput, cuts cold
-TTFB in half (~`400 ms` vs `850–1000 ms`), and pairs cleanly with TCP Reality +
-Cloudflare fallback (`[*-HY2-Auto, *-Direct-Auto, *-CF]`):
+or peak-hour loss reaches `5–20%`, deploying dual-stack **Hysteria2 v2.14+**
+(QUIC + Brutal CC) as **default tier 1** recovers **2x–10x+** single-stream
+throughput, cuts cold TTFB in half (~`400 ms` vs `850–1000 ms`), and pairs
+cleanly ahead of TCP Reality + Cloudflare fallback
+(`[VPS-HY2-Auto, VPS-Direct-Auto, VPS-*-CF]`):
 
 - **TLS certificate**: Requires a publicly trusted **Let's Encrypt** cert
   (`acme.sh --dns dns_cf` or existing SAN cert; Cloudflare Origin CA will **not**
   validate for direct UDP clients). Stage certs into a `tls-cert` group dir and
   include `systemctl restart hysteria-server` in the renewal deploy hook.
-- **IPv6 UDP `:443` redirect (critical for Chinese ISPs)**: Chinese ISPs and
-  upstream transit frequently **drop IPv6 UDP on high ports** (e.g., `24443`,
-  `34443`, or `30000–40000` hopping ranges) while passing **UDP `:443`** cleanly,
-  and UDP `:443` does **not** conflict with TCP `:443` (Reality/panel). Run
-  `hysteria-server` as unprivileged `User=hysteria` on `:34443` with
-  `--disable-update-check` and deploy a persistent `nftables` redirect table:
+- **IPv6 UDP `:443` redirect + IPv4-only UDP port hopping (critical for Chinese ISPs)**:
+  Chinese ISPs and upstream transit frequently **drop IPv6 UDP on high ports**
+  (e.g., `24443`, `34443`, or `30000–40000` hopping ranges) while passing
+  **UDP `:443`** cleanly, and UDP `:443` does **not** conflict with TCP `:443`
+  (Reality/panel). Meanwhile, single high-port IPv4 UDP flows can trigger
+  per-5-tuple ISP UDP QoS throttling. Run `hysteria-server` as unprivileged
+  `User=hysteria` (`After=network-online.target hysteria-port-redirect.service`,
+  `Wants=network-online.target hysteria-port-redirect.service`) on `:34443` with
+  `--disable-update-check` and deploy a persistent `nftables` redirect table
+  (never `flush ruleset`, and **never** hop high ports on IPv6 or redirect to
+  `:443` where nothing listens):
   ```nft
   table inet hy2_redirect {
       chain prerouting {
           type nat hook prerouting priority dstnat; policy accept;
           udp dport 443 redirect to :34443
+          ip protocol udp udp dport 35000-44999 redirect to :34443
       }
   }
   ```
-  Allow `443/udp` and `34443/udp` in the firewall. Point `*-HY2-IPv6` at
-  `<SERVER_IPV6>:443` and `*-HY2-IPv4` at `<SERVER_IPV4>:34443` (note: always
+  Allow `443/udp` and `34443/udp` in the firewall (`dstnat` runs before `INPUT`,
+  so redirected IPv4 `35000-44999` packets hit `INPUT` as `:34443`). Point
+  `*-HY2-IPv4` at `<SERVER_IPV4>:34443` with `ports: "35000-44999"`,
+  `hop-interval: 30`, `ip-version: ipv4`, and point `*-HY2-IPv6` strictly at
+  `<SERVER_IPV6>:443` with `ip-version: ipv6` and **no** `ports` hopping (always
   use the VPS's **real IP**, never an orange-cloud CF domain, as `server`, while
   keeping `<NODE_DOMAIN>` as `sni`).
+- **RAM-calibrated server `quic:` windows**: Server `ReceiveWindow` caps
+  client-to-server upload flow control; size it conservatively for low-RAM
+  multi-user VPSes (never `64 MB` per connection on ≤1 GB RAM):
+  - `1–2 GB` RAM: `initStreamReceiveWindow: 8388608`, `maxStreamReceiveWindow: 16777216`,
+    `initConnReceiveWindow: 20971520`, `maxConnReceiveWindow: 33554432`,
+    `maxIdleTimeout: 30s`, `maxIncomingStreams: 1024`, `disablePathMTUDiscovery: false`
+  - `512 MB` RAM: `initStreamReceiveWindow: 8388608`, `maxStreamReceiveWindow: 12582912`,
+    `initConnReceiveWindow: 16777216`, `maxConnReceiveWindow: 25165824`,
+    `maxIdleTimeout: 30s`, `maxIncomingStreams: 512`, `disablePathMTUDiscovery: false`
 - **Multi-user `auth.userpass` + per-user IPv6 + AI `ForceIPv4` (`v2.14+` `acl.rules`)**:
   - **CRITICAL YAML key trap**: Hysteria2 direct outbound bind keys are strictly
     **`bindIPv4`** and **`bindIPv6`** (`bindIP4`/`bindIP6` are silently ignored,
@@ -612,7 +643,16 @@ Cloudflare fallback (`[*-HY2-Auto, *-Direct-Auto, *-CF]`):
   - **CRITICAL RAM trap on ≤1 GB VPSes**: **Never** load `geosite.dat` or
     `geoip.dat` in Hysteria2's ACL on `512 MB–1 GB` VPSes — parsing the full
     databases balloons `hysteria-server` from **`3–8 MiB` to `>260 MiB` RAM**!
-    Instead, use pure inline `acl.rules` (compiled `expr` AST, **~`3–8 MiB` RAM**):
+    Instead, use pure inline `acl.rules` (compiled `expr` AST, **~`3–20 MiB` RAM**),
+    covering the full Google/Gemini/OpenAI/Claude/AI suffix list (`google.com`,
+    `googleapis.com`, `gstatic.com`, `googleusercontent.com`, `googlevideo.com`,
+    `youtube.com`, `youtu.be`, `ytimg.com`, `ggpht.com`, `g.co`, `goo.gl`,
+    `withgoogle.com`, `deepmind.com`, `deepmind.google`, `labs.google`,
+    `notebooklm.google`, `notebooklm.google.com`, `aistudio.google.com`,
+    `gemini.google.com`, `antigravity.google`, `openai.com`, `chatgpt.com`,
+    `oaistatic.com`, `oaiusercontent.com`, `sora.com`, `anthropic.com`,
+    `claude.ai`, `claude.com`, `claudeusercontent.com`, plus other AI services
+    such as `x.ai`, `grok.com`, `perplexity.ai`, `cursor.com`, `copilot.microsoft.com`):
     ```yaml
     auth:
       type: userpass
@@ -630,20 +670,25 @@ Cloudflare fallback (`[*-HY2-Auto, *-Direct-Auto, *-CF]`):
         - outbound: reject
           match: legacy("127.0.0.0/8") || legacy("10.0.0.0/8") || legacy("100.64.0.0/10") || legacy("172.16.0.0/12") || legacy("192.168.0.0/16") || legacy("169.254.0.0/16") || legacy("::1/128") || legacy("fc00::/7") || legacy("fe80::/10")
         - outbound: direct_v4
-          match: legacy("suffix:googleapis.com") || legacy("suffix:google.com") || legacy("suffix:gstatic.com") || legacy("suffix:googleusercontent.com") || legacy("suffix:openai.com") || legacy("suffix:chatgpt.com") || legacy("suffix:anthropic.com") || legacy("suffix:claude.ai")
+          match: legacy("suffix:googleapis.com") || legacy("suffix:google.com") || legacy("suffix:gstatic.com") || legacy("suffix:googleusercontent.com") || legacy("suffix:deepmind.com") || legacy("suffix:deepmind.google") || legacy("suffix:labs.google") || legacy("suffix:notebooklm.google") || legacy("suffix:antigravity.google") || legacy("suffix:openai.com") || legacy("suffix:chatgpt.com") || legacy("suffix:oaistatic.com") || legacy("suffix:oaiusercontent.com") || legacy("suffix:anthropic.com") || legacy("suffix:claude.ai") || legacy("suffix:claude.com") || legacy("suffix:claudeusercontent.com")
         - outbound: out_<USER_A>
           match: auth.id == "<USER_A>"
         - outbound: direct_v4
     ```
     In Mihomo client proxies, pass `password: "<USER_A>:<STRONG_PASSWORD_A>"`.
-    Pre-verify every user, AI domain, and loopback reject rule offline via
+    Pre-verify every user, AI domain (`labs.google`, `notebooklm.google`,
+    `gemini.google.com`, `api.openai.com`, `claude.com`), and loopback reject
+    rule offline via
     `hysteria acl test --disable-update-check -c /etc/hysteria/config.yaml --auth <USER_A> <host>:443`
     before restarting `hysteria-server`.
 - **Bandwidth & fallback discipline**: Keep `16 MB` UDP buffers in
-  `99-proxy-tuning.conf`, cap client `up`/`down` conservatively (`50–80%` of real
-  ISP rate, e.g., `up: "100 Mbps"`, `down: "200 Mbps"`), and **always** keep
-  Hysteria2 additive ahead of TCP Reality + Cloudflare fallback so ISP UDP QoS
-  or campus firewalls fail over cleanly.
+  `99-proxy-tuning.conf`. Keep **Brutal** enabled (empirical evening-peak CN↔US
+  A/B tests show Brutal outperforms Hysteria2's BBR fallback by ~`20%+` under
+  packet loss), setting client `up: "150 Mbps"`, `down: "500 Mbps"` (unlocks
+  `>200 Mbps` on gigabit/campus links without blind `1000 Mbps` retransmission
+  floods on mobile/WiFi; omit `bandwidth:` on the server so client rates
+  negotiate cleanly). **Always** keep Hysteria2 additive ahead of TCP Reality +
+  Cloudflare fallback so ISP UDP QoS or campus firewalls fail over cleanly.
 
 ## `DO NOT ENABLE` guardrails
 
@@ -652,7 +697,16 @@ Do **not** enable the following anti-patterns in this architecture:
 - **`cipher: zero` on Xray VMess AEAD inbounds**: Modern `Xray 26.x` VMess AEAD
   rejects `cipher: zero` with `SSL_ERROR_SYSCALL`; keep `cipher: auto`.
 - **Loading `geosite.dat`/`geoip.dat` inside Hysteria2 ACL on ≤1 GB VPSes**:
-  Consumes `~255 MiB` Go heap; use zero-RAM inline `acl.rules` (`~3–8 MiB`).
+  Consumes `~255 MiB` Go heap; use zero-RAM inline `acl.rules` (`~3–20 MiB`).
+- **Oversized sysctl defaults on ≤1 GB KVM (`rmem_default=4M`, `tcp_rmem/wmem=32M`
+  without `tcp_mem`, `nf_conntrack_max=262144`, `tcp_notsent_lowat=16384`, or
+  `64 MB` per-conn HY2 QUIC windows)**: Causes `PruneCalled`/`TCPOFODrop` or
+  OOM kills on `512 MB–1 GB` multi-user VPSes, while `16 KB` `tcp_notsent_lowat`
+  starves 210ms-RTT proxy relays (keep `131072`).
+- **High-port UDP hopping on `HY2-IPv6` or `timeout: 2500` under `unified-delay`**:
+  Chinese ISPs drop high-port IPv6 UDP (keep `HY2-IPv6` locked to `:443`), and
+  `2500ms` prematurely fails healthy nodes during `unified-delay`'s two
+  sequential trans-Pacific HTTPS probes (keep `4500/5000ms`).
 
 - **`smux` on Reality Vision, XHTTP, or CF-WS**: Breaks `xtls-rprx-vision`
   padding/splice and stacks double multiplexing over XHTTP's native XMUX or

@@ -64,7 +64,7 @@ Ask for service-specific exceptions only when they matter to the user's task.
 ## Split-DNS and `domestic-address` joint contract
 
 `assets/clash-nodes.yaml.template` ships a complete Fake-IP split-DNS block
-(`ipv6: false`, `enhanced-mode: fake-ip`, `fake-ip-ttl: 60`,
+(`ipv6: false`, `enhanced-mode: fake-ip`, `fake-ip-ttl: 300`,
 `cache-algorithm: arc`, `respect-rules: false`, `prefer-h3: false`) plus
 `sniffer:` so client domains are preserved for both split routing and VPS-side
 `IPOnDemand` IPv6 / Google-IPv4 egress rules:
@@ -78,27 +78,34 @@ Ask for service-specific exceptions only when they matter to the user's task.
   `.local` instantaneously, and route `+.lan` / `rule-set:private-domain` to
   fast direct resolvers (`[223.5.5.5#DIRECT, 119.29.29.29#DIRECT]` in shared
   profiles, or the local gateway IP in a single-LAN client override).
-- **`dns.ipv6: false` + `fake-ip-ttl: 60`**: Setting `dns.ipv6: false` while
+- **`dns.ipv6: false` + `fake-ip-ttl: 300`**: Setting `dns.ipv6: false` while
   keeping top-level `ipv6: true` preserves IPv6 proxy dialing (`*-HY2-IPv6`,
   `*-IPv6-Direct`) and VPS IPv6 exits, while preventing Clash Verge Rev v2.5+'s
   auto-injected `fake-ip-range6: 2001:2::0/64` from synthesizing phantom `AAAA`
   records for IPv4-only UDP apps (such as RustDesk) or causing Fake-IP/Real-IP
-  CNAME split-brain. Setting `fake-ip-ttl: 60` (instead of Mihomo's default `1`)
-  raises `systemd-resolved` cache hit rate from `~16%` to `>80%`.
-- **Multi-label `fake-ip-filter` globs**: Mihomo `*` matches only one DNS label
-  (`ntp.*` fails to match `ntp1.aliyun.com` or `ntp.ubuntu.com`). Use
-  multi-label patterns (`time.*.com`, `ntp.*.com`, `+.ntp.org`,
-  `+.pool.ntp.org`, `stun.*.*`, `stun.*.*.*`, `+.stun.*.*`,
-  `connectivity-check.ubuntu.com`, `+.zerotier.com`, `+.rustdesk.com`).
+  CNAME split-brain. Setting `fake-ip-ttl: 300` (instead of Mihomo's default `1`
+  or `60`) raises OS DNS cache hit rate (`systemd-resolved` / Windows DNS
+  Client) and eliminates repeated cold lookups.
+- **Multi-label `fake-ip-filter` globs + matching `nameserver-policy` `#DIRECT`
+  entries**: Mihomo `*` matches only one DNS label (`ntp.*` fails to match
+  `ntp1.aliyun.com` or `ntp.ubuntu.com`). Use multi-label patterns
+  (`time.*.com`, `ntp.*.com`, `+.ntp.org`, `+.pool.ntp.org`, `stun.*.*`,
+  `stun.*.*.*`, `+.stun.*.*`, `connectivity-check.ubuntu.com`, `+.zerotier.com`,
+  `+.rustdesk.com`). **Critical**: every non-Chinese domain placed in
+  `fake-ip-filter` (NTP, Windows NCSI, STUN, ZeroTier, RustDesk) must **also**
+  appear in `dns.nameserver-policy` pointed at domestic `#DIRECT` DoH —
+  otherwise real-IP queries fall through to default `#PROXY` DNS across the
+  Pacific (`387–2,427 ms` latency + wrong US GeoDNS IPs for NCSI/STUN/ZeroTier).
 - `proxy-server-nameserver` and `direct-nameserver` use domestic IP-literal DoH
   suffixed with `#DIRECT` (`https://223.5.5.5/dns-query#DIRECT`,
   `https://1.12.12.12/dns-query#DIRECT`). `#DIRECT` combined with the top
   `IP-CIDR` bypasses prevents cold-start DNS hairpinning when `./rules/*.mrs` is
   still empty, while preserving Chinese ISP GeoDNS for optimized Cloudflare
   domains and domestic CDNs.
-- `nameserver` uses foreign DoH suffixed with `#PROXY`
-  (`https://1.1.1.1/dns-query#PROXY`, `https://8.8.8.8/dns-query#PROXY`) so
-  uncategorized foreign lookups never leak to ISP DNS or hit GFW poisoning.
+- `nameserver` uses foreign encrypted DoT suffixed with `#PROXY`
+  (`tls://1.1.1.1:853#PROXY`, `tls://8.8.8.8:853#PROXY`) so uncategorized
+  foreign lookups avoid HTTP/2 framing overhead and never leak to ISP DNS or
+  hit GFW poisoning.
 - When merging `assets/clash-rules.yaml`, merge the `rule-providers:` and
   `rules:` sections **and** append these rule-set entries into the template's
   `dns:` block (do not overwrite `dns:` with a shallow merge):
@@ -123,7 +130,10 @@ XHTTP `packet-up` with POST bursts.
 
 Placing the two `AND,((NETWORK,UDP),(DST-PORT,443),...),REJECT` rules *after*
 `WeChat`, `private-*`, `domestic-domain`, and `domestic-address` rejects QUIC
-only for proxied traffic while preserving native domestic HTTP/3. Use `REJECT`
+only for proxied traffic while preserving native domestic HTTP/3. **Keep
+`sniffer.sniff.QUIC` enabled** so bare-IP UDP/443 flows to domestic CDNs still
+extract their SNI and match `RULE-SET,domestic-domain,DIRECT` instead of being
+rejected. Use `REJECT`
 (never `REJECT-DROP`) so browsers receive immediate close feedback and fall back
 to HTTP/2 over TCP without handshake timeouts. Keep `udp: true` on proxies so
 non-443 UDP (WebRTC, voice, STUN, gaming) remains functional.
