@@ -41,6 +41,12 @@ const MAX_DELTA_PATCH_OPS = 5000;
 const MAX_DELTA_POINTER_DEPTH = 32;
 const PUBLIC_CACHE_CONTROL = 'public, max-age=60, s-maxage=300, stale-while-revalidate=60';
 const SERVER_CAPABILITIES = Object.freeze({ gzip: 1, heartbeat: 1, agyDelta: 1 });
+const CLIENT_FILE_RE = /^[a-z0-9][a-z0-9._-]*\.cjs$/;
+const CLIENT_VERSION_RE = /^[0-9a-f]{16,64}$/;
+const CLIENT_SHA256_RE = /^[0-9a-f]{64}$/;
+const CLIENT_RELEASE_MAX_FILES = 16;
+const CLIENT_RELEASE_MAX_BYTES = 512 * 1024;
+const REQUIRED_CLIENT_FILES = ['run.cjs', 'agy-accounts.cjs'];
 const STATIC_FILES = new Map([
   ['/', ['index.html', 'text/html; charset=utf-8']],
   ['/app.js', ['app.js', 'text/javascript; charset=utf-8']],
@@ -98,6 +104,85 @@ function computeContentEtag(rawStr, generatedAt) {
   const token = `"generatedAt":${JSON.stringify(generatedAt)},`;
   const stable = rawStr.replace(token, '');
   return 'W/"' + crypto.createHash('sha256').update(stable).digest('hex').slice(0, 24) + '"';
+}
+
+function isPlainObject(value) {
+  return Boolean(value) && typeof value === 'object' && !Array.isArray(value);
+}
+
+function computeCanonicalClientVersion(fileHashes) {
+  const sortedNames = Object.keys(fileHashes).sort((a, b) => (a < b ? -1 : a > b ? 1 : 0));
+  const payload = sortedNames.map((name) => `${name}:${fileHashes[name]}\n`).join('');
+  return crypto.createHash('sha256').update(payload, 'utf8').digest('hex').slice(0, 16);
+}
+
+function readClientReleaseFromDir(releaseDir) {
+  const manifestPath = path.join(releaseDir, 'manifest.json');
+  const manifestStat = fs.lstatSync(manifestPath);
+  if (!manifestStat.isFile() || manifestStat.size > 64 * 1024) return null;
+  const manifest = JSON.parse(fs.readFileSync(manifestPath, 'utf8'));
+  if (!isPlainObject(manifest) || manifest.schemaVersion !== 1) return null;
+  if (typeof manifest.version !== 'string' || !CLIENT_VERSION_RE.test(manifest.version)) return null;
+  if (!isPlainObject(manifest.files)) return null;
+  const minNodeMajor = manifest.minNodeMajor;
+  if (typeof minNodeMajor !== 'number' || !Number.isSafeInteger(minNodeMajor) || minNodeMajor < 1) return null;
+
+  const names = Object.keys(manifest.files);
+  if (names.length < REQUIRED_CLIENT_FILES.length || names.length > CLIENT_RELEASE_MAX_FILES) return null;
+  for (const required of REQUIRED_CLIENT_FILES) {
+    if (!Object.hasOwn(manifest.files, required)) return null;
+  }
+  for (const name of names) {
+    if (!CLIENT_FILE_RE.test(name)) return null;
+  }
+
+  const sortedNames = names.sort((a, b) => (a < b ? -1 : a > b ? 1 : 0));
+  const fileHashes = {};
+  const files = {};
+  let totalBytes = 0;
+
+  for (const name of sortedNames) {
+    const meta = manifest.files[name];
+    if (!isPlainObject(meta)) return null;
+    if (typeof meta.sha256 !== 'string' || !CLIENT_SHA256_RE.test(meta.sha256)) return null;
+    if (typeof meta.size !== 'number' || !Number.isSafeInteger(meta.size) || meta.size < 0) return null;
+
+    const filePath = path.join(releaseDir, name);
+    const stat = fs.lstatSync(filePath);
+    if (!stat.isFile()) return null;
+    if (stat.size !== meta.size || totalBytes + stat.size > CLIENT_RELEASE_MAX_BYTES) return null;
+
+    const buf = fs.readFileSync(filePath);
+    if (buf.byteLength !== meta.size) return null;
+    totalBytes += buf.byteLength;
+    if (totalBytes > CLIENT_RELEASE_MAX_BYTES) return null;
+
+    const sha256 = crypto.createHash('sha256').update(buf).digest('hex');
+    if (sha256 !== meta.sha256) return null;
+
+    const content = buf.toString('utf8');
+    if (!Buffer.from(content, 'utf8').equals(buf)) return null;
+
+    fileHashes[name] = sha256;
+    files[name] = { sha256, size: buf.byteLength, content };
+  }
+
+  const canonicalVersion = computeCanonicalClientVersion(fileHashes);
+  if (canonicalVersion !== manifest.version) return null;
+
+  const payload = {
+    schemaVersion: 1,
+    version: manifest.version,
+    commit: typeof manifest.commit === 'string' ? manifest.commit : 'local',
+    updatedAt: typeof manifest.updatedAt === 'string' ? manifest.updatedAt : '',
+    minNodeMajor,
+    files
+  };
+  const rawBuf = Buffer.from(JSON.stringify(payload), 'utf8');
+  const gzipBuf = zlib.gzipSync(rawBuf, { level: 6 });
+  const etag = `W/"${manifest.version}"`;
+  const capabilities = Object.freeze({ ...SERVER_CAPABILITIES, clientVersion: manifest.version });
+  return { version: manifest.version, etag, rawBuf, gzipBuf, capabilities };
 }
 
 function uploadError(code, status, message = code) {
@@ -303,6 +388,8 @@ async function createApp(options = {}) {
   const privateAccounts = readJson(privateAccountsFile, {});
   const groupsFile = options.groupsFile || process.env.TOKEN_USAGE_GROUPS || path.join(ROOT, 'config/groups.json');
   let cachedGroups = { mtimeMs: -1, checkedAt: -Infinity, value: options.groupsConfig || { accounts: {}, groups: [] } };
+  const clientReleaseDir = options.clientReleaseDir !== undefined ? options.clientReleaseDir : path.join(ROOT, 'client-release');
+  let cachedClientRelease = { statKey: null, checkedAt: -Infinity, value: null };
   const nameKey = (userId, deviceId) => `${userId}\u0000${deviceId}`;
   const hubs = new Map();
   const heartbeats = new Map();
@@ -334,6 +421,41 @@ async function createApp(options = {}) {
       }
     }
     return cachedGroups.value;
+  }
+
+  function loadClientRelease() {
+    if (!clientReleaseDir) return null;
+    const nowMs = currentTime();
+    if (nowMs >= cachedClientRelease.checkedAt && nowMs - cachedClientRelease.checkedAt < 5000) return cachedClientRelease.value;
+    cachedClientRelease.checkedAt = nowMs;
+    const manifestPath = path.join(clientReleaseDir, 'manifest.json');
+    try {
+      const stat = fs.lstatSync(manifestPath);
+      if (!stat.isFile()) {
+        cachedClientRelease = { statKey: null, checkedAt: nowMs, value: null };
+        return null;
+      }
+      const statKey = `${stat.ino}:${stat.size}:${stat.mtimeMs}:${stat.ctimeMs}`;
+      if (statKey !== cachedClientRelease.statKey) {
+        let loaded = null;
+        try {
+          loaded = readClientReleaseFromDir(clientReleaseDir);
+        } catch {
+          loaded = null;
+        }
+        cachedClientRelease = { statKey, checkedAt: nowMs, value: loaded };
+      }
+    } catch {
+      if (cachedClientRelease.statKey !== null || cachedClientRelease.value !== null) {
+        cachedClientRelease = { statKey: null, checkedAt: nowMs, value: null };
+      }
+    }
+    return cachedClientRelease.value;
+  }
+
+  function currentCapabilities() {
+    const release = loadClientRelease();
+    return release ? release.capabilities : SERVER_CAPABILITIES;
   }
 
   function readStaticAsset(filename) {
@@ -699,7 +821,7 @@ async function createApp(options = {}) {
           ok: true,
           deviceId: targetId,
           upload: { version: 1, revision: incoming.baseRevision },
-          capabilities: SERVER_CAPABILITIES
+          capabilities: currentCapabilities()
         });
       }
 
@@ -739,7 +861,7 @@ async function createApp(options = {}) {
         ok: true,
         deviceId: record.deviceId,
         ...(upload ? { upload } : {}),
-        capabilities: SERVER_CAPABILITIES
+        capabilities: currentCapabilities()
       };
       return json(res, 200, wantsMinimalResponse(req) ? response : { ...response, stats: hub.getStats() });
     } catch (error) {
@@ -824,6 +946,12 @@ async function createApp(options = {}) {
     if (url.pathname.startsWith('/api/')) {
       const user = authorizedUser(req);
       if (!user) return json(res, 401, { error: 'unauthorized' });
+      if (url.pathname === '/api/client-update') {
+        if (req.method !== 'GET') return json(res, 405, { error: 'method_not_allowed' });
+        const release = loadClientRelease();
+        if (!release) return json(res, 404, { error: 'client_release_unavailable' });
+        return sendCachedJson(req, res, release, 'no-store');
+      }
       if (url.pathname === '/api/ingest/compact'
         || (req.method === 'PUT' && (url.pathname === '/api/fixed-ranges' || url.pathname === '/api/all-time-projects'))) {
         return json(res, 404, { error: 'not_found' });
@@ -900,4 +1028,4 @@ if (require.main === module) {
   }).catch((error) => { console.error(error.message); process.exit(1); });
 }
 
-module.exports = { createApp, readConfig };
+module.exports = { createApp, readConfig, computeCanonicalClientVersion };

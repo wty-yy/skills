@@ -35,8 +35,18 @@ setDefaultEnv('TOKEN_MONITOR_PROJECTS_ENABLED', '0');
 setDefaultEnv('TOKEN_MONITOR_SYNC_SESSION_TITLES', '0');
 setDefaultEnv('RAYON_NUM_THREADS', String(Math.min(2, Math.max(1, (os.cpus()?.length || 1)))));
 
+let updater = null;
+try { updater = require('./updater.cjs'); } catch {}
+
 let agyAccounts = null;
-try { agyAccounts = require('./agy-accounts.cjs'); } catch {}
+let agyAccountsLoaded = false;
+function getAgyAccounts() {
+  if (!agyAccountsLoaded) {
+    agyAccountsLoaded = true;
+    try { agyAccounts = require('./agy-accounts.cjs'); } catch {}
+  }
+  return agyAccounts;
+}
 
 const MAX_JSON_BODY_BYTES = 2 * 1024 * 1024;
 const AGY_BUDGET_MARGIN_BYTES = 16 * 1024;
@@ -429,7 +439,7 @@ function isIdleDeltaPatch(patch) {
   return patch.every((op) => op && op.path === '/updatedAt');
 }
 
-function patchGlobalFetch() {
+function patchGlobalFetch({ autoUpdateEnabled = false, isOnce = false, localClientVersion = null } = {}) {
   const originalFetch = globalThis.fetch;
   if (typeof originalFetch !== 'function') return;
 
@@ -439,6 +449,8 @@ function patchGlobalFetch() {
   let ackedAgyDayHashes = new Map();
   let ackedAgyAccountsKey = '';
   let lastSentDisplayName = undefined;
+
+  const autoUpdateActive = Boolean(autoUpdateEnabled && updater && localClientVersion);
 
   const resetHubState = () => {
     hubCaps = { gzip: 0, heartbeat: 0, agyDelta: 0 };
@@ -455,6 +467,42 @@ function patchGlobalFetch() {
     hubCaps.gzip = !gzipRejected && (caps.gzip === 1 || caps.gzip === true) ? 1 : 0;
     hubCaps.heartbeat = caps.heartbeat === 1 || caps.heartbeat === true ? 1 : 0;
     hubCaps.agyDelta = caps.agyDelta === 1 || caps.agyDelta === true ? 1 : 0;
+  };
+
+  const extractAuthHeaders = (hdrs) => {
+    const out = {};
+    const auth = hdrs.get('authorization');
+    if (auth) out.authorization = auth;
+    const secretHdr = hdrs.get('x-token-monitor-secret');
+    if (secretHdr) out['x-token-monitor-secret'] = secretHdr;
+    return out;
+  };
+
+  const handleHubAck = async (ack, hubOrigin, reqHeaders) => {
+    updateHubCapsFromAck(ack);
+    if (!autoUpdateActive) return;
+    try {
+      updater.markUpdateHealthy({ stateDir, version: localClientVersion });
+    } catch {}
+    const ackVersion = ack?.capabilities?.clientVersion;
+    if (typeof ackVersion !== 'string' || !ackVersion || ackVersion === localClientVersion) {
+      return;
+    }
+    const updatePromise = updater.maybeUpdate({
+      root: agentDir,
+      stateDir,
+      hubOrigin,
+      authHeaders: extractAuthHeaders(reqHeaders),
+      ackVersion,
+      localVersion: localClientVersion,
+      isOnce,
+      fetchFn: originalFetch
+    }).catch((err) => {
+      try { console.error(`[token-usage] auto-update error: ${err?.message || err}`); } catch {}
+    });
+    if (isOnce) {
+      await updatePromise;
+    }
   };
 
   const sendWithOptionalGzip = async (urlStr, options, headers, bodyStr) => {
@@ -520,7 +568,8 @@ function patchGlobalFetch() {
     }
 
     const configuredName = process.env.TOKEN_MONITOR_DEVICE_NAME || '';
-    const agyEnabled = Boolean(agyAccounts && String(process.env.TOKEN_MONITOR_AGY_ACCOUNTS_ENABLED ?? '1') !== '0');
+    const agy = getAgyAccounts();
+    const agyEnabled = Boolean(agy && String(process.env.TOKEN_MONITOR_AGY_ACCOUNTS_ENABLED ?? '1') !== '0');
 
     if (isFullIngest) {
       if (Array.isArray(parsed?.history?.daily)) {
@@ -540,7 +589,7 @@ function patchGlobalFetch() {
           const baseBytes = Buffer.byteLength(changed ? JSON.stringify(nextPayload) : options.body, 'utf8');
           const agyBudget = Math.min(512 * 1024, Math.max(0, MAX_JSON_BODY_BYTES - AGY_BUDGET_MARGIN_BYTES - baseBytes));
           if (agyBudget > 256) {
-            const enriched = agyAccounts.enrichIngestPayload(nextPayload, {
+            const enriched = agy.enrichIngestPayload(nextPayload, {
               stateDir,
               maxBytes: agyBudget,
               collectDayHashes: pendingDayHashes,
@@ -564,7 +613,7 @@ function patchGlobalFetch() {
         if (configuredName) lastSentDisplayName = configuredName;
         if (typeof res.clone === 'function') {
           const ack = await res.clone().json().catch(() => null);
-          updateHubCapsFromAck(ack);
+          await handleHubAck(ack, parsedUrl.origin, headers);
         }
       }
       return res;
@@ -588,7 +637,7 @@ function patchGlobalFetch() {
         const agyBudget = Math.min(512 * 1024, Math.max(0, MAX_JSON_BODY_BYTES - AGY_BUDGET_MARGIN_BYTES - baseBytes));
         if (agyBudget > 256) {
           const synthetic = { history: { daily: Array.isArray(latestHistoryDaily) ? latestHistoryDaily : [] } };
-          const enriched = agyAccounts.enrichIngestPayload(synthetic, {
+          const enriched = agy.enrichIngestPayload(synthetic, {
             stateDir,
             maxBytes: agyBudget,
             ackedDayHashes: ackedAgyDayHashes,
@@ -629,7 +678,7 @@ function patchGlobalFetch() {
           resetHubState();
         } else if (hbRes.ok && typeof hbRes.clone === 'function') {
           const ack = await hbRes.clone().json().catch(() => null);
-          updateHubCapsFromAck(ack);
+          await handleHubAck(ack, parsedUrl.origin, hbHeaders);
         }
         return hbRes;
       }
@@ -647,23 +696,24 @@ function patchGlobalFetch() {
       if (sendDisplayName) lastSentDisplayName = configuredName;
       if (typeof res.clone === 'function') {
         const ack = await res.clone().json().catch(() => null);
-        updateHubCapsFromAck(ack);
+        await handleHubAck(ack, parsedUrl.origin, headers);
       }
     }
     return res;
   };
 }
 
-function applyPreloadPatches(explicitRoot) {
+function applyPreloadPatches(explicitRoot, { autoUpdateEnabled = false, isOnce = false, localClientVersion = null } = {}) {
   if (patchesApplied) return;
   patchesApplied = true;
 
   const isDryRun = process.argv.includes('--dry-run') || process.argv.includes('--dryRun');
-  if (!isDryRun && agyAccounts && String(process.env.TOKEN_MONITOR_AGY_ACCOUNTS_ENABLED ?? '1') !== '0') {
-    try { agyAccounts.startAuthWatcher({ stateDir }); } catch {}
+  const agy = getAgyAccounts();
+  if (!isDryRun && agy && String(process.env.TOKEN_MONITOR_AGY_ACCOUNTS_ENABLED ?? '1') !== '0') {
+    try { agy.startAuthWatcher({ stateDir }); } catch {}
   }
 
-  patchGlobalFetch();
+  patchGlobalFetch({ autoUpdateEnabled, isOnce, localClientVersion });
 
   const tmRoot = resolveTokenMonitorRoot(explicitRoot);
   if (tmRoot) {
@@ -694,10 +744,40 @@ async function sleepWithSignals(ms) {
 }
 
 async function runSingleProcess() {
-  const isOneShot = process.argv.includes('--once')
-    || process.argv.includes('--dry-run')
-    || process.argv.includes('--dryRun')
-    || process.argv.includes('--accounts');
+  const respawnDelayRaw = process.env.TOKEN_MONITOR_UPDATE_RESPAWN_DELAY_MS;
+  if (respawnDelayRaw !== undefined) {
+    delete process.env.TOKEN_MONITOR_UPDATE_RESPAWN_DELAY_MS;
+    const respawnDelayMs = Math.min(5000, Math.max(0, Number(respawnDelayRaw) || 0));
+    if (respawnDelayMs > 0) await sleepWithSignals(respawnDelayMs);
+  }
+
+  const isOnce = process.argv.includes('--once');
+  const isDryRun = process.argv.includes('--dry-run') || process.argv.includes('--dryRun');
+  const isOneShot = isOnce || isDryRun || process.argv.includes('--accounts');
+
+  const autoUpdateEnabled = Boolean(
+    updater && updater.isAutoUpdateEnabled({ argv: process.argv.slice(2), env: process.env })
+  );
+
+  if (autoUpdateEnabled) {
+    try {
+      updater.checkBootHealthAndRollback({
+        root: agentDir,
+        stateDir,
+        isOnce
+      });
+    } catch (err) {
+      try { console.error(`[token-usage] boot health check error: ${err?.message || err}`); } catch {}
+    }
+  }
+
+  let localClientVersion = null;
+  if (autoUpdateEnabled) {
+    try {
+      localClientVersion = updater.computeLocalClientVersion(agentDir);
+    } catch {}
+  }
+
   const jitterMs = Number(process.env.TOKEN_MONITOR_STARTUP_JITTER_MS || 0);
   if (!isOneShot && Number.isFinite(jitterMs) && jitterMs > 0) {
     const waitMs = Math.floor(Math.random() * jitterMs);
@@ -710,18 +790,19 @@ async function runSingleProcess() {
   const ensureMod = require(path.join(root, 'scripts/ensure-vendored-tokscale.js'));
   await ensureMod.ensureVendoredTokscale({ log: (...args) => console.error(...args) });
 
-  applyPreloadPatches(root);
+  applyPreloadPatches(root, { autoUpdateEnabled, isOnce, localClientVersion });
   require(path.join(root, 'src/agent/agent.js'));
 }
 
 if (require.main !== module) {
   applyPreloadPatches();
 } else if (process.argv.includes('--accounts')) {
-  if (!agyAccounts) {
+  const agy = getAgyAccounts();
+  if (!agy) {
     console.error('agy-accounts.cjs is not installed in this directory.');
     process.exit(1);
   }
-  const rows = agyAccounts.summarizeLocalAccounts({ stateDir });
+  const rows = agy.summarizeLocalAccounts({ stateDir });
   if (process.argv.includes('--json')) {
     console.log(JSON.stringify(rows, null, 2));
   } else if (rows.length === 0) {

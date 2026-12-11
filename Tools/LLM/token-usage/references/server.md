@@ -40,8 +40,9 @@ TZ=Asia/Shanghai runtime/bin/node --test tests/*.test.js
 | `data/` | 原始快照、SQLite（含 `history` 与 `account_history`）与 WAL |
 | `data/device-names.json` | 客户端上传的设备展示名称，按用户和设备 ID 隔离 |
 | `data/agy-accounts-private.json` | 仅服务端本地可见的 AGY 账号强脱敏提示与活跃记录（权限 `600`，绝不公开） |
-| `deploy/` | 单元文件、证书重载、验证和备份脚本 |
-| `backups/` | 最近 30 份每日备份，包含用户密钥 |
+| `client-release/` | 供客户端自动更新拉取的 `.cjs` 脚本与规范 `manifest.json`（目录 `755`、文件 `644`，服务端按 5 秒 stat 缓存热加载） |
+| `deploy/` | 单元文件（含 `*-update.{service,timer}`）、证书重载、验证、备份、Cloudflare 推送及自动更新脚本（`auto-update.py`） |
+| `backups/` | 最近 30 份每日备份（包含用户密钥）与单槽自动更新回滚快照 `backups/auto-rollback/` |
 
 服务端配置示例为 `{"users":[{"id":"alice","name":"Alice","token":"保留已有随机密钥","devices":{"laptop":"笔记本"}}]}`。不把该示例覆盖到已有配置；用户名称与设备别名可分别编辑。
 
@@ -86,14 +87,16 @@ python3 -m http.server 80 --bind 0.0.0.0 --directory "$ROOT/deploy/acme"
 ```bash
 install -m 644 "$ROOT/deploy/token-usage.service" \
   "$ROOT/deploy/token-usage-backup.service" \
-  "$ROOT/deploy/token-usage-backup.timer" /etc/systemd/system/
+  "$ROOT/deploy/token-usage-backup.timer" \
+  "$ROOT/deploy/token-usage-update.service" \
+  "$ROOT/deploy/token-usage-update.timer" /etc/systemd/system/
 systemctl daemon-reload
-systemctl enable --now token-usage.service token-usage-backup.timer
+systemctl enable --now token-usage.service token-usage-backup.timer token-usage-update.timer
 
 systemctl status token-usage --no-pager
 systemctl reload token-usage
 systemctl start token-usage-backup
-systemctl list-timers token-usage-backup.timer
+systemctl list-timers token-usage-backup.timer token-usage-update.timer
 cd "$ROOT"
 runtime/bin/node deploy/verify.js
 ```
@@ -106,13 +109,14 @@ runtime/bin/node deploy/verify.js
 
 | 接口 | 行为 |
 | --- | --- |
-| `GET /api/public/stats` | 无需密钥，按白名单公开用量、工具、模型、设备别名、脱敏 AGY 账号别名、家庭分组与趋势；默认 `PUBLIC_STATS_SCHEMA=1`（向后兼容旧缓存），前端更新并过缓存窗口后可切换 `PUBLIC_STATS_SCHEMA=2` 启用紧凑结构（去重用户级冗余历史，体积约降 66%），返回稳定 `ETag` 支持 304 与 gzip 压缩 |
+| `GET /api/public/stats` | 无需密钥，按白名单公开用量、工具、模型、设备别名、脱敏 AGY 账号别名、家庭分组与趋势；生成服务默认启用 `PUBLIC_STATS_SCHEMA=2` 紧凑结构（去重用户级冗余历史，体积约降 66%，前端兼容 v1/v2），返回稳定 `ETag` 支持 304 与 gzip 压缩 |
 | `GET /api/public/monthly-share` | 无需密钥，按月返回家庭组、脱敏共享 AGY 账号或指定用户/工具的月度用量与费用占比（支持 `?group=`、`?account=`、`?users=`、`?clients=`、`?month=YYYY-MM`） |
 | `GET /api/public/uploads` | 无需密钥，返回全站、用户及匿名设备的今日、本月、累计上传请求体字节 |
 | `GET /api/health` | 无需密钥，兼容原生客户端的 Hub 版本探测 |
-| `POST /api/ingest` | 用户密钥，全量更新该用户的一台设备快照（支持 `Content-Encoding: gzip` 并校验 2 MiB 解压上限防 zip-bomb）；响应返回 `capabilities: { gzip, heartbeat, agyDelta }` 供新版客户端协商能力 |
+| `POST /api/ingest` | 用户密钥，全量更新该用户的一台设备快照（支持 `Content-Encoding: gzip` 并校验 2 MiB 解压上限防 zip-bomb）；响应返回 `capabilities: { gzip, heartbeat, agyDelta, clientVersion }` 供新版客户端协商能力与版本 |
 | `POST /api/ingest/delta` | 用户密钥，按 `baseRevision` 应用增量补丁并支持 `agyAccounts` 增量日与 `displayName` 变更（仅向声明 `x-token-usage-agy-delta: 1` 的新版客户端或无侧车字段的原生客户端下发增量基线，保证旧版客户端无缝回退全量） |
-| `POST /api/ingest/heartbeat` | 用户密钥，无数据变化时 ~78 B 心跳续期并回显 `upload.revision`（遇换日或基线失效返回 `409`，客户端自动全量恢复） |
+| `POST /api/ingest/heartbeat` | 用户密钥，无数据变化时 ~78 B 心跳续期并回显 `upload.revision` 与 `capabilities`（遇换日或基线失效返回 `409`，客户端自动全量恢复） |
+| `GET /api/client-update` | 用户密钥，返回经 SHA-256 与规范版本校验的客户端 `.cjs` 发布包（`Cache-Control: no-store`、`ETag: W/"<version>"` 支持 304 与 gzip）；未配置有效 `client-release/` 时返回 `404` |
 | `GET /api/stats`、`/api/devices`、`/api/history` | 用户密钥，仅返回该用户数据区 |
 | 其他原生 Hub `/api/*` | 同一鉴权分流，包括同步设置、SSE、订阅与设备删除（未支持的写入路由返回 `404`） |
 
@@ -143,6 +147,12 @@ runtime/bin/node deploy/verify.js
 恢复前停止服务，保留一份当前数据与配置副本。在空目录检查备份内容后恢复 `config/users.json` 与 `data/`，移走当前 SQLite 的旧 `-wal`、`-shm` 文件，再启动服务。恢复凭据后重新生成对应接入文件；不要另外生成新密钥。
 
 网页只需更新 `public/`。后端源码更新后重启服务；证书变化只需重载。重跑生成脚本前备份定制源码；它保留用户配置与数据，但会重写应用和单元文件。
+
+### 服务端自动更新（`deploy/auto-update.py`）
+
+- **定时与低开销探测**：`token-usage-update.timer` 默认每 6 小时触发一次（`OnCalendar=00/6:15:00`、`RandomizedDelaySec=300`、`Persistent=true`），由 `token-usage-update.service`（`Type=oneshot`、`Nice=15`、`IOSchedulingClass=idle`、`MemoryHigh=256M`、`TimeoutStartSec=300`、`UMask=0077`）执行 `deploy/auto-update.py`。脚本将上次 `etag`、`lastAppliedSha` 与 `lastFailedSha` 持久化至 `data/auto-update-state.json`（`0600`），通过 GitHub API 携带 `If-None-Match` 检查 `wty-yy/skills` 的 `Tools/LLM/token-usage/assets` 最新提交；无变更时返回 `304 Not Modified` 直接退出，不拉取代码也不重启服务。
+- **沙箱门禁、差分应用与自动回滚**：发现新提交后通过 `git` 稀疏浅克隆（失败时自动回退 codeload tarball）拉取 `assets/`，在临时沙箱完成 `cf-worker.mjs` 域名替换与 `upstream.tar.xz` 校验，依次通过 `tests/*.test.js`、`tests/cf-push.test.py`、`deploy/*.py` `py_compile` 及客户端语法/单测门禁后按文件 diff 应用，并严格保护 `config/`、`data/`、`deploy/{tls,acme,reload-tls.sh,*.service,*.timer}`、`runtime/`、`backups/`。若仅客户端变更，只原子更新 `client-release/` 而不重启 Hub；若服务端或 `vendor/` 变更，先写入单槽回滚备份 `backups/auto-rollback/`，应用后重启 `token-usage.service`、等待 `/api/health` 200、触发 `token-usage-cf-push.service` 并运行 `deploy/verify.js`，任一步失败即自动回滚恢复服务并记录 `lastFailedSha`。
+- **运维开关与测试**：支持 `--check-only`、`--dry-run`、`--force`、`--source-dir`；环境变量 `AUTO_UPDATE_DISABLED=1` 可临时关闭自动更新。在服务端目录执行 `python3 tests/auto-update.test.py` 验证离线全流程与失败回滚。
 
 服务端在 HTML 的脚本和样式 URL 中加入内容摘要版本号。保留该机制，避免 CDN 或浏览器混用新版 HTML 和旧版资源。
 

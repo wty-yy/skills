@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 import argparse
+from datetime import datetime, timezone
 import hashlib
 import io
 import json
@@ -20,6 +21,10 @@ from zoneinfo import ZoneInfo
 SKILL = Path(__file__).resolve().parents[1]
 ASSETS = SKILL / 'assets'
 VERSIONS = json.loads((ASSETS / 'versions.json').read_text(encoding='utf-8'))
+CLIENT_FILE_RE = re.compile(r'^[a-z0-9][a-z0-9._-]*\.cjs$')
+CLIENT_RELEASE_MAX_FILES = 16
+CLIENT_RELEASE_MAX_BYTES = 512 * 1024
+REQUIRED_CLIENT_FILES = ('run.cjs', 'agy-accounts.cjs')
 
 
 def write(file, content, mode=0o644):
@@ -28,7 +33,87 @@ def write(file, content, mode=0o644):
     fd = os.open(temp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, mode)
     with os.fdopen(fd, 'w', encoding='utf-8') as stream:
         stream.write(content)
+    os.chmod(temp, mode)
     os.replace(temp, file)
+
+
+def write_bytes(file, content, mode=0o644):
+    file.parent.mkdir(parents=True, exist_ok=True)
+    temp = file.with_name(file.name + '.' + secrets.token_hex(4) + '.tmp')
+    fd = os.open(temp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, mode)
+    with os.fdopen(fd, 'wb') as stream:
+        stream.write(content)
+    os.chmod(temp, mode)
+    os.replace(temp, file)
+
+
+def detect_skill_commit():
+    try:
+        result = subprocess.run(
+            ['git', '-C', str(SKILL), 'rev-parse', 'HEAD'],
+            capture_output=True, text=True, timeout=5, check=True
+        )
+        sha = result.stdout.strip().lower()
+        if re.fullmatch(r'[0-9a-f]{7,64}', sha):
+            return sha
+    except (OSError, subprocess.SubprocessError):
+        pass
+    return 'local'
+
+
+def populate_client_release(root, commit=None):
+    client_dir = ASSETS / 'client'
+    release_dir = root / 'client-release'
+    release_dir.mkdir(parents=True, exist_ok=True)
+    os.chmod(release_dir, 0o755)
+
+    raw_files = {}
+    for entry in client_dir.iterdir():
+        if entry.is_symlink() or not entry.is_file():
+            continue
+        if not CLIENT_FILE_RE.fullmatch(entry.name):
+            continue
+        raw_files[entry.name] = entry.read_bytes()
+
+    sorted_names = sorted(raw_files.keys())
+    if len(sorted_names) > CLIENT_RELEASE_MAX_FILES:
+        raise ValueError(f'Too many client release files: {len(sorted_names)} > {CLIENT_RELEASE_MAX_FILES}')
+    for required in REQUIRED_CLIENT_FILES:
+        if required not in raw_files:
+            raise ValueError(f'Missing required client release file: {required}')
+
+    total_bytes = 0
+    files_meta = {}
+    for name in sorted_names:
+        data = raw_files[name]
+        data.decode('utf-8')
+        total_bytes += len(data)
+        if total_bytes > CLIENT_RELEASE_MAX_BYTES:
+            raise ValueError(f'Client release exceeds {CLIENT_RELEASE_MAX_BYTES} bytes')
+        files_meta[name] = {
+            'sha256': hashlib.sha256(data).hexdigest(),
+            'size': len(data)
+        }
+
+    canonical_input = ''.join(f'{name}:{files_meta[name]["sha256"]}\n' for name in sorted_names).encode('utf-8')
+    version = hashlib.sha256(canonical_input).hexdigest()[:16]
+    min_node_major = int(str(VERSIONS.get('node', '22')).split('.')[0])
+    manifest = {
+        'schemaVersion': 1,
+        'version': version,
+        'commit': commit or detect_skill_commit(),
+        'updatedAt': datetime.now(timezone.utc).strftime('%Y-%m-%dT%H:%M:%SZ'),
+        'minNodeMajor': min_node_major,
+        'files': files_meta
+    }
+
+    for name in sorted_names:
+        write_bytes(release_dir / name, raw_files[name], 0o644)
+    write(release_dir / 'manifest.json', json.dumps(manifest, indent=2) + '\n', 0o644)
+    for existing in list(release_dir.iterdir()):
+        if existing.is_file() and existing.name.endswith('.cjs') and existing.name not in raw_files:
+            existing.unlink()
+    return manifest
 
 
 def quoted(value):
@@ -95,6 +180,7 @@ def server(args):
             destination.parent.mkdir(parents=True, exist_ok=True)
             shutil.copyfile(file, destination)
     unpack(root)
+    populate_client_release(root)
     users_file = root / 'config/users.json'
     users = json.loads(users_file.read_text(encoding='utf-8'))['users'] if users_file.exists() else []
     entries = args.user or []
@@ -135,6 +221,7 @@ def server(args):
         ('Type', 'simple'), ('WorkingDirectory', str(root).replace('%', '%%')),
         ('Environment', quoted('TZ=' + args.timezone)), ('Environment', 'NODE_ENV=production'),
         ('Environment', quoted('HUB_PERSIST_INTERVAL_MS=30000')),
+        ('Environment', quoted('PUBLIC_STATS_SCHEMA=2')),
         ('Environment', f'PORT={args.port}'), ('Environment', f'TLS_PORT={args.tls_port}'),
         ('Environment', f'HTTP_PORT={args.http_port}'),
         ('Environment', quoted(f'TLS_CERT={root}/deploy/tls/fullchain.pem')),
@@ -168,6 +255,19 @@ def server(args):
     push_timer += unit_section('Timer', [('OnCalendar', '*:0/10'), ('RandomizedDelaySec', '10'), ('Persistent', 'true'), ('Unit', f'{name}-cf-push.service')])
     push_timer += unit_section('Install', [('WantedBy', 'timers.target')])
     write(root / f'deploy/{name}-cf-push.timer', push_timer)
+    updater = unit_section('Unit', [('Description', 'Token Usage automatic updater'), ('After', f'network-online.target {name}.service'), ('Wants', 'network-online.target')])
+    updater += unit_section('Service', [
+        ('Type', 'oneshot'), ('WorkingDirectory', str(root).replace('%', '%%')),
+        ('Environment', quoted('AUTO_UPDATE_SERVICE=' + name)),
+        ('ExecStart', f'/usr/bin/python3 {quoted(root / "deploy/auto-update.py")}'),
+        ('Nice', '15'), ('IOSchedulingClass', 'idle'), ('MemoryHigh', '256M'),
+        ('TimeoutStartSec', '300'), ('UMask', '0077')
+    ])
+    write(root / f'deploy/{name}-update.service', updater)
+    updater_timer = unit_section('Unit', [('Description', 'Check Token Usage updates every six hours')])
+    updater_timer += unit_section('Timer', [('OnCalendar', '00/6:15:00'), ('RandomizedDelaySec', '300'), ('Persistent', 'true'), ('Unit', f'{name}-update.service')])
+    updater_timer += unit_section('Install', [('WantedBy', 'timers.target')])
+    write(root / f'deploy/{name}-update.timer', updater_timer)
     service = shlex.quote(name + '.service')
     write(root / 'deploy/reload-tls.sh', f'#!/bin/sh\nset -eu\nif systemctl is-active --quiet {service}; then\n  systemctl reload {service}\nfi\n', 0o700)
     print(f'Prepared server: {root}; {len(users)} users; public URL {public_url}')
@@ -243,7 +343,7 @@ def client(args):
             'once': 'node run.cjs --once',
             'preview': 'node run.cjs --once --dry-run',
             'accounts': 'node run.cjs --accounts',
-            'test': 'node --test name.test.cjs agy-accounts.test.cjs'
+            'test': 'node --test name.test.cjs agy-accounts.test.cjs updater.test.cjs'
         },
         'dependencies': {'token-monitor': f'git+https://github.com/{pin["repository"]}.git#{pin["commit"]}'},
         'overrides': {'tokscale': pin['binary_base']}

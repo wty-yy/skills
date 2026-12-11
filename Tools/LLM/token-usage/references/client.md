@@ -26,7 +26,15 @@ npm run preview
 
 安装从官方 GitHub 提交解析 `token-monitor` 依赖，并固定其兼容的 Tokscale 基础版本。`--omit=dev` 不安装 Electron。生成的 `package-lock.json` 留在客户端目录，不放入 skill。
 
-生成目录中的 `run.cjs` 以**单进程模式**运行：加载同目录 `.env`（缺省回退 `TOKEN_MONITOR_WATCH=0`、`TOKEN_MONITOR_INTERVAL_MS=3600000`、`TOKEN_MONITOR_LIMITS_ENABLED=0`、`RAYON_NUM_THREADS=2`）并在进程内直接挂载官方 `agent.js`（不再常驻额外包装父进程，减少约 45 MiB RSS），同时在 `agent.js` 加载前注入 5 项运行时轻量补丁（无本地 Cursor 数据时静默跳过避免轮询风暴、定价目录按 `mtime/size` 跳过冗余重写、关闭未使用的原生范围扫描、`opencode.db` WAL 感知缓存，以及拦截 `syncPayload` 在增量上传时保留 `history.daily` 费用基准）。网络传输通过首次全量 `POST /api/ingest`（携带 `x-token-usage-agy-delta: 1`）的 200 ACK 动态协商服务端 `capabilities`（`gzip` / `heartbeat` / `agyDelta`）：后续变更走 gzip 压缩（`>= 1 KiB`）的 `POST /api/ingest/delta`（仅附带变更日的 `agyAccounts` 与变更时的 `displayName`），无数据变化时自动降级为 ~78 B 的 `POST /api/ingest/heartbeat`；上传后按需触发异步空闲堆回收。默认开启历史与删除会话归档，关闭项目、会话标题和供应商额度采集。用户需要这些附加功能时再单独配置。
+生成目录中的 `run.cjs` 以**单进程模式**运行：加载同目录 `.env`（缺省回退 `TOKEN_MONITOR_WATCH=0`、`TOKEN_MONITOR_INTERVAL_MS=3600000`、`TOKEN_MONITOR_LIMITS_ENABLED=0`、`RAYON_NUM_THREADS=2`）并在进程内直接挂载官方 `agent.js`（不再常驻额外包装父进程，减少约 45 MiB RSS），同时在 `agent.js` 加载前注入 5 项运行时轻量补丁（无本地 Cursor 数据时静默跳过避免轮询风暴、定价目录按 `mtime/size` 跳过冗余重写、关闭未使用的原生范围扫描、`opencode.db` WAL 感知缓存，以及拦截 `syncPayload` 在增量上传时保留 `history.daily` 费用基准）。网络传输通过首次全量 `POST /api/ingest`（携带 `x-token-usage-agy-delta: 1`）的 200 ACK 动态协商服务端 `capabilities`（`gzip` / `heartbeat` / `agyDelta` / `clientVersion`）：后续变更走 gzip 压缩（`>= 1 KiB`）的 `POST /api/ingest/delta`（仅附带变更日的 `agyAccounts` 与变更时的 `displayName`），无数据变化时自动降级为 ~78 B 的 `POST /api/ingest/heartbeat`；上传后按需触发异步空闲堆回收。默认开启历史与删除会话归档，关闭项目、会话标题和供应商额度采集。用户需要这些附加功能时再单独配置。
+
+### 客户端自动更新（`updater.cjs`）与原地升级
+
+- **零额外请求探测**：客户端随 `run.cjs` 内置 `updater.cjs`，启动时按本地全部受管 `.cjs` 文件计算规范版本哈希，并与每次上传/心跳 ACK 返回的 `capabilities.clientVersion` 比对；版本一致时 **0 额外网络请求**。
+- **校验、沙箱测试与原子替换**：检测到 Hub 发布新版本时，常驻模式附带随机错峰抖动（默认 `TOKEN_MONITOR_UPDATE_JITTER_MS=15000`，`--once` 模式为 `0`），携带用户密钥与 `If-None-Match` 向 `GET /api/client-update` 拉取 gzip 包；严格校验每个 `.cjs` 文件的 SHA-256、规范版本哈希及 `minNodeMajor`，写入临时目录执行 `node --check` 与 `node --test *.test.cjs`（剥离 `TOKEN_MONITOR_*` 环境变量并复用本地 `node_modules`）。通过后备份旧文件至 `state/update-backup/`、写入 `state/update-state.json`（`pendingVerify: true`）再原子替换。
+- **跨平台重启与自动回滚**：Linux systemd / macOS launchd 由服务管理器接管重启（`exit(0)`），Windows/独立常驻进程延迟 2 秒 `detached` 重启新实例，`--once` 定时任务自然退出并在下次调度生效；新版本首次成功上传或心跳即清除 `pendingVerify`，若连续超过 2 次启动未能完成健康上报则自动还原 `state/update-backup/` 并对该版本冷却 6 小时。
+- **开关与测试**：可在 `.env` 中设置 `TOKEN_MONITOR_AUTO_UPDATE=0` 关闭自动更新（`--dry-run` 与 `--accounts` 模式自动跳过）。在客户端目录运行 `npm test`（执行 `node --test name.test.cjs agy-accounts.test.cjs updater.test.cjs`）可验证全套客户端逻辑。
+- **已有机器原地升级**：若本机已存在指向目标 Hub 的采集器，**必须**在原目录原地升级并保留原有 `.env` 与 `TOKEN_MONITOR_DEVICE_ID`（不要新建第二个采集器或更换设备 ID）；升级到含 `updater.cjs` 的版本后，后续客户端脚本升级将自动完成，无需再手动跑 skill。
 
 ### 多 Antigravity（AGY）账号自动识别（支持切号与同机双开）
 

@@ -3,10 +3,12 @@
 const test = require('node:test');
 const assert = require('node:assert/strict');
 const fs = require('node:fs');
+const crypto = require('node:crypto');
+const http = require('node:http');
 const os = require('node:os');
 const path = require('node:path');
 const zlib = require('node:zlib');
-const { createApp } = require('../src/server');
+const { createApp, computeCanonicalClientVersion } = require('../src/server');
 const { buildMonthlyShareSnapshot } = require('../src/public-data');
 const { MAX_JSON_BODY_BYTES } = require('../vendor/token-monitor/src/shared/http');
 const { statsPatch } = require('../vendor/token-monitor/src/shared/hubDelta');
@@ -29,7 +31,10 @@ function payload(deviceId, count, historyTokens = count) {
 
 async function fixture(t, options = {}) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'token-usage-test-'));
-  const app = await createApp({ ...options, users, dataDir: dir });
+  const clientReleaseDir = Object.hasOwn(options, 'clientReleaseDir')
+    ? options.clientReleaseDir
+    : path.join(dir, 'client-release');
+  const app = await createApp({ ...options, clientReleaseDir, users, dataDir: dir });
   await app.start(0);
   const url = `http://127.0.0.1:${app.server.address().port}`;
   t.after(() => app.stop());
@@ -889,4 +894,252 @@ test('PUBLIC_STATS_SCHEMA v1 and v2 projection and buildMonthlyShareSnapshot com
   assert.deepEqual(shareFromV2.availableMonths, shareFromApi.availableMonths);
   assert.equal(shareFromV2.allUsers.totalTokens, shareFromV1.allUsers.totalTokens);
   assert.equal(shareFromV2.accounts[0].totalTokens, 1000);
+});
+
+function writeClientReleaseFixture(releaseDir, filesMap, manifestOverrides = {}) {
+  fs.mkdirSync(releaseDir, { recursive: true });
+  const sortedNames = Object.keys(filesMap).sort((a, b) => (a < b ? -1 : a > b ? 1 : 0));
+  const filesMeta = {};
+  const hashes = {};
+  for (const name of sortedNames) {
+    const buf = Buffer.from(filesMap[name], 'utf8');
+    fs.writeFileSync(path.join(releaseDir, name), buf);
+    const sha256 = crypto.createHash('sha256').update(buf).digest('hex');
+    hashes[name] = sha256;
+    filesMeta[name] = { sha256, size: buf.byteLength };
+  }
+  const canonicalInput = sortedNames.map((n) => `${n}:${hashes[n]}\n`).join('');
+  const version = crypto.createHash('sha256').update(canonicalInput, 'utf8').digest('hex').slice(0, 16);
+  assert.equal(version, computeCanonicalClientVersion(hashes));
+  const manifest = {
+    schemaVersion: 1,
+    version,
+    commit: '1234567890abcdef1234567890abcdef12345678',
+    updatedAt: '2026-12-11T10:00:00Z',
+    minNodeMajor: 22,
+    files: filesMeta,
+    ...manifestOverrides
+  };
+  const tmp = path.join(releaseDir, `manifest.${crypto.randomBytes(4).toString('hex')}.tmp`);
+  fs.writeFileSync(tmp, JSON.stringify(manifest, null, 2) + '\n', 'utf8');
+  fs.renameSync(tmp, path.join(releaseDir, 'manifest.json'));
+  return { version, manifest };
+}
+
+function rawHttpGet(port, reqPath, headers = {}) {
+  return new Promise((resolve, reject) => {
+    const req = http.request({ host: '127.0.0.1', port, path: reqPath, method: 'GET', headers }, (res) => {
+      const chunks = [];
+      res.on('data', (chunk) => chunks.push(chunk));
+      res.on('end', () => resolve({
+        status: res.statusCode,
+        headers: res.headers,
+        body: Buffer.concat(chunks)
+      }));
+    });
+    req.on('error', reject);
+    req.end();
+  });
+}
+
+test('client-update API advertises clientVersion in ingest/delta/heartbeat ACKs and serves gzip + ETag/304 with auth', async (t) => {
+  let now = Date.parse('2026-12-11T10:00:00Z');
+  const releaseDir = fs.mkdtempSync(path.join(os.tmpdir(), 'token-client-rel-'));
+  t.after(() => fs.rmSync(releaseDir, { recursive: true, force: true }));
+
+  const filesV1 = {
+    'run.cjs': `'use strict';\n// ${'a'.repeat(2048)}\nmodule.exports = { v: 1 };\n`,
+    'agy-accounts.cjs': `'use strict';\n// ${'b'.repeat(2048)}\nmodule.exports = { agy: 1 };\n`,
+    'updater.cjs': `'use strict';\nmodule.exports = { updater: 1 };\n`
+  };
+  const { version: v1 } = writeClientReleaseFixture(releaseDir, filesV1);
+  const { app, request } = await fixture(t, { clientReleaseDir: releaseDir, now: () => now });
+  const port = app.server.address().port;
+  const baseUrl = `http://127.0.0.1:${port}`;
+
+  // Auth enforcement on GET /api/client-update
+  assert.equal((await request('/api/client-update')).status, 401);
+  assert.equal((await request('/api/client-update', { token: 'wrong-token-value' })).status, 401);
+  assert.equal((await request('/api/client-update', users[0], {}, 'POST')).status, 405);
+
+  // capabilities.clientVersion returned on /api/ingest, /api/ingest/delta, and /api/ingest/heartbeat
+  const p1 = payload('release-dev', 100);
+  p1.updatedAt = new Date(now).toISOString();
+  const ingestRes = await fetch(baseUrl + '/api/ingest', {
+    method: 'POST',
+    headers: {
+      Authorization: `Bearer ${users[0].token}`,
+      'content-type': 'application/json',
+      'x-token-monitor-upload': '1',
+      'x-token-usage-agy-delta': '1',
+      'x-token-monitor-response': 'minimal'
+    },
+    body: JSON.stringify(p1)
+  });
+  assert.equal(ingestRes.status, 200);
+  const ingestAck = await ingestRes.json();
+  assert.deepEqual(ingestAck.capabilities, { gzip: 1, heartbeat: 1, agyDelta: 1, clientVersion: v1 });
+
+  const p2 = structuredClone(p1);
+  p2.today.totalTokens = 200;
+  p2.month.totalTokens = 200;
+  p2.allTime.totalTokens = 200;
+  const deltaRes = await fetch(baseUrl + '/api/ingest/delta', {
+    method: 'POST',
+    headers: {
+      Authorization: `Bearer ${users[0].token}`,
+      'content-type': 'application/json',
+      'x-token-monitor-upload': '1',
+      'x-token-usage-agy-delta': '1',
+      'x-token-monitor-response': 'minimal'
+    },
+    body: JSON.stringify({ deviceId: 'release-dev', baseRevision: ingestAck.upload.revision, patch: statsPatch(p1, p2) })
+  });
+  assert.equal(deltaRes.status, 200);
+  const deltaAck = await deltaRes.json();
+  assert.deepEqual(deltaAck.capabilities, { gzip: 1, heartbeat: 1, agyDelta: 1, clientVersion: v1 });
+
+  const hbRes = await fetch(baseUrl + '/api/ingest/heartbeat', {
+    method: 'POST',
+    headers: { Authorization: `Bearer ${users[0].token}`, 'content-type': 'application/json' },
+    body: JSON.stringify({ deviceId: 'release-dev', baseRevision: deltaAck.upload.revision })
+  });
+  assert.equal(hbRes.status, 200);
+  const hbAck = await hbRes.json();
+  assert.deepEqual(hbAck.capabilities, { gzip: 1, heartbeat: 1, agyDelta: 1, clientVersion: v1 });
+
+  // Gzipped 200 response with ETag and Cache-Control: no-store
+  const gzResp = await rawHttpGet(port, '/api/client-update', {
+    Authorization: `Bearer ${users[0].token}`,
+    'Accept-Encoding': 'gzip'
+  });
+  assert.equal(gzResp.status, 200);
+  assert.equal(gzResp.headers['content-encoding'], 'gzip');
+  assert.equal(gzResp.headers['content-type'], 'application/json; charset=utf-8');
+  assert.equal(gzResp.headers['cache-control'], 'no-store');
+  assert.equal(gzResp.headers.etag, `W/"${v1}"`);
+  assert.equal(gzResp.headers.vary, 'Accept-Encoding');
+  const decoded = JSON.parse(zlib.gunzipSync(gzResp.body).toString('utf8'));
+  assert.equal(decoded.schemaVersion, 1);
+  assert.equal(decoded.version, v1);
+  assert.equal(decoded.minNodeMajor, 22);
+  assert.equal(decoded.files['run.cjs'].content, filesV1['run.cjs']);
+  assert.equal(decoded.files['agy-accounts.cjs'].content, filesV1['agy-accounts.cjs']);
+  assert.equal(decoded.files['updater.cjs'].content, filesV1['updater.cjs']);
+
+  // Uncompressed response with X-Token-Monitor-Secret auth
+  const rawResp = await rawHttpGet(port, '/api/client-update', {
+    'X-Token-Monitor-Secret': users[1].token,
+    'Accept-Encoding': 'identity'
+  });
+  assert.equal(rawResp.status, 200);
+  assert.equal(rawResp.headers['content-encoding'], undefined);
+  assert.ok(gzResp.body.length < rawResp.body.length);
+  assert.deepEqual(JSON.parse(rawResp.body.toString('utf8')), decoded);
+
+  // Conditional 304 Not Modified on weak and strong ETag forms
+  for (const inm of [`W/"${v1}"`, `"${v1}"`]) {
+    const notMod = await rawHttpGet(port, '/api/client-update', {
+      Authorization: `Bearer ${users[0].token}`,
+      'Accept-Encoding': 'gzip',
+      'If-None-Match': inm
+    });
+    assert.equal(notMod.status, 304);
+    assert.equal(notMod.body.length, 0);
+    assert.equal(notMod.headers.etag, `W/"${v1}"`);
+    assert.equal(notMod.headers['cache-control'], 'no-store');
+  }
+});
+
+test('client-update hot-reloads after 5s throttle and safely returns 404 on missing or tampered manifests', async (t) => {
+  let now = Date.parse('2026-12-11T10:00:00Z');
+  const releaseDir = fs.mkdtempSync(path.join(os.tmpdir(), 'token-client-hot-'));
+  t.after(() => fs.rmSync(releaseDir, { recursive: true, force: true }));
+
+  const filesV1 = {
+    'run.cjs': "'use strict';\nmodule.exports = 1;\n",
+    'agy-accounts.cjs': "'use strict';\nmodule.exports = 'a1';\n"
+  };
+  const { version: v1 } = writeClientReleaseFixture(releaseDir, filesV1);
+  const { request } = await fixture(t, { clientReleaseDir: releaseDir, now: () => now });
+
+  const first = await request('/api/client-update', users[0]);
+  assert.equal(first.status, 200);
+  assert.equal((await first.json()).version, v1);
+
+  // Publish v2 to disk
+  const filesV2 = {
+    'run.cjs': "'use strict';\nmodule.exports = 2;\n",
+    'agy-accounts.cjs': "'use strict';\nmodule.exports = 'a2';\n"
+  };
+  const { version: v2 } = writeClientReleaseFixture(releaseDir, filesV2);
+  assert.notEqual(v2, v1);
+
+  // Within 5s throttle window -> still serves cached v1
+  now += 2000;
+  const cached = await request('/api/client-update', users[0]);
+  assert.equal(cached.status, 200);
+  assert.equal((await cached.json()).version, v1);
+
+  // After 5s throttle window -> hot-reloads v2
+  now += 3500;
+  const reloaded = await request('/api/client-update', users[0]);
+  assert.equal(reloaded.status, 200);
+  assert.equal(reloaded.headers.get('etag'), `W/"${v2}"`);
+  assert.equal((await reloaded.json()).version, v2);
+
+  // Tampered file hash in manifest -> 404 without crashing, capabilities omits clientVersion
+  now += 6000;
+  writeClientReleaseFixture(releaseDir, filesV2, {
+    files: {
+      'run.cjs': { sha256: '0'.repeat(64), size: Buffer.byteLength(filesV2['run.cjs']) },
+      'agy-accounts.cjs': { sha256: crypto.createHash('sha256').update(filesV2['agy-accounts.cjs']).digest('hex'), size: Buffer.byteLength(filesV2['agy-accounts.cjs']) }
+    }
+  });
+  const badSha = await request('/api/client-update', users[0]);
+  assert.equal(badSha.status, 404);
+  assert.equal((await badSha.json()).error, 'client_release_unavailable');
+  const ackWithoutRelease = await (await request('/api/ingest', users[0], payload('no-rel-dev', 50))).json();
+  assert.equal(Object.hasOwn(ackWithoutRelease.capabilities, 'clientVersion'), false);
+
+  // Tampered canonical bundle version -> 404
+  now += 6000;
+  writeClientReleaseFixture(releaseDir, filesV2, { version: 'f'.repeat(16) });
+  assert.equal((await request('/api/client-update', users[0])).status, 404);
+
+  // Path traversal filename -> 404
+  now += 6000;
+  writeClientReleaseFixture(releaseDir, filesV2, {
+    files: {
+      '../evil.cjs': { sha256: 'a'.repeat(64), size: 1 },
+      'run.cjs': { sha256: 'b'.repeat(64), size: 1 },
+      'agy-accounts.cjs': { sha256: 'c'.repeat(64), size: 1 }
+    }
+  });
+  assert.equal((await request('/api/client-update', users[0])).status, 404);
+
+  // Missing required agy-accounts.cjs -> 404
+  now += 6000;
+  const onlyRunHash = crypto.createHash('sha256').update(filesV2['run.cjs']).digest('hex');
+  const onlyRunVer = computeCanonicalClientVersion({ 'run.cjs': onlyRunHash });
+  fs.writeFileSync(path.join(releaseDir, 'manifest.json'), JSON.stringify({
+    schemaVersion: 1,
+    version: onlyRunVer,
+    commit: 'local',
+    updatedAt: '2026-12-11T10:00:00Z',
+    minNodeMajor: 22,
+    files: { 'run.cjs': { sha256: onlyRunHash, size: Buffer.byteLength(filesV2['run.cjs']) } }
+  }));
+  assert.equal((await request('/api/client-update', users[0])).status, 404);
+
+  // Corrupt JSON -> 404 without crashing
+  now += 6000;
+  fs.writeFileSync(path.join(releaseDir, 'manifest.json'), '{corrupt json!!!');
+  assert.equal((await request('/api/client-update', users[0])).status, 404);
+
+  // Missing client-release directory -> 404
+  const missingFix = await fixture(t);
+  const missingResp = await missingFix.request('/api/client-update', users[0]);
+  assert.equal(missingResp.status, 404);
+  assert.equal((await missingResp.json()).error, 'client_release_unavailable');
 });
