@@ -100,6 +100,7 @@ def _make_live_and_source(base_dir: Path, client_files=None):
     (live_root / 'data/history.sqlite').write_bytes(b'sentinel-sqlite-bytes')
     (live_root / 'deploy/tls/key.pem').write_text('sentinel-tls-key\n', encoding='utf-8')
     (live_root / 'deploy/token-usage.service').write_text('[Unit]\nDescription=sentinel\n', encoding='utf-8')
+    (live_root / 'deploy/operations.md').write_text('# Instance Operations Sentinel\n', encoding='utf-8')
 
     # Client files in source + initial live client-release
     (source_assets / 'client').mkdir(parents=True, exist_ok=True)
@@ -263,6 +264,7 @@ class AutoUpdateTests(unittest.TestCase):
             self.assertEqual((live_root / 'data/history.sqlite').read_bytes(), b'sentinel-sqlite-bytes')
             self.assertEqual((live_root / 'deploy/tls/key.pem').read_text(encoding='utf-8'), 'sentinel-tls-key\n')
             self.assertEqual((live_root / 'deploy/token-usage.service').read_text(encoding='utf-8'), '[Unit]\nDescription=sentinel\n')
+            self.assertEqual((live_root / 'deploy/operations.md').read_text(encoding='utf-8'), '# Instance Operations Sentinel\n')
 
     def test_verification_failure_blocks_apply_and_records_last_failed_sha(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -347,6 +349,7 @@ class AutoUpdateTests(unittest.TestCase):
             self.assertEqual((live_root / 'config/users.json').read_text(encoding='utf-8'), '{"users":[{"id":"sentinel"}]}\n')
             self.assertEqual((live_root / 'deploy/tls/key.pem').read_text(encoding='utf-8'), 'sentinel-tls-key\n')
             self.assertEqual((live_root / 'deploy/token-usage.service').read_text(encoding='utf-8'), '[Unit]\nDescription=sentinel\n')
+            self.assertEqual((live_root / 'deploy/operations.md').read_text(encoding='utf-8'), '# Instance Operations Sentinel\n')
             # Failed SHA recorded
             self.assertEqual(auto_update.read_state(live_root)['lastFailedSha'], bad_live_sha)
 

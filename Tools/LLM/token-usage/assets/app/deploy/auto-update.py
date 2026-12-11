@@ -108,7 +108,7 @@ def is_preserved_app_path(rel_posix: str) -> bool:
     if parts[0] == 'deploy':
         if len(parts) >= 2 and parts[1] in PRESERVED_DEPLOY_DIRS:
             return True
-        if len(parts) == 2 and (parts[1] == 'reload-tls.sh' or parts[1].endswith(('.service', '.timer'))):
+        if len(parts) == 2 and (parts[1] in ('reload-tls.sh', 'operations.md') or parts[1].endswith(('.service', '.timer'))):
             return True
     return False
 
