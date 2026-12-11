@@ -8,7 +8,7 @@
 | SSH 别名 / 公网 IPv4 | `racknerd_188` / `192.255.132.188` |
 | 服务端目录 | `/root/token_usage` |
 | 服务端用户配置 | `/root/token_usage/config/users.json` |
-| 用户接入文件 | `/root/token_usage/config/wty-agent.env`、`wt-agent.env`、`yjs-agent.env`、`zms-agent.env`、`xfy-agent.env`、`sxy-agent.env`、`yjw-agent.env`、`zbc-agent.env` |
+| 用户接入文件 | `/root/token_usage/config/wty-agent.env`、`wt-agent.env`、`yjs-agent.env`、`zms-agent.env`、`xfy-agent.env`、`sxy-agent.env`、`yjw-agent.env`、`zbc-agent.env`、`zh-agent.env`、`xzj-agent.env` |
 | 服务 / 备份定时器 | `token-usage.service` / `token-usage-backup.timer` |
 | HTTPS / HTTP / loopback | `9443` / `80` / `17320` |
 | Cloudflare 条件 | `(http.host eq "token.wty-yy.top" and ssl)` |
@@ -27,7 +27,7 @@
 | 本机 Node.js | `/home/yy/.nvm/versions/node/v22.22.2/bin/node` |
 | 完整实例操作说明 | 本机及服务器的 `deploy/operations.md` |
 
-当前八个 Hub/token 名称及用户 ID 均为 `wty`、`wt`、`yjs`、`zms`、`xfy`、`sxy`、`yjw`、`zbc`。前四位密钥于 2026-10-25 重新生成，`xfy` 于 2026-10-27、`sxy` 于 2026-11-10、`yjw` 于 2026-11-27、`zbc` 于 2026-12-03 新增独立密钥。实际密钥仅从实例配置读取，新增 Hub 时逐个询问名称。本机、`ssh 4090`、`ssh 4090_133`、`ssh hongjun` 的现有采集器均归属 `wty`，设备 ID 和展示名称保留；均已设为每小时上传（`TOKEN_MONITOR_INTERVAL_MS=3600000`、`TOKEN_MONITOR_WATCH=0`）。2026-12-08 已将 `racknerd_188` Hub 与上述 4 台 `wty` 采集器升级至上游 `fcd8d5c2`（`tokscale 4.25.0`），温和资源限额已固化写入 `token-usage-agent.service` 且临时 drop-in 已清理。2026-12-11 已升级 `racknerd_188` Hub、公开网页与上述 4 台 `wty` 采集器支持自动多 AGY 账号识别（`agy-accounts.cjs` + SQLite `account_history` + `config/groups.json` 热加载）及「月度占比 / 单用户 AGY 账号趋势」视图；脱敏账号别名与家庭分组通过 `manage.py list-accounts` / `account-alias` / `group` 在服务端维护，原始邮箱与私有提示均不进入公开接口或 skill 仓库。不要再启动桌面客户端重复上传。
+当前十个 Hub/token 名称及用户 ID 均为 `wty`、`wt`、`yjs`、`zms`、`xfy`、`sxy`、`yjw`、`zbc`、`zh`、`xzj`。前四位密钥于 2026-10-25 重新生成，`xfy` 于 2026-10-27、`sxy` 于 2026-11-10、`yjw` 于 2026-11-27、`zbc` 于 2026-12-03、`zh` 与 `xzj` 于 2026-12-11 新增独立密钥。实际密钥仅从实例配置读取，新增 Hub 时逐个询问名称。本机、`ssh 4090`、`ssh 4090_133`、`ssh hongjun` 的现有采集器均归属 `wty`，设备 ID 和展示名称保留；均已设为每小时上传（`TOKEN_MONITOR_INTERVAL_MS=3600000`、`TOKEN_MONITOR_WATCH=0`）。2026-12-08 已将 `racknerd_188` Hub 与上述 4 台 `wty` 采集器升级至上游 `fcd8d5c2`（`tokscale 4.25.0`），温和资源限额已固化写入 `token-usage-agent.service` 且临时 drop-in 已清理。2026-12-11 已升级 `racknerd_188` Hub、公开网页与上述 4 台 `wty` 采集器支持自动多 AGY 账号识别（`agy-accounts.cjs` + SQLite `account_history` + `config/groups.json` 热加载）及「月度占比 / 单用户 AGY 账号趋势」视图；脱敏账号别名与家庭分组通过 `manage.py list-accounts` / `account-alias` / `group` 在服务端维护，原始邮箱与私有提示均不进入公开接口或 skill 仓库。不要再启动桌面客户端重复上传。
 
 ### 新增用户标准接入提示词模板
 
