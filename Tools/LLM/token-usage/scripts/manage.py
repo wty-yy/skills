@@ -19,14 +19,14 @@ from zoneinfo import ZoneInfo
 
 SKILL = Path(__file__).resolve().parents[1]
 ASSETS = SKILL / 'assets'
-VERSIONS = json.loads((ASSETS / 'versions.json').read_text())
+VERSIONS = json.loads((ASSETS / 'versions.json').read_text(encoding='utf-8'))
 
 
 def write(file, content, mode=0o644):
     file.parent.mkdir(parents=True, exist_ok=True)
     temp = file.with_name(file.name + '.' + secrets.token_hex(4) + '.tmp')
     fd = os.open(temp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, mode)
-    with os.fdopen(fd, 'w') as stream:
+    with os.fdopen(fd, 'w', encoding='utf-8') as stream:
         stream.write(content)
     os.replace(temp, file)
 
@@ -96,7 +96,7 @@ def server(args):
             shutil.copyfile(file, destination)
     unpack(root)
     users_file = root / 'config/users.json'
-    users = json.loads(users_file.read_text())['users'] if users_file.exists() else []
+    users = json.loads(users_file.read_text(encoding='utf-8'))['users'] if users_file.exists() else []
     entries = args.user or []
     if not users and not entries:
         entries = [identifier + '=' + display_name('', f'请输入 {identifier} 的 Hub/token 名称') for identifier in ['user-a', 'user-b']]
@@ -112,7 +112,7 @@ def server(args):
     if changed:
         write(users_file, json.dumps({'users': users}, ensure_ascii=False, indent=2) + '\n', 0o600)
     users_file.chmod(0o600)
-    users = json.loads(users_file.read_text())['users']
+    users = json.loads(users_file.read_text(encoding='utf-8'))['users']
     for user in users:
         identifier = user['id']
         if not re.fullmatch(r'[a-z0-9-]{1,40}', identifier):
@@ -129,7 +129,7 @@ def server(args):
     deployment = {'publicUrl': public_url, 'timeZone': args.timezone, 'port': args.port}
     write(root / 'config/deployment.json', json.dumps(deployment, indent=2) + '\n')
     worker = root / 'deploy/cf-worker.mjs'
-    write(worker, worker.read_text().replace("'usage.example.com'", json.dumps(urlsplit(public_url).hostname)))
+    write(worker, worker.read_text(encoding='utf-8').replace("'usage.example.com'", json.dumps(urlsplit(public_url).hostname)))
     settings = [
         ('Type', 'simple'), ('WorkingDirectory', str(root).replace('%', '%%')),
         ('Environment', quoted('TZ=' + args.timezone)), ('Environment', 'NODE_ENV=production'),
@@ -174,7 +174,7 @@ def server(args):
 
 def read_env(file):
     values = {}
-    for line in file.read_text().splitlines():
+    for line in file.read_text(encoding='utf-8').splitlines():
         if line.strip() and not line.lstrip().startswith('#'):
             key, separator, value = line.partition('=')
             if separator:
@@ -214,7 +214,7 @@ def client(args):
         slug = re.sub(r'[^a-zA-Z0-9_-]+', '-', hub_host.lower()).strip('-')[:36] or 'hub2'
         raw_service = f'token-usage-agent-{slug}'
     name = service_name(raw_service)
-    lines = [line for line in env_file.read_text().splitlines() if not line.startswith('TOKEN_MONITOR_DEVICE_NAME=')]
+    lines = [line for line in env_file.read_text(encoding='utf-8').splitlines() if not line.startswith('TOKEN_MONITOR_DEVICE_NAME=')]
     if isolated:
         shared_dir = root / 'tm-shared'
         tokscale_dir = root / 'tokscale-cfg'
@@ -261,8 +261,11 @@ def client(args):
     unit += unit_section('Install', [('WantedBy', 'default.target')])
     write(root / f'{name}.service', unit)
     if args.install:
-        env = {**os.environ, 'PATH': environment_path}
-        subprocess.run(['npm', 'install', '--omit=dev', '--no-audit', '--no-fund'], cwd=root, env=env, check=True)
+        existing_path = os.environ.get('PATH', '')
+        install_path = os.pathsep.join([p for p in [str(node.parent), existing_path] if p])
+        env = {**os.environ, 'PATH': install_path}
+        npm_bin = shutil.which('npm', path=install_path) or ('npm.cmd' if platform.system() == 'Windows' else 'npm')
+        subprocess.run([npm_bin, 'install', '--omit=dev', '--no-audit', '--no-fund'], cwd=root, env=env, check=True)
     mode_note = f' (isolated dual-hub mode; service={name}.service)' if isolated else ''
     print(f'Prepared client: {root}{mode_note}; credentials preserved at .env; GUI is not installed.')
     print('No data uploaded. Use npm run preview, npm run once or npm start in this directory.')
@@ -304,7 +307,7 @@ def install_node(args):
 def load_groups(root):
     groups_file = root / 'config/groups.json'
     if groups_file.exists():
-        data = json.loads(groups_file.read_text())
+        data = json.loads(groups_file.read_text(encoding='utf-8'))
         if isinstance(data, dict):
             data.setdefault('accounts', {})
             data.setdefault('groups', [])
@@ -316,7 +319,7 @@ def list_accounts(args):
     root = args.root.resolve()
     _, groups_cfg = load_groups(root)
     private_file = root / 'data/agy-accounts-private.json'
-    private_meta = json.loads(private_file.read_text()) if private_file.exists() else {}
+    private_meta = json.loads(private_file.read_text(encoding='utf-8')) if private_file.exists() else {}
     all_keys = sorted(set(private_meta.keys()) | set((groups_cfg.get('accounts') or {}).keys()))
     if not all_keys:
         print('No Antigravity accounts recorded on this server yet.')
