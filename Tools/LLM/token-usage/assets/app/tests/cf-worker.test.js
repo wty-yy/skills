@@ -22,7 +22,7 @@ async function setup(t) {
   } };
   t.after(() => { global.fetch = originalFetch; global.caches = originalCaches; });
   const snapshot = { publishedAt: '2026-10-25T12:00:00Z', responses: Object.fromEntries(
-    ['/api/public/stats', '/api/public/uploads', '/api/health'].map(route => [route, { body: JSON.stringify({ route }), etag: '"published"' }])
+    ['/api/public/stats', '/api/public/monthly-share', '/api/public/uploads', '/api/health'].map(route => [route, { body: JSON.stringify({ route }), etag: '"published"' }])
   ) };
   const env = { HUB_PUBLIC: {
     async get(key) { reads.push(key); return snapshot; },
@@ -41,13 +41,13 @@ async function setup(t) {
 
 test('public page and both APIs stay at Cloudflare despite cache-busting requests', async t => {
   const { run, requests, reads } = await setup(t);
-  for (const route of ['/', '/api/public/stats', '/api/public/uploads', '/api/health']) {
+  for (const route of ['/', '/api/public/stats', '/api/public/monthly-share', '/api/public/uploads', '/api/health']) {
     assert.equal((await run(route + '?random=1')).status, 200);
     const response = await run(route + '?random=2', { headers: { 'cache-control': 'no-cache', authorization: 'Bearer ignored' } });
     assert.equal(response.headers.get('x-hub-cache'), 'HIT');
     assert.equal(response.headers.get('x-hub-source'), 'cloudflare-kv');
   }
-  assert.equal(reads.length, 4);
+  assert.equal(reads.length, 5);
   assert.equal(requests.length, 0);
 });
 

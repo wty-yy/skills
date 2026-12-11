@@ -52,6 +52,10 @@ class PublishTests(unittest.TestCase):
             put.assert_not_called()
         with self.assertRaisesRegex(ValueError, 'credential'):
             push.assert_public({'name': 'th_' + 'x' * 43})
+        with self.assertRaisesRegex(ValueError, 'Private field'):
+            push.assert_public({'accounts': [{'hint': 'a***b@g***'}]})
+        with self.assertRaisesRegex(ValueError, 'Email address'):
+            push.assert_public({'alias': 'leak@gmail.com'})
 
 
 if __name__ == '__main__':

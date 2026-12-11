@@ -12,7 +12,7 @@ from urllib.request import Request, urlopen
 
 ROOT = Path(__file__).resolve().parent.parent
 ASSETS = ['/', '/app.js', '/style.css', '/favicon.svg', '/figtree.woff2', '/figtree-OFL.txt']
-PUBLIC_APIS = ['/api/public/stats', '/api/public/uploads', '/api/health']
+PUBLIC_APIS = ['/api/public/stats', '/api/public/monthly-share', '/api/public/uploads', '/api/health']
 HEADER_NAMES = ['content-type', 'content-security-policy', 'referrer-policy']
 
 
@@ -23,14 +23,17 @@ def digest(body):
 def assert_public(value):
     if isinstance(value, dict):
         for key, item in value.items():
-            if key.lower() in {'token', 'secret', 'authorization', 'apikey', 'sessiontext', 'projectpath', 'hostname', 'email'}:
+            if key.lower() in {'token', 'secret', 'authorization', 'apikey', 'sessiontext', 'projectpath', 'hostname', 'email', 'hint'}:
                 raise ValueError('Private field in public snapshot: ' + key)
             assert_public(item)
     elif isinstance(value, list):
         for item in value:
             assert_public(item)
-    elif isinstance(value, str) and re.search(r'\bth_[A-Za-z0-9_-]{35,}', value):
-        raise ValueError('Hub credential in public snapshot')
+    elif isinstance(value, str):
+        if re.search(r'\bth_[A-Za-z0-9_-]{35,}', value):
+            raise ValueError('Hub credential in public snapshot')
+        if re.search(r'[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}', value):
+            raise ValueError('Email address in public snapshot')
 
 
 def read_origin(route):

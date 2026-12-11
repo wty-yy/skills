@@ -28,6 +28,13 @@ npm run preview
 
 生成目录中的 `run.cjs` 从同目录 `.env` 加载配置，再运行官方采集器；无需手工导出密钥。默认开启历史与删除会话归档，关闭项目、会话标题和供应商额度采集。用户需要这些附加功能时再单独配置。
 
+### 多 Antigravity（AGY）账号自动识别（支持切号与同机双开）
+
+客户端内置 `agy-accounts.cjs`，随 `run.cjs` 自动启用（无需手动切号命令；如需关闭可在 `.env` 设置 `TOKEN_MONITOR_AGY_ACCOUNTS_ENABLED=0`）：
+- **AGY CLI 单号切换与同机多开（如 `agy` + `agy2`）**：自动读取主目录 `~/.gemini/antigravity-cli/log/cli-*.log`、自动发现 `~/.agy*-home/.gemini/antigravity-cli/log/`（亦可通过 `--agy-homes` 或 `.env` 中 `TOKEN_MONITOR_AGY_HOMES=路径1,路径2` 指定自定义多配置目录），结合对话 `.db` 中 `gen_metadata`、`steps.metadata` 时间戳与 `root_cascade_id`（子 Agent / Swarm 自动继承父会话归属），即使同一会话在不同时间切换不同 Gmail 也能按每次生成精准拆分。
+- **AGY IDE 跨平台切号**：自动每 30 秒轻量检测 `state.vscdb`（Linux `~/.config/Antigravity/...`、macOS `~/Library/Application Support/Antigravity/...`、Windows `%APPDATA%\Antigravity\...`）修改时间，仅在变更时读取 `antigravityAuthStatus` 记录本地切号时间线（`state/agy-auth-timeline.json`），将后续 IDE 会话自动归属到对应账号；启用追踪前的历史 IDE 会话诚实计入 `unattributed`，不误归当前账号。
+- **低开销与隐私脱敏**：本地在 `state/agy-account-cache.json` 做按文件 `mtime/size` 增量缓存，热扫描仅约百毫秒；上传时仅携带确定性哈希 ID（`agy_<12位sha256>`，同一 Gmail 在不同用户/不同电脑上生成相同 ID，便于服务端自动汇总共享号）和强脱敏提示（如 `w***1@g***`，仅存服务端私有文件供管理员辨认别名，绝不进入公开接口）。可运行 `npm run accounts` 查看本机识别到的脱敏账号 ID。
+
 首次安装未指定名称时，脚本在交互终端询问；非交互运行缺少名称时会停止，由 agent 询问用户后以 `--name` 重试。名称保存在 `.env` 的 `TOKEN_MONITOR_DEVICE_NAME`，上传时作为 `displayName` 附加到原生协议。
 
 重复运行生成脚本保留已有 `.env`，`--credentials` 与 `--device` 用于首次配置，`--name` 可更新展示名称。修改展示名称后重启采集服务即可，不修改设备 ID。切换账户、域名或设备 ID 前先停止采集器，按迁移说明处理。

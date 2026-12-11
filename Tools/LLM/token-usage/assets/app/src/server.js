@@ -11,7 +11,16 @@ const { currentHubBuild } = require('../vendor/token-monitor/src/shared/hubBuild
 const { readJsonBody, MAX_JSON_BODY_BYTES } = require('../vendor/token-monitor/src/shared/http');
 const { readJson, writeJsonAtomic } = require('../vendor/token-monitor/src/shared/config');
 const { wantsMinimalResponse } = require('../vendor/token-monitor/src/shared/hubProtocol');
-const { publicUser, publicDeviceId, combinePeriods } = require('./public-data');
+const {
+  ACCOUNT_KEY_RE,
+  cleanLabel,
+  publicUser,
+  publicDeviceId,
+  combinePeriods,
+  buildPublicAccounts,
+  normalizeGroupsConfig,
+  buildMonthlyShareSnapshot
+} = require('./public-data');
 const { HistoryArchive } = require('./archive');
 
 const ROOT = path.resolve(__dirname, '..');
@@ -67,11 +76,32 @@ async function createApp(options = {}) {
   archive.startUploadTracking(currentTime());
   const namesFile = path.join(dataDir, 'device-names.json');
   const deviceNames = readJson(namesFile, {});
+  const privateAccountsFile = path.join(dataDir, 'agy-accounts-private.json');
+  const privateAccounts = readJson(privateAccountsFile, {});
+  const groupsFile = options.groupsFile || process.env.TOKEN_USAGE_GROUPS || path.join(ROOT, 'config/groups.json');
+  let cachedGroups = { mtimeMs: -1, value: options.groupsConfig || { accounts: {}, groups: [] } };
   const nameKey = (userId, deviceId) => `${userId}\u0000${deviceId}`;
   const hubs = new Map();
   const listeners = [];
   let publicCache = null;
   let stopping = false;
+
+  function loadGroupsConfig() {
+    if (options.groupsConfig) return options.groupsConfig;
+    try {
+      const stat = fs.statSync(groupsFile);
+      if (stat.mtimeMs !== cachedGroups.mtimeMs) {
+        cachedGroups = { mtimeMs: stat.mtimeMs, value: JSON.parse(fs.readFileSync(groupsFile, 'utf8')) || {} };
+        publicCache = null;
+      }
+    } catch {
+      if (cachedGroups.mtimeMs !== 0) {
+        cachedGroups = { mtimeMs: 0, value: { accounts: {}, groups: [] } };
+        publicCache = null;
+      }
+    }
+    return cachedGroups.value;
+  }
 
   try {
     for (const user of users) {
@@ -98,16 +128,33 @@ async function createApp(options = {}) {
   }
 
   function publicSnapshot() {
+    const groupsConfig = loadGroupsConfig();
     if (publicCache && Date.now() - publicCache.cachedAt < 5000) return publicCache.value;
-    const people = users.map((user) => publicUser(user, hubs.get(user.id), (deviceId) => deviceNames[nameKey(user.id, deviceId)], (deviceId) => ({
-      daily: archive.read(user.id, 'daily', deviceId), monthly: archive.read(user.id, 'monthly', deviceId)
-    })));
+    const accounts = buildPublicAccounts(archive.listAccountKeys(), groupsConfig, privateAccounts);
+    const groups = normalizeGroupsConfig(groupsConfig, users, accounts);
+    const people = users.map((user) => publicUser(
+      user,
+      hubs.get(user.id),
+      (deviceId) => deviceNames[nameKey(user.id, deviceId)],
+      (deviceId) => ({
+        daily: archive.read(user.id, 'daily', deviceId),
+        monthly: archive.read(user.id, 'monthly', deviceId)
+      }),
+      (deviceId) => archive.readAccounts(user.id, 'monthly', deviceId)
+    ));
     const value = {
-      generatedAt: new Date().toISOString(), timeZone: TIME_ZONE, users: people,
+      generatedAt: new Date().toISOString(), timeZone: TIME_ZONE, users: people, accounts, groups,
       periods: Object.fromEntries(['today', 'month', 'allTime'].map((period) => [period, combinePeriods(people.map((person) => person.periods[period]))])),
-      history: Object.fromEntries(users.map((user) => [user.id, {
-        daily: archive.read(user.id), monthly: archive.read(user.id, 'monthly')
-      }]))
+      history: Object.fromEntries(users.map((user) => {
+        const acctDaily = archive.readAccounts(user.id, 'daily');
+        const acctMonthly = archive.readAccounts(user.id, 'monthly');
+        const hasAccounts = Object.keys(acctDaily).length > 0 || Object.keys(acctMonthly).length > 0;
+        return [user.id, {
+          daily: archive.read(user.id),
+          monthly: archive.read(user.id, 'monthly'),
+          ...(hasAccounts ? { accounts: { daily: acctDaily, monthly: acctMonthly } } : {})
+        }];
+      }))
     };
     publicCache = { cachedAt: Date.now(), value };
     return value;
@@ -198,8 +245,13 @@ async function createApp(options = {}) {
     try {
       const payload = await readJsonBody(req);
       if (Object.hasOwn(payload, 'displayName') && typeof payload.displayName !== 'string') throw new Error('displayName must be a string');
+      if (Object.hasOwn(payload, 'agyAccounts') && (typeof payload.agyAccounts !== 'object' || payload.agyAccounts === null || Array.isArray(payload.agyAccounts))) {
+        throw new Error('agyAccounts must be an object');
+      }
+      const agyAccounts = payload.agyAccounts || null;
+      const hubPayload = agyAccounts ? { ...payload, agyAccounts: undefined } : payload;
       const hub = hubs.get(user.id);
-      const record = hub.ingest(payload);
+      const record = hub.ingest(hubPayload);
       deviceId = record.deviceId;
       if (Object.hasOwn(payload, 'displayName')) {
         const name = Array.from(payload.displayName.replace(/[\x00-\x1f\x7f]/g, ' ').trim()).slice(0, 80).join('');
@@ -208,6 +260,33 @@ async function createApp(options = {}) {
         else delete deviceNames[key];
         writeJsonAtomic(namesFile, deviceNames);
         publicCache = null;
+      }
+      if (agyAccounts) {
+        const wrote = archive.captureAccounts(user.id, record.deviceId, agyAccounts);
+        let metaChanged = false;
+        const nowIso = new Date(now).toISOString();
+        for (const [rawKey, meta] of Object.entries(agyAccounts.accounts || {})) {
+          const acctKey = String(rawKey || '').trim().toLowerCase();
+          if (!ACCOUNT_KEY_RE.test(acctKey)) continue;
+          const prev = privateAccounts[acctKey] || { hint: '', firstSeen: nowIso, lastSeen: nowIso, seenBy: {} };
+          const nextHint = cleanLabel(meta?.hint || '', 40) || prev.hint || '';
+          const nextLast = (typeof meta?.lastSeen === 'string' && meta.lastSeen) || nowIso;
+          const prevSeenBy = prev.seenBy?.[user.id];
+          if (nextHint !== prev.hint || nextLast !== prev.lastSeen || prevSeenBy !== nextLast || !privateAccounts[acctKey]) {
+            privateAccounts[acctKey] = {
+              hint: nextHint,
+              firstSeen: prev.firstSeen || nowIso,
+              lastSeen: nextLast > (prev.lastSeen || '') ? nextLast : (prev.lastSeen || nextLast),
+              seenBy: { ...(prev.seenBy || {}), [user.id]: nextLast }
+            };
+            metaChanged = true;
+          }
+        }
+        if (metaChanged) {
+          writeJsonAtomic(privateAccountsFile, privateAccounts);
+          try { fs.chmodSync(privateAccountsFile, 0o600); } catch {}
+        }
+        if (wrote || metaChanged) publicCache = null;
       }
       const response = { ok: true, deviceId: record.deviceId };
       return json(res, 200, wantsMinimalResponse(req) ? response : { ...response, stats: hub.getStats() });
@@ -229,6 +308,26 @@ async function createApp(options = {}) {
     });
     if (url.pathname === '/api/public/stats' && req.method === 'GET') {
       const value = publicSnapshot();
+      const etag = 'W/"' + crypto.createHash('sha256').update(JSON.stringify({ ...value, generatedAt: undefined })).digest('hex').slice(0, 24) + '"';
+      const cache = 'public, max-age=60, s-maxage=300, stale-while-revalidate=60';
+      res.setHeader('etag', etag);
+      res.setHeader('vary', 'Accept-Encoding');
+      if (req.headers['if-none-match'] === etag) {
+        res.writeHead(304, { 'cache-control': cache });
+        return res.end();
+      }
+      return json(res, 200, value, cache);
+    }
+    if (url.pathname === '/api/public/monthly-share' && req.method === 'GET') {
+      const value = buildMonthlyShareSnapshot(publicSnapshot(), {
+        group: url.searchParams.get('group') || '',
+        account: url.searchParams.get('account') || '',
+        users: url.searchParams.get('users') || '',
+        clients: url.searchParams.get('clients') || '',
+        month: url.searchParams.get('month') || '',
+        now: currentTime()
+      });
+      if (!value) return json(res, 404, { error: 'not_found' });
       const etag = 'W/"' + crypto.createHash('sha256').update(JSON.stringify({ ...value, generatedAt: undefined })).digest('hex').slice(0, 24) + '"';
       const cache = 'public, max-age=60, s-maxage=300, stale-while-revalidate=60';
       res.setHeader('etag', etag);

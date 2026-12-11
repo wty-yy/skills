@@ -1,5 +1,5 @@
 const HUB_HOSTNAME = 'usage.example.com';
-const PUBLIC_APIS = new Set(['/api/public/stats', '/api/public/uploads', '/api/health']);
+const PUBLIC_APIS = new Set(['/api/public/stats', '/api/public/monthly-share', '/api/public/uploads', '/api/health']);
 const ASSETS = new Set(['/', '/app.js', '/style.css', '/favicon.svg', '/figtree.woff2', '/figtree-OFL.txt']);
 
 function plain(message, status) {

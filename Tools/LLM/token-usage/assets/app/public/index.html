@@ -72,6 +72,7 @@
       <div aria-label="数据视图" class="segmented section-tabs" role="tablist">
         <button aria-selected="true" class="active" data-i18n="Usage" data-tab="usage" id="tab-usage" role="tab" type="button">Usage</button>
         <button aria-selected="false" data-i18n="Models" data-tab="models" id="tab-models" role="tab" type="button">Models</button>
+        <button aria-selected="false" data-i18n="Monthly share" data-tab="share" id="tab-share" role="tab" type="button">Monthly share</button>
       </div>
       <div aria-label="用量时间范围" class="segmented range-tabs" role="group">
         <button data-i18n="Lifetime" data-period="lifetime" type="button">Lifetime</button>
@@ -201,6 +202,7 @@
                   <option data-i18n="Model" selected="" value="model">Model</option>
                   <option data-i18n="Device" value="device">Device</option>
                   <option data-i18n="Tool" value="client">Tool</option>
+                  <option data-i18n="AGY account" hidden="" id="chart-group-account" value="account">AGY account</option>
                 </select>
               </label>
               <label class="provider-label">
@@ -274,6 +276,68 @@
         </table>
       </div>
       <div class="empty-state" data-i18n="No model usage for this range." hidden="" id="models-empty">No model usage for this range.</div>
+    </section>
+
+    <section aria-labelledby="tab-share" class="panel share-panel" hidden="" id="share-view" role="tabpanel">
+      <div class="share-header">
+        <div class="panel-heading-copy">
+          <div class="heading-inline">
+            <h2 data-i18n="Monthly share">Monthly share</h2>
+            <span class="meta-badge" hidden="" id="share-badge">AGY</span>
+          </div>
+          <p data-i18n="Compare monthly usage and cost share across family groups, shared AGY accounts, or selected users." id="share-subtitle">Compare monthly usage and cost share across family groups, shared AGY accounts, or selected users.</p>
+        </div>
+        <div class="share-controls">
+          <label class="share-control-label">
+            <span data-i18n="Scope">Scope</span>
+            <select aria-label="Share scope" id="share-scope"></select>
+          </label>
+          <label class="share-control-label">
+            <span data-i18n="Month">Month</span>
+            <select aria-label="Share month" id="share-month"></select>
+          </label>
+          <label class="share-control-label" id="share-client-wrap">
+            <span data-i18n="Tool">Tool</span>
+            <select aria-label="Tool filter" id="share-client"></select>
+          </label>
+          <button class="secondary-button" id="share-copy" type="button"><span data-i18n="Copy summary">Copy summary</span></button>
+        </div>
+      </div>
+
+      <div class="share-member-picker" hidden="" id="share-member-picker">
+        <span class="share-picker-label" data-i18n="Select members">Select members</span>
+        <div class="share-member-pills" id="share-member-pills"></div>
+      </div>
+
+      <dl class="share-stats">
+        <div><dt data-i18n="Total tokens">Total tokens</dt><dd id="share-total-tokens">—</dd></div>
+        <div><dt data-i18n="Estimated cost">Estimated cost</dt><dd id="share-total-cost">—</dd></div>
+        <div><dt data-i18n="Members">Members</dt><dd id="share-member-count">—</dd></div>
+        <div><dt data-i18n="Devices">Devices</dt><dd id="share-device-count">—</dd></div>
+      </dl>
+
+      <div class="share-bar-wrap" hidden="" id="share-bar-wrap">
+        <div class="share-bar" id="share-bar"></div>
+        <div class="share-bar-legend" id="share-bar-legend"></div>
+      </div>
+
+      <div class="table-scroll">
+        <table class="share-table">
+          <thead>
+            <tr>
+              <th data-i18n="Member">Member</th>
+              <th data-i18n="Tokens">Tokens</th>
+              <th data-i18n="Share (tokens)">Share (tokens)</th>
+              <th data-i18n="Cost">Cost</th>
+              <th data-i18n="Share (cost)">Share (cost)</th>
+              <th data-i18n="Cache hit">Cache hit</th>
+              <th data-i18n="Top model">Top model</th>
+            </tr>
+          </thead>
+          <tbody id="share-list"></tbody>
+        </table>
+      </div>
+      <div class="empty-state" data-i18n="No usage recorded for this selection and month." hidden="" id="share-empty">No usage recorded for this selection and month.</div>
     </section>
 
     <section class="panel devices-panel">

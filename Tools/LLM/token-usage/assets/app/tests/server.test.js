@@ -350,3 +350,102 @@ test('chunked, invalid, aborted and rejected uploads report received bytes witho
   assert.equal(final.users[0].totalBytes, final.todayBytes);
   assert.equal(final.users[0].devices[0].monthBytes, validBytes);
 });
+
+test('multi-AGY account attribution, private hint isolation, groups config and monthly-share API', async (t) => {
+  const sharedAcct = 'agy_111111111111';
+  const personalAcct = 'agy_222222222222';
+  const groupsDir = fs.mkdtempSync(path.join(os.tmpdir(), 'token-groups-test-'));
+  t.after(() => fs.rmSync(groupsDir, { recursive: true, force: true }));
+  const groupsFile = path.join(groupsDir, 'groups.json');
+  fs.writeFileSync(groupsFile, JSON.stringify({
+    accounts: {
+      [sharedAcct]: { alias: '家庭共享号' },
+      [personalAcct]: { alias: '个人号' }
+    },
+    groups: [
+      { id: 'family-shared', name: '家庭组 A', mode: 'accounts', accounts: [sharedAcct] },
+      { id: 'all-agy', name: '指定成员 AGY', mode: 'users', users: ['user-a', 'user-b'], clients: ['antigravity'] }
+    ]
+  }));
+
+  const nowMs = Date.parse('2026-12-11T08:00:00Z');
+  const { request, dir } = await fixture(t, { groupsFile, now: () => nowMs });
+
+  const makeRich = (deviceId, displayName, agyTokens, codexTokens, acctDaily) => ({
+    ...payload(deviceId, agyTokens + codexTokens),
+    displayName,
+    history: {
+      daily: [{
+        date: '2026-12-10', tokens: agyTokens + codexTokens, cost: (agyTokens + codexTokens) / 1e6,
+        messages: 10, cacheReadTokens: Math.floor(agyTokens * 0.8), cacheWriteTokens: 0, outputTokens: 1000, tokenComponentsAvailable: true,
+        perClient: {
+          antigravity: { tokens: agyTokens, cost: agyTokens / 1e6, cacheReadTokens: Math.floor(agyTokens * 0.8), cacheWriteTokens: 0, outputTokens: 800 },
+          ...(codexTokens ? { codex: { tokens: codexTokens, cost: codexTokens / 1e6, cacheReadTokens: 0, cacheWriteTokens: 0, outputTokens: 200 } } : {})
+        },
+        perModel: { 'gemini-4-neon': { tokens: agyTokens, cost: agyTokens / 1e6 } }
+      }],
+      monthly: [{
+        month: '2026-12', tokens: agyTokens + codexTokens, cost: (agyTokens + codexTokens) / 1e6,
+        messages: 10, cacheReadTokens: Math.floor(agyTokens * 0.8), cacheWriteTokens: 0, outputTokens: 1000, tokenComponentsAvailable: true,
+        perClient: {
+          antigravity: { tokens: agyTokens, cost: agyTokens / 1e6, cacheReadTokens: Math.floor(agyTokens * 0.8), cacheWriteTokens: 0, outputTokens: 800 },
+          ...(codexTokens ? { codex: { tokens: codexTokens, cost: codexTokens / 1e6, cacheReadTokens: 0, cacheWriteTokens: 0, outputTokens: 200 } } : {})
+        },
+        perModel: { 'gemini-4-neon': { tokens: agyTokens, cost: agyTokens / 1e6 } }
+      }]
+    },
+    agyAccounts: {
+      version: 1,
+      accounts: {
+        [sharedAcct]: { hint: 's***h@g***', lastSeen: '2026-12-10T10:00:00Z' },
+        ...(acctDaily[personalAcct] ? { [personalAcct]: { hint: 'p***a@g***', lastSeen: '2026-12-10T12:00:00Z' } } : {})
+      },
+      daily: [{ date: '2026-12-10', accounts: acctDaily }]
+    }
+  });
+
+  // user-a uses sharedAcct (600k) + personalAcct (400k) + codex (500k)
+  assert.equal((await request('/api/ingest', users[0], makeRich('pc-a', 'A 的电脑', 1_000_000, 500_000, {
+    [sharedAcct]: { tokens: 600_000, cost: 0.6, messages: 6, cacheReadTokens: 480_000, cacheWriteTokens: 0, outputTokens: 500, perModel: { 'gemini-4-neon': { tokens: 600_000, cost: 0.6 } } },
+    [personalAcct]: { tokens: 400_000, cost: 0.4, messages: 4, cacheReadTokens: 320_000, cacheWriteTokens: 0, outputTokens: 300, perModel: { 'gemini-4-carbon': { tokens: 400_000, cost: 0.4 } } }
+  }))).status, 200);
+
+  // user-b uses sharedAcct (400k) only
+  assert.equal((await request('/api/ingest', users[1], makeRich('pc-b', 'B 的电脑', 400_000, 0, {
+    [sharedAcct]: { tokens: 400_000, cost: 0.4, messages: 4, cacheReadTokens: 320_000, cacheWriteTokens: 0, outputTokens: 400, perModel: { 'gemini-4-neon': { tokens: 400_000, cost: 0.4 } } }
+  }))).status, 200);
+
+  // Private hints stay strictly on disk and never appear in public endpoints
+  const privateMeta = JSON.parse(fs.readFileSync(path.join(dir, 'agy-accounts-private.json'), 'utf8'));
+  assert.equal(privateMeta[sharedAcct].hint, 's***h@g***');
+
+  const statsRes = await (await request('/api/public/stats')).json();
+  const statsJson = JSON.stringify(statsRes);
+  assert.equal(statsJson.includes('s***h@g***'), false, 'private hint must not leak to /api/public/stats');
+  assert.equal(statsJson.includes('p***a@g***'), false);
+  assert.deepEqual(statsRes.accounts.map((a) => a.alias), ['家庭共享号', '个人号']);
+  assert.equal(statsRes.history['user-a'].accounts.daily[sharedAcct][0].tokens, 600_000);
+  assert.equal(statsRes.history['user-a'].accounts.daily[personalAcct][0].tokens, 400_000);
+
+  // Monthly share for account-based family group excludes personalAcct & codex!
+  const familyShare = await (await request('/api/public/monthly-share?group=family-shared&month=2026-12')).json();
+  assert.equal(familyShare.totalTokens, 1_000_000);
+  assert.equal(familyShare.members.length, 2);
+  assert.equal(familyShare.members[0].id, 'user-a');
+  assert.equal(familyShare.members[0].tokens, 600_000);
+  assert.equal(familyShare.members[0].tokenShare, 0.6);
+  assert.equal(familyShare.members[1].id, 'user-b');
+  assert.equal(familyShare.members[1].tokens, 400_000);
+
+  // Monthly share for user-based group filtered to antigravity excludes codex (500k)
+  const userGroupShare = await (await request('/api/public/monthly-share?group=all-agy&month=2026-12')).json();
+  assert.equal(userGroupShare.totalTokens, 1_400_000);
+
+  // Monthly share by direct ?account= query and default overview snapshot
+  const acctShare = await (await request(`/api/public/monthly-share?account=${sharedAcct}&month=2026-12`)).json();
+  assert.equal(acctShare.totalTokens, 1_000_000);
+  const overview = await (await request('/api/public/monthly-share')).json();
+  assert.equal(overview.groups.length, 2);
+  assert.equal(overview.accounts.length, 2);
+  assert.equal((await request('/api/public/monthly-share?group=missing')).status, 404);
+});

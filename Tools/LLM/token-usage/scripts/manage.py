@@ -208,19 +208,29 @@ def client(args):
                    TOKEN_MONITOR_HISTORY_ENABLED='1', TOKEN_MONITOR_SESSION_USAGE_ARCHIVE_ENABLED='1')
         write(env_file, ''.join(f'{key}={value}\n' for key, value in env.items()), 0o600)
     lines = [line for line in env_file.read_text().splitlines() if not line.startswith('TOKEN_MONITOR_DEVICE_NAME=')]
+    if getattr(args, 'agy_homes', None) is not None:
+        lines = [line for line in lines if not line.startswith('TOKEN_MONITOR_AGY_HOMES=')]
+        if args.agy_homes.strip():
+            lines.append('TOKEN_MONITOR_AGY_HOMES=' + args.agy_homes.strip())
     write(env_file, '\n'.join(lines) + '\nTOKEN_MONITOR_DEVICE_NAME=' + json.dumps(device_name, ensure_ascii=False) + '\n', 0o600)
     env_file.chmod(0o600)
     pin = VERSIONS['upstream']
     package = {
         'name': 'token-usage-agent', 'version': '1.0.0', 'private': True,
-        'scripts': {'start': 'node run.cjs', 'once': 'node run.cjs --once', 'preview': 'node run.cjs --once --dry-run', 'test': 'node --test name.test.cjs'},
+        'scripts': {
+            'start': 'node run.cjs',
+            'once': 'node run.cjs --once',
+            'preview': 'node run.cjs --once --dry-run',
+            'accounts': 'node run.cjs --accounts',
+            'test': 'node --test name.test.cjs agy-accounts.test.cjs'
+        },
         'dependencies': {'token-monitor': f'git+https://github.com/{pin["repository"]}.git#{pin["commit"]}'},
         'overrides': {'tokscale': pin['binary_base']}
     }
     write(root / 'package.json', json.dumps(package, indent=2) + '\n')
     for file in (ASSETS / 'client').glob('*.cjs'):
         shutil.copyfile(file, root / file.name)
-    write(root / '.gitignore', '.env\nnode_modules/\nlogs/\n')
+    write(root / '.gitignore', '.env\nnode_modules/\nlogs/\nstate/\n')
     environment_path = str(node.parent) + ':/usr/local/bin:/usr/bin:/bin'
     unit = unit_section('Unit', [('Description', 'Headless Token Usage collector'), ('After', 'network-online.target')])
     unit += unit_section('Service', [
@@ -273,12 +283,101 @@ def install_node(args):
     print(f'Installed verified runtime: {destination}')
 
 
+def load_groups(root):
+    groups_file = root / 'config/groups.json'
+    if groups_file.exists():
+        data = json.loads(groups_file.read_text())
+        if isinstance(data, dict):
+            data.setdefault('accounts', {})
+            data.setdefault('groups', [])
+            return groups_file, data
+    return groups_file, {'accounts': {}, 'groups': []}
+
+
+def list_accounts(args):
+    root = args.root.resolve()
+    _, groups_cfg = load_groups(root)
+    private_file = root / 'data/agy-accounts-private.json'
+    private_meta = json.loads(private_file.read_text()) if private_file.exists() else {}
+    all_keys = sorted(set(private_meta.keys()) | set((groups_cfg.get('accounts') or {}).keys()))
+    if not all_keys:
+        print('No Antigravity accounts recorded on this server yet.')
+        return
+    for key in all_keys:
+        meta = private_meta.get(key) or {}
+        raw_alias = (groups_cfg.get('accounts') or {}).get(key)
+        alias = raw_alias.get('alias') if isinstance(raw_alias, dict) else (raw_alias or '(auto)')
+        seen_by = ','.join(sorted((meta.get('seenBy') or {}).keys())) or '-'
+        print(f'{key}  hint={meta.get("hint") or "-"}  alias={alias}  users={seen_by}  last={meta.get("lastSeen") or "-"}')
+
+
+def account_alias(args):
+    root = args.root.resolve()
+    key = args.id.strip().lower()
+    if not re.fullmatch(r'agy_[0-9a-f]{12}', key):
+        raise ValueError('Account ID must match agy_<12 hex chars>')
+    alias = display_name(args.alias, '请输入脱敏账号别名（--alias）')
+    groups_file, data = load_groups(root)
+    data['accounts'][key] = {'alias': alias}
+    write(groups_file, json.dumps(data, ensure_ascii=False, indent=2) + '\n', 0o600)
+    print(f'Updated account alias: {key} -> {alias} (hot-reloaded by server)')
+
+
+def manage_group(args):
+    root = args.root.resolve()
+    gid = args.id.strip().lower()
+    if not re.fullmatch(r'[a-z0-9-]{1,40}', gid):
+        raise ValueError('Group ID must be lowercase letters, numbers or hyphens')
+    groups_file, data = load_groups(root)
+    existing = [g for g in data.get('groups', []) if g.get('id') != gid]
+    if args.delete:
+        data['groups'] = existing
+        write(groups_file, json.dumps(data, ensure_ascii=False, indent=2) + '\n', 0o600)
+        print(f'Removed group: {gid}')
+        return
+    name = display_name(args.name, '请输入家庭/分组展示名称（--name）')
+    if args.accounts:
+        accounts = [a.strip().lower() for a in args.accounts.split(',') if a.strip()]
+        if not accounts or not all(re.fullmatch(r'agy_[0-9a-f]{12}', a) for a in accounts):
+            raise ValueError('Each account ID in --accounts must match agy_<12 hex chars>')
+        entry = {'id': gid, 'name': name, 'mode': 'accounts', 'accounts': list(dict.fromkeys(accounts))}
+    elif args.users:
+        users_list = [u.strip().lower() for u in args.users.split(',') if u.strip()]
+        if not users_list:
+            raise ValueError('Provide at least one user ID in --users')
+        clients = [c.strip().lower() for c in (args.clients or '').split(',') if c.strip()]
+        entry = {'id': gid, 'name': name, 'mode': 'users', 'users': list(dict.fromkeys(users_list)), 'clients': list(dict.fromkeys(clients))}
+    else:
+        raise ValueError('Specify either --accounts agy_...,agy_... or --users id1,id2')
+    existing.append(entry)
+    data['groups'] = existing
+    write(groups_file, json.dumps(data, ensure_ascii=False, indent=2) + '\n', 0o600)
+    print(f'Saved group: {gid} ({name}) -> {groups_file} (hot-reloaded by server)')
+
+
 def main():
     parser = argparse.ArgumentParser(description='Prepare Token Usage server and headless client files')
     commands = parser.add_subparsers(dest='command', required=True)
     node = commands.add_parser('node', help='Download and verify the pinned Linux Node.js runtime')
     node.add_argument('--root', type=Path, required=True)
     node.set_defaults(run=install_node)
+    la = commands.add_parser('list-accounts', help='List detected masked AGY account IDs and hints on the server')
+    la.add_argument('--root', type=Path, required=True)
+    la.set_defaults(run=list_accounts)
+    aa = commands.add_parser('account-alias', help='Assign a public masked alias to an AGY account ID')
+    aa.add_argument('--root', type=Path, required=True)
+    aa.add_argument('--id', required=True, help='Hashed AGY account ID (agy_xxxxxxxxxxxx)')
+    aa.add_argument('--alias', required=True, help='Public masked alias shown on the webpage')
+    aa.set_defaults(run=account_alias)
+    grp = commands.add_parser('group', help='Create, update or delete a family/user group in config/groups.json')
+    grp.add_argument('--root', type=Path, required=True)
+    grp.add_argument('--id', required=True, help='Lowercase group ID')
+    grp.add_argument('--name', help='Display name for the group')
+    grp.add_argument('--accounts', help='Comma-separated agy_... IDs (account-based family group)')
+    grp.add_argument('--users', help='Comma-separated Hub user IDs (user-based group)')
+    grp.add_argument('--clients', default='', help='Optional comma-separated client filter for --users mode (e.g. antigravity,gemini)')
+    grp.add_argument('--delete', action='store_true', help='Delete this group')
+    grp.set_defaults(run=manage_group)
     for command, callback in [('server', server), ('client', client)]:
         child = commands.add_parser(command)
         child.add_argument('--root', type=Path, required=True)
@@ -296,6 +395,7 @@ def main():
             child.add_argument('--credentials', type=Path)
             child.add_argument('--device')
             child.add_argument('--name', help='Device display name; required on first setup without an interactive terminal')
+            child.add_argument('--agy-homes', help='Optional comma-separated extra AGY profile home dirs (e.g. ~/.agy2-home)')
             child.add_argument('--install', action='store_true')
     args = parser.parse_args()
     try:
