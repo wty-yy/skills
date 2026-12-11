@@ -22,7 +22,7 @@ description: 部署和维护多用户、多设备的 AI Token 用量系统，包
 3. `manage.py server` 生成应用、配置、systemd 单元和接入文件；保留已有密钥和数据，`--user` 中的新 ID 创建独立 Hub。它会覆盖应用源码，更新前备份本地定制。`client` 保留已有 `.env`，`--name` 可更新展示名称；换账户或设备 ID 时按客户端参考执行迁移。客户端配置完成后默认启用后台自动上传和自启动，不再询问是否开启；未指定频率时保留已有频率，新安装默认每小时上传一次（`TOKEN_MONITOR_INTERVAL_MS=3600000`）并关闭实时文件监听（`TOKEN_MONITOR_WATCH=0`），依靠本地历史与会话归档避免按次数丢数据或高频打满 Hub 每日上传预算。用户明确要求手动上传或指定频率时按其要求执行。
 4. 安装前检查监听端口。已被其他服务占用的 443 不直接替换；使用独立 HTTPS 端口配合已有反向代理或 Cloudflare Origin Rule。不要改整个域名区域的 SSL 策略来解决单个站点问题。
 5. 公共网页只读取 `/api/public/stats`、`/api/public/monthly-share`、`/api/public/uploads` 的字段白名单，分别展示用量、月度占比/家庭组统计和上传请求体流量。完整 Hub API 继续按用户密钥鉴权；密钥、原始邮箱、提示字段（`hint`）、会话文本、项目路径和原始主机名绝不进入公开输出。
-6. 同一用户的设备共享用户密钥，设备 ID 各自唯一。同一份日志只能由一个采集器负责；复制日志和账号级导出不会跨设备自动去重。对于 Antigravity（CLI 单号切号、同机 `agy`/`agy2` 多配置目录并跑，以及 Linux/macOS/Windows IDE 切号），新版客户端内置 `agy-accounts.cjs` 自动基于本地日志、OAuth/IDE 状态时间线与对话 `gen_metadata` 拆分各账号用量，仅以确定性哈希 ID（`agy_<12位sha256>`）上报；网页端只展示脱敏别名（如 `AGY 账号 #1` 或管理员在 `config/groups.json` 配置的别名）与家庭组/指定用户月度占比。
+6. 同一用户的设备共享用户密钥，设备 ID 各自唯一。同一份日志不能被两个采集器重复上报到**同一个** Hub（会导致该 Hub 内总量翻倍）；若同一台电脑需要同时上报到**两个不同的 Token Hub**（例如同时接入 `idea.draftbench.uk` 与 `token.wty-yy.top`），为第二个 Hub 使用独立 `--root` 目录并传入 `--isolated` 参数，自动隔离 `TOKEN_MONITOR_SHARED_DIR`、`TOKSCALE_CONFIG_DIR` 与后台服务名，两套采集器只读本地日志、互不抢锁且不干扰原有 Hub。对于 Antigravity（CLI 单号切号、同机 `agy`/`agy2` 多配置目录并跑，以及 Linux/macOS/Windows IDE 切号），新版客户端内置 `agy-accounts.cjs` 自动基于本地日志、OAuth/IDE 状态时间线与对话 `gen_metadata` 拆分各账号用量，仅以确定性哈希 ID（`agy_<12位sha256>`）上报；网页端只展示脱敏别名（如 `AGY 账号 #1` 或管理员在 `config/groups.json` 配置的别名）与家庭组/指定用户月度占比。
 7. 固定版本见 `assets/versions.json`。npm 上同名的 `token-monitor` 不是 Javis603 项目；客户端使用官方 GitHub 依赖。升级时查看上游兼容性，再用 `scripts/pack_upstream.py` 从干净的官方 checkout 重建闭包。
 8. 每次新增用户/Hub 并验证生效后，**必须**在回复中直接输出可直接转发给新用户 AI 的接入提示词：按以下固定模板填入新用户名、实际 Hub 域名（当前实例为 `token.wty-yy.top`）及从实例 `config/<用户名>-agent.env` 读取的该用户真实密钥，并保留 `[用户填写设备名称]` 占位符供对方填写；真实密钥**不得**写回 skill 仓库或任何文档：
 
@@ -39,8 +39,9 @@ python3 <skill>/scripts/manage.py server --root <output> --url https://<domain> 
 # 下载并校验 Linux Node.js；已有兼容运行环境时可通过 server --node 指定
 python3 <skill>/scripts/manage.py node --root <output>
 
-# 为对应用户生成采集器，并通过 npm 安装运行依赖
+# 为对应用户生成采集器，并通过 npm 安装运行依赖（若本机已有其他 Token Hub 采集器，加 --isolated 并换独立 --root 即可无冲突双开）
 python3 <skill>/scripts/manage.py client --root <client-dir> --credentials <user-agent.env> --device <unique-id> --name "用户提供的设备名称" --install
+python3 <skill>/scripts/manage.py client --root ~/token-usage-second-hub --credentials <user-agent.env> --device <unique-id> --name "用户提供的设备名称" --isolated --install
 
 # 查看本机已识别的脱敏 AGY 账号（不暴露完整邮箱）
 cd <client-dir> && npm run accounts

@@ -186,7 +186,7 @@ def read_env(file):
 def client(args):
     root = args.root.resolve()
     node = (args.node or Path(shutil.which('node') or '/usr/bin/node')).resolve()
-    name = service_name(args.service)
+    isolated = bool(getattr(args, 'isolated', False))
     root.mkdir(parents=True, exist_ok=True)
     env_file = root / '.env'
     existing = read_env(env_file) if env_file.exists() else {}
@@ -207,7 +207,24 @@ def client(args):
                    TOKEN_MONITOR_SYNC_SESSION_TITLES='0', TOKEN_MONITOR_LIMITS_ENABLED='0',
                    TOKEN_MONITOR_HISTORY_ENABLED='1', TOKEN_MONITOR_SESSION_USAGE_ARCHIVE_ENABLED='1')
         write(env_file, ''.join(f'{key}={value}\n' for key, value in env.items()), 0o600)
+    current_env = read_env(env_file)
+    raw_service = args.service
+    if isolated and not getattr(args, 'service_explicit', False):
+        hub_host = urlsplit(current_env.get('TOKEN_MONITOR_HUB_URL', '')).hostname or 'hub2'
+        slug = re.sub(r'[^a-zA-Z0-9_-]+', '-', hub_host.lower()).strip('-')[:36] or 'hub2'
+        raw_service = f'token-usage-agent-{slug}'
+    name = service_name(raw_service)
     lines = [line for line in env_file.read_text().splitlines() if not line.startswith('TOKEN_MONITOR_DEVICE_NAME=')]
+    if isolated:
+        shared_dir = root / 'tm-shared'
+        tokscale_dir = root / 'tokscale-cfg'
+        shared_dir.mkdir(parents=True, exist_ok=True)
+        tokscale_dir.mkdir(parents=True, exist_ok=True)
+        shared_dir.chmod(0o700)
+        tokscale_dir.chmod(0o700)
+        lines = [line for line in lines if not line.startswith(('TOKEN_MONITOR_SHARED_DIR=', 'TOKSCALE_CONFIG_DIR='))]
+        lines.append('TOKEN_MONITOR_SHARED_DIR=' + str(shared_dir))
+        lines.append('TOKSCALE_CONFIG_DIR=' + str(tokscale_dir))
     if getattr(args, 'agy_homes', None) is not None:
         lines = [line for line in lines if not line.startswith('TOKEN_MONITOR_AGY_HOMES=')]
         if args.agy_homes.strip():
@@ -230,9 +247,9 @@ def client(args):
     write(root / 'package.json', json.dumps(package, indent=2) + '\n')
     for file in (ASSETS / 'client').glob('*.cjs'):
         shutil.copyfile(file, root / file.name)
-    write(root / '.gitignore', '.env\nnode_modules/\nlogs/\nstate/\n')
+    write(root / '.gitignore', '.env\nnode_modules/\nlogs/\nstate/\ntm-shared/\ntokscale-cfg/\n')
     environment_path = str(node.parent) + ':/usr/local/bin:/usr/bin:/bin'
-    unit = unit_section('Unit', [('Description', 'Headless Token Usage collector'), ('After', 'network-online.target')])
+    unit = unit_section('Unit', [('Description', f'Headless Token Usage collector ({name})'), ('After', 'network-online.target')])
     unit += unit_section('Service', [
         ('Type', 'simple'), ('WorkingDirectory', str(root).replace('%', '%%')),
         ('Environment', quoted('PATH=' + environment_path)), ('Environment', quoted('TZ=' + args.timezone)),
@@ -246,7 +263,8 @@ def client(args):
     if args.install:
         env = {**os.environ, 'PATH': environment_path}
         subprocess.run(['npm', 'install', '--omit=dev', '--no-audit', '--no-fund'], cwd=root, env=env, check=True)
-    print(f'Prepared client: {root}; credentials preserved at .env; GUI is not installed.')
+    mode_note = f' (isolated dual-hub mode; service={name}.service)' if isolated else ''
+    print(f'Prepared client: {root}{mode_note}; credentials preserved at .env; GUI is not installed.')
     print('No data uploaded. Use npm run preview, npm run once or npm start in this directory.')
 
 
@@ -396,8 +414,11 @@ def main():
             child.add_argument('--device')
             child.add_argument('--name', help='Device display name; required on first setup without an interactive terminal')
             child.add_argument('--agy-homes', help='Optional comma-separated extra AGY profile home dirs (e.g. ~/.agy2-home)')
+            child.add_argument('--isolated', action='store_true', help='Isolate TOKEN_MONITOR_SHARED_DIR, TOKSCALE_CONFIG_DIR and systemd service name to coexist cleanly with another Token Hub collector on the same machine')
             child.add_argument('--install', action='store_true')
     args = parser.parse_args()
+    if args.command == 'client':
+        args.service_explicit = any(a == '--service' or a.startswith('--service=') for a in sys.argv[1:])
     try:
         if hasattr(args, 'timezone'):
             ZoneInfo(args.timezone)
