@@ -22,7 +22,7 @@
         <div class="profile-info">
           <div class="profile-heading">
             <h1 id="profile-name">Token Usage</h1>
-            <span class="meta-badge" data-i18n="MULTI-DEVICE">MULTI-DEVICE</span>
+            <span class="meta-badge" data-i18n="MULTI-DEVICE" id="profile-badge">MULTI-DEVICE</span>
           </div>
           <div class="handle" data-i18n="All users · AI usage tracker" id="profile-handle">All users · AI usage tracker</div>
           <div class="profile-meta">
@@ -37,31 +37,31 @@
           <button class="ghost-button" id="theme-toggle" type="button"><svg aria-hidden="true" class="btn-icon" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><circle cx="8" cy="8" r="3"/><path d="M8 1.5v1.3M8 13.2v1.3M1.5 8h1.3M13.2 8h1.3M3.4 3.4l.9.9M11.7 11.7l.9.9M12.6 3.4l-.9.9M4.3 11.7l-.9.9"/></svg></button>
         </div>
       </div>
-      <dl class="profile-stats">
+      <dl class="profile-stats" id="profile-stats">
         <div>
-          <dt data-i18n="All-time tokens">All-time tokens</dt>
+          <dt data-i18n="All-time tokens" id="summary-tokens-label">All-time tokens</dt>
           <dd id="summary-tokens">—</dd>
         </div>
         <div>
-          <dt data-i18n="All-time cost">All-time cost</dt>
+          <dt data-i18n="All-time cost" id="summary-cost-label">All-time cost</dt>
           <dd id="summary-cost">—</dd>
         </div>
         <div>
-          <dt><span data-i18n="Active days">Active days</span><small data-i18n="(1y)">(1y)</small></dt>
+          <dt id="summary-days-label"><span data-i18n="Active days">Active days</span><small data-i18n="(1y)" id="summary-days-scope">(1y)</small></dt>
           <dd id="summary-days">—</dd>
         </div>
         <div>
-          <dt data-i18n="Devices">Devices</dt>
+          <dt data-i18n="Devices" id="summary-devices-label">Devices</dt>
           <dd id="summary-devices">—</dd>
         </div>
-        <div class="profile-upload">
+        <div class="profile-upload" id="profile-upload-cell">
           <dt data-i18n="Reported data" data-i18n-title="Measured as report request body bytes received by the server; excludes HTTP/TLS overhead." title="Measured as report request body bytes received by the server; excludes HTTP/TLS overhead.">Reported data</dt>
           <dd id="summary-upload">
             <span class="device-upload-line"><span data-i18n="Today">Today</span><strong id="summary-upload-today">—</strong></span>
             <span class="device-upload-line"><span data-i18n="This month">This month</span><strong id="summary-upload-month">—</strong></span>
           </dd>
         </div>
-        <div class="device-picker">
+        <div class="device-picker" id="profile-device-cell">
           <dt><label data-i18n="Device filter" for="device-select">Device filter</label></dt>
           <dd><select aria-label="Device filter" id="device-select"><option data-i18n="All devices" value="all">All devices</option></select></dd>
         </div>
@@ -304,17 +304,65 @@
         </div>
       </div>
 
+      <div class="share-scope-bar" id="share-scope-bar">
+        <div aria-label="Scope quick switch" class="share-scope-pills" id="share-scope-pills" role="group"></div>
+      </div>
+
       <div class="share-member-picker" hidden="" id="share-member-picker">
         <span class="share-picker-label" data-i18n="Select members">Select members</span>
         <div class="share-member-pills" id="share-member-pills"></div>
       </div>
 
       <dl class="share-stats">
-        <div><dt data-i18n="Total tokens">Total tokens</dt><dd id="share-total-tokens">—</dd></div>
-        <div><dt data-i18n="Estimated cost">Estimated cost</dt><dd id="share-total-cost">—</dd></div>
         <div><dt data-i18n="Members">Members</dt><dd id="share-member-count">—</dd></div>
-        <div><dt data-i18n="Devices">Devices</dt><dd id="share-device-count">—</dd></div>
+        <div><dt data-i18n="Daily average">Daily average</dt><dd id="share-daily-avg">—</dd></div>
+        <div><dt data-i18n="Peak day">Peak day</dt><dd id="share-peak-day">—</dd></div>
+        <div><dt data-i18n="Top member">Top member</dt><dd id="share-top-member">—</dd></div>
       </dl>
+
+      <div class="share-visuals" hidden="" id="share-visuals">
+        <div class="share-donut-col">
+          <div class="share-subhead">
+            <h3 data-i18n="Share breakdown">Share breakdown</h3>
+            <span class="share-submeta" id="share-donut-meta"></span>
+          </div>
+          <div class="share-donut-body">
+            <div class="share-donut" id="share-donut">
+              <div><strong id="share-donut-total">0</strong><span id="share-donut-unit">TOKENS</span></div>
+            </div>
+            <dl class="share-donut-legend" id="share-donut-legend"></dl>
+          </div>
+        </div>
+        <div class="share-trend-col">
+          <div class="share-subhead share-trend-head">
+            <div class="share-subhead-copy">
+              <h3 data-i18n="Daily trend">Daily trend</h3>
+              <span class="share-submeta" id="share-trend-meta"></span>
+            </div>
+            <div class="share-trend-controls">
+              <div aria-label="Share metric" class="segmented tiny" role="group">
+                <button class="active" data-i18n="Tokens" data-share-metric="tokens" type="button">Tokens</button>
+                <button data-i18n="Cost" data-share-metric="cost" type="button">Cost</button>
+              </div>
+              <div aria-label="Curve mode" class="segmented tiny" role="group">
+                <button class="active" data-i18n="Daily" data-share-curve="daily" type="button">Daily</button>
+                <button data-i18n="Cumulative" data-share-curve="cumulative" type="button">Cumulative</button>
+              </div>
+            </div>
+          </div>
+          <div class="chart-container share-chart-container">
+            <svg aria-label="Monthly daily trend chart" id="share-daily-chart" role="img" viewBox="0 0 700 240"></svg>
+            <div class="chart-tooltip" hidden="" id="share-chart-tooltip"></div>
+            <div class="chart-empty" data-i18n="No daily data for this month." hidden="" id="share-chart-empty">No daily data for this month.</div>
+          </div>
+          <div class="chart-dates share-chart-dates">
+            <span id="share-chart-start"></span>
+            <span id="share-chart-mid"></span>
+            <span id="share-chart-end"></span>
+          </div>
+          <div class="chart-legend share-chart-legend" id="share-chart-legend"></div>
+        </div>
+      </div>
 
       <div class="share-bar-wrap" hidden="" id="share-bar-wrap">
         <div class="share-bar" id="share-bar"></div>
