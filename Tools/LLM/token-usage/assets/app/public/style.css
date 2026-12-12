@@ -53,6 +53,16 @@
   --quota-limit-line: rgba(239, 68, 68, 0.38);
   --quota-pace-line: rgba(237, 240, 244, 0.22);
 
+  --band-even: rgba(255, 255, 255, 0.028);
+  --band-odd: rgba(255, 255, 255, 0.005);
+  --band-current: rgba(59, 130, 246, 0.075);
+  --band-selected: rgba(59, 130, 246, 0.145);
+  --band-selected-stroke: rgba(96, 165, 250, 0.44);
+  --band-divider: rgba(148, 163, 184, 0.28);
+  --band-divider-current: rgba(96, 165, 250, 0.45);
+  --band-label: rgba(161, 169, 184, 0.86);
+  --band-label-current: #7db4ff;
+
   --chart-grid: rgba(255, 255, 255, 0.06);
   --chart-cursor: rgba(237, 240, 244, 0.48);
   --tooltip-bg: rgba(23, 27, 33, 0.96);
@@ -119,6 +129,16 @@
 
   --quota-limit-line: rgba(220, 38, 38, 0.34);
   --quota-pace-line: rgba(15, 23, 42, 0.20);
+
+  --band-even: rgba(15, 23, 42, 0.032);
+  --band-odd: rgba(15, 23, 42, 0.006);
+  --band-current: rgba(37, 99, 235, 0.068);
+  --band-selected: rgba(37, 99, 235, 0.135);
+  --band-selected-stroke: rgba(37, 99, 235, 0.40);
+  --band-divider: rgba(15, 23, 42, 0.20);
+  --band-divider-current: rgba(37, 99, 235, 0.38);
+  --band-label: rgba(71, 85, 105, 0.88);
+  --band-label-current: #1d4ed8;
 
   --chart-grid: rgba(15, 23, 42, 0.07);
   --chart-cursor: rgba(15, 23, 42, 0.38);
@@ -361,6 +381,7 @@ main {
   border: 1px solid var(--border-default);
   border-radius: var(--radius-panel);
   overflow: hidden;
+  min-width: 0;
 }
 
 /* Profile summary header */
@@ -1247,11 +1268,13 @@ h1 {
 
 .display-label,
 .group-label,
-.provider-label {
+.provider-label,
+.quota-overlay-label {
   display: inline-flex;
   align-items: center;
   gap: 4px;
   height: var(--h-compact);
+  max-width: 100%;
   padding: 0 2px 0 8px;
   background: var(--bg-inset);
   border: 1px solid var(--border-default);
@@ -1263,13 +1286,15 @@ h1 {
 
 .display-label:hover,
 .group-label:hover,
-.provider-label:hover {
+.provider-label:hover,
+.quota-overlay-label:hover {
   border-color: var(--border-strong);
 }
 
 .display-label select,
 .group-label select,
-.provider-label select {
+.provider-label select,
+.quota-overlay-label select {
   height: 24px;
   border: 0;
   background-color: transparent;
@@ -1278,6 +1303,37 @@ h1 {
   font-size: 12px;
   color: var(--text-primary);
   max-width: 125px;
+}
+
+.quota-overlay-label select {
+  max-width: 164px;
+}
+
+.cycles-toggle {
+  height: var(--h-compact);
+  padding: 0 6px;
+  border-radius: var(--radius-control);
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 12px;
+  color: var(--text-secondary);
+  cursor: pointer;
+  white-space: nowrap;
+  transition: background-color var(--transition-fast), color var(--transition-fast);
+}
+
+.cycles-toggle:hover {
+  background: var(--bg-hover);
+  color: var(--text-primary);
+}
+
+.cycles-toggle input {
+  accent-color: var(--accent);
+  width: 14px;
+  height: 14px;
+  margin: 0;
+  cursor: pointer;
 }
 
 .newest-first {
@@ -1345,6 +1401,280 @@ h1 {
   font: 500 11px var(--font-sans);
   fill: var(--text-muted);
   font-variant-numeric: tabular-nums;
+}
+
+/* 7-day official quota reset interval SVG bands */
+.quota-band {
+  pointer-events: none;
+  shape-rendering: crispEdges;
+}
+
+.quota-band.is-odd {
+  fill: var(--band-odd);
+}
+
+.quota-band.is-even {
+  fill: var(--band-even);
+}
+
+.quota-band.is-current {
+  fill: var(--band-current);
+}
+
+.quota-band.is-selected {
+  fill: var(--band-selected);
+  stroke: var(--band-selected-stroke);
+  stroke-width: 1;
+}
+
+.quota-band-divider {
+  stroke: var(--band-divider);
+  stroke-width: 1;
+  stroke-dasharray: 3 3;
+  pointer-events: none;
+}
+
+.quota-band-divider.is-current {
+  stroke: var(--band-divider-current);
+}
+
+.quota-band-label {
+  font: 500 10px var(--font-sans);
+  fill: var(--band-label);
+  font-variant-numeric: tabular-nums;
+  pointer-events: none;
+  user-select: none;
+}
+
+.quota-band-label.is-current,
+.quota-band-label.is-selected {
+  fill: var(--band-label-current);
+  font-weight: 600;
+}
+
+/* Interactive 7-day cycle summary strip */
+.quota-cycles-wrap {
+  margin: 8px 16px 0;
+  padding-top: 8px;
+  border-top: 1px solid var(--border-subtle);
+  min-width: 0;
+  max-width: calc(100% - 32px);
+  overflow: hidden;
+}
+
+.share-quota-cycles-wrap {
+  margin: 8px 20px 0;
+  max-width: calc(100% - 40px);
+}
+
+.quota-cycles-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  margin-bottom: 6px;
+  min-width: 0;
+}
+
+.quota-cycles-label {
+  font-size: 11px;
+  font-weight: 500;
+  color: var(--text-muted);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  min-width: 0;
+}
+
+.quota-cycles-count {
+  font-size: 11px;
+  color: var(--text-muted);
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+  flex-shrink: 0;
+}
+
+.quota-cycles-strip {
+  display: flex;
+  align-items: center;
+  flex-wrap: nowrap;
+  gap: 6px;
+  overflow-x: auto;
+  max-width: 100%;
+  padding-bottom: 2px;
+  scrollbar-width: thin;
+  scrollbar-color: var(--border-strong) transparent;
+}
+
+.quota-cycle-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  height: 24px;
+  padding: 0 8px;
+  border-radius: var(--radius-control);
+  border: 1px solid var(--border-subtle);
+  background: var(--bg-elevated);
+  color: var(--text-secondary);
+  font-size: 11px;
+  font-weight: 500;
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+  flex-shrink: 0;
+  transition: background-color var(--transition-fast), border-color var(--transition-fast), color var(--transition-fast), transform var(--transition-fast);
+}
+
+.quota-cycle-chip:hover {
+  background: var(--bg-hover-strong);
+  border-color: var(--border-strong);
+  color: var(--text-primary);
+}
+
+.quota-cycle-chip:active {
+  transform: scale(0.98);
+}
+
+.quota-cycle-chip.is-current {
+  border-color: var(--accent-border);
+  background: var(--accent-soft);
+  color: var(--text-primary);
+}
+
+.quota-cycle-chip.is-selected {
+  border-color: var(--accent);
+  background: var(--accent-soft);
+  color: var(--text-primary);
+  box-shadow: inset 0 0 0 1px var(--accent-border);
+}
+
+.quota-cycle-dot {
+  width: 5px;
+  height: 5px;
+  border-radius: 50%;
+  background: var(--accent-text);
+  flex-shrink: 0;
+}
+
+.quota-cycle-range {
+  color: var(--text-primary);
+  font-weight: 600;
+}
+
+.quota-cycle-chip:not(.is-current):not(.is-selected) .quota-cycle-range {
+  font-weight: 500;
+}
+
+.quota-cycle-tag {
+  font-size: 10px;
+  font-weight: 600;
+  color: var(--accent-text);
+}
+
+.quota-cycle-pct {
+  font-weight: 600;
+}
+
+.quota-cycle-val {
+  color: var(--text-muted);
+}
+
+.quota-cycle-chip.is-current .quota-cycle-val,
+.quota-cycle-chip.is-selected .quota-cycle-val {
+  color: var(--text-secondary);
+}
+
+.quota-cycle-detail {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 8px;
+  margin-top: 6px;
+  padding: 6px 8px 6px 10px;
+  border-radius: var(--radius-control);
+  background: var(--bg-elevated);
+  border: 1px solid var(--border-subtle);
+  font-size: 11px;
+  line-height: 1.45;
+  color: var(--text-secondary);
+  font-variant-numeric: tabular-nums;
+  max-width: 100%;
+}
+
+.quota-cycle-detail-main {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 4px 6px;
+  min-width: 0;
+  flex: 1;
+}
+
+.quota-cycle-detail-range,
+.quota-cycle-detail-total b {
+  color: var(--text-primary);
+  font-weight: 600;
+}
+
+.quota-cycle-detail-muted {
+  color: var(--text-muted);
+}
+
+.quota-cycle-detail-sep {
+  color: var(--border-strong);
+}
+
+.quota-cycle-detail-badge {
+  font-weight: 600;
+}
+
+.quota-cycle-detail-members {
+  display: inline-flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 4px 8px;
+}
+
+.quota-cycle-detail-member {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  white-space: nowrap;
+}
+
+.quota-cycle-detail-member b {
+  color: var(--text-primary);
+  font-weight: 600;
+}
+
+.quota-cycle-clear {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 24px;
+  min-height: 24px;
+  margin: -3px -4px -3px 0;
+  border-radius: var(--radius-control);
+  color: var(--text-muted);
+  font-size: 14px;
+  line-height: 1;
+  flex-shrink: 0;
+  transition: background-color var(--transition-fast), color var(--transition-fast);
+}
+
+.quota-cycle-clear:hover {
+  background: var(--bg-hover-strong);
+  color: var(--text-primary);
+}
+
+.chart-tooltip-cycle {
+  margin: -2px 0 4px;
+  font-size: 11px;
+  font-weight: 500;
+  color: var(--accent-text);
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
 }
 
 .chart-empty {
@@ -1932,7 +2262,8 @@ tbody tr:hover {
 }
 
 #share-copy,
-#share-open-quota {
+#share-open-quota,
+#quota-open-trend {
   height: var(--h-compact);
   padding: 0 12px;
   font-size: 12px;
@@ -3393,7 +3724,7 @@ footer > div {
 
 @media (max-width: 900px) {
   .usage-grid {
-    grid-template-columns: 1fr;
+    grid-template-columns: minmax(0, 1fr);
   }
 
   .left-column,
@@ -3474,7 +3805,7 @@ footer > div {
   }
 
   .share-visuals {
-    grid-template-columns: 1fr;
+    grid-template-columns: minmax(0, 1fr);
   }
 
   .share-donut-col {
@@ -3684,8 +4015,18 @@ footer > div {
   }
 
   .newest-first,
-  .provider-label {
+  .provider-label,
+  .quota-overlay-label {
     margin-left: 0;
+  }
+
+  .quota-overlay-label select {
+    max-width: 148px;
+  }
+
+  .quota-cycles-wrap {
+    margin: 8px 14px 0;
+    max-width: calc(100% - 28px);
   }
 
   .chart-container {
@@ -3846,6 +4187,11 @@ footer > div {
 
   .share-chart-dates {
     margin: 2px 14px 0;
+  }
+
+  .share-quota-cycles-wrap {
+    margin: 8px 14px 0;
+    max-width: calc(100% - 28px);
   }
 
   .share-chart-legend {
@@ -4018,6 +4364,8 @@ html.theme-transitioning .quota-pool-pill,
 html.theme-transitioning .quota-state-pill,
 html.theme-transitioning .quota-src-tag,
 html.theme-transitioning .quota-member-chip,
+html.theme-transitioning .quota-cycle-chip,
+html.theme-transitioning .quota-cycle-detail,
 html.theme-transitioning .nav-indicator,
 html.theme-transitioning .seg-indicator {
   transition: background-color 180ms ease-out, border-color 180ms ease-out, color 180ms ease-out !important;

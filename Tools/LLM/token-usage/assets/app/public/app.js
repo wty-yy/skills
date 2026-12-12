@@ -221,7 +221,20 @@ const ZH = {
   "Codex JSONL": "Codex 日志",
   "Last window peak (reset)": "上周期峰值（已重置）",
   "Current live window": "当前进行中窗口",
-  "429 rate-limit anchor": "429 限流耗尽锚点"
+  "429 rate-limit anchor": "429 限流耗尽锚点",
+  "Reset cycles": "重置区间",
+  "Reset cycle": "重置周期",
+  "Reset cycle bands": "重置区间叠加",
+  "Auto": "自动",
+  "Off": "关闭",
+  "Current": "本周",
+  "Projected": "按官方周期推算",
+  "Official": "官方实测",
+  "View bands on chart →": "查看趋势图区间 →",
+  "Latest": "近",
+  "cycles": "个周期",
+  "Clear selection": "取消选中",
+  "Reset at": "重置"
 };
 const t = (value) => state.lang === 'zh' ? ZH[value] || value : value;
 
@@ -323,8 +336,11 @@ let lastStatsEtag = '';
 let lastRefreshAt = 0;
 let lastUploadEtag = '';
 let lastProviderSelectKey = '';
+let lastQuotaOverlaySelectKey = '';
 let lastDeviceSelectKey = '';
 let lastHeatYearKey = '';
+let lastUsageCycleStripKey = '';
+let lastShareCycleStripKey = '';
 const dirtyViews = { usage: true, models: true, share: true, quota: true };
 const dirtyUsage = { heat: true, day: true, chart: true, details: true };
 
@@ -616,6 +632,8 @@ const initialShareUsersSet = hasQueryUsers
     : new Set());
 const initialShareMetric = VALID_METRICS.includes(prefs?.shareMetric) ? prefs.shareMetric : 'tokens';
 const initialShareCurveMode = VALID_CURVE_MODES.includes(prefs?.shareCurveMode) ? prefs.shareCurveMode : 'daily';
+const initialShareShowCycles = typeof prefs?.shareShowCycles === 'boolean' ? prefs.shareShowCycles : true;
+const initialChartQuotaOverlay = typeof prefs?.chartQuotaOverlay === 'string' && prefs.chartQuotaOverlay ? prefs.chartQuotaOverlay : 'auto';
 const initialShareHiddenUsers = Array.isArray(prefs?.shareHiddenUsers)
   ? new Set(prefs.shareHiddenUsers.filter((s) => typeof s === 'string' && s))
   : new Set();
@@ -663,6 +681,10 @@ const state = {
   chartRows: [],
   chartPlot: { left: 50, width: 1 },
   chartVbWidth: 750,
+  chartQuotaOverlay: initialChartQuotaOverlay,
+  usageSelectedCycleKey: '',
+  usageActiveBands: [],
+  usageActiveBandSeries: null,
   shareScope: initialShareScope,
   shareMonth: initialShareMonth,
   shareClient: initialShareClient,
@@ -670,6 +692,10 @@ const state = {
   shareUsersSaved: initialShareUsersSaved,
   shareMetric: initialShareMetric,
   shareCurveMode: initialShareCurveMode,
+  shareShowCycles: initialShareShowCycles,
+  shareSelectedCycleKey: '',
+  shareActiveBands: [],
+  shareActiveBandSeries: null,
   shareHiddenUsers: initialShareHiddenUsers,
   shareInitialized: false,
   shareChartRows: [],
@@ -743,6 +769,8 @@ function savePrefs() {
     shareUsersSaved: state.shareUsersSaved,
     shareMetric: state.shareMetric,
     shareCurveMode: state.shareCurveMode,
+    shareShowCycles: state.shareShowCycles,
+    chartQuotaOverlay: state.chartQuotaOverlay,
     shareHiddenUsers: [...state.shareHiddenUsers],
     quotaProvider: state.quotaProvider,
     quotaKind: state.quotaKind,
@@ -826,6 +854,11 @@ function syncFormInputsFromState() {
   if ($('chart-display')) $('chart-display').value = state.average ? 'average' : 'daily';
   if ($('chart-group')) $('chart-group').value = state.chartGroup;
   if ($('newest-first')) $('newest-first').checked = state.newest;
+  if ($('share-show-cycles')) $('share-show-cycles').checked = state.shareShowCycles;
+  const overlayEl = $('chart-quota-overlay');
+  if (overlayEl && [...overlayEl.options].some((o) => o.value === state.chartQuotaOverlay)) {
+    overlayEl.value = state.chartQuotaOverlay;
+  }
 }
 
 restoreHiddenSeriesForContext();
@@ -842,6 +875,8 @@ let accountIndexById = new Map();
 let quotaAccountById = new Map();
 let latestQuotaSelection = null;
 const quotaFmtCache = new Map();
+const dayStartSecCache = new Map();
+const tzPartsFmtCache = new Map();
 let usersCacheKey = '';
 let usersCacheVal = null;
 let mergeRowsCacheKey = '';
@@ -1057,6 +1092,7 @@ function setStatsData(raw) {
   chartDataCacheKey = '';
   chartDataCacheVal = null;
   lastProviderSelectKey = '';
+  lastQuotaOverlaySelectKey = '';
   lastDeviceSelectKey = '';
   lastHeatYearKey = '';
   if ((state.data?.timeZone || 'Asia/Shanghai') !== prevTz) {
@@ -1064,6 +1100,8 @@ function setStatsData(raw) {
     cachedTodayFmt = null;
     dateTimeFmtCache.clear();
     quotaFmtCache.clear();
+    dayStartSecCache.clear();
+    tzPartsFmtCache.clear();
   }
   userById = new Map();
   userIndexById = new Map();
@@ -1894,44 +1932,67 @@ function chartData() {
   const deviceMaps = deviceMode ? new Map(selectedDevices.map((device) => [device.id, new Map((device.history?.daily || []).map((entry) => [entry.date, entry]))])) : null;
   const accountDaily = accountMode ? (state.data.history[state.user]?.accounts?.daily || {}) : null;
   const accountMaps = accountMode ? new Map(Object.entries(accountDaily).map(([acctId, list]) => [acctId, new Map((list || []).map((entry) => [entry.date, entry]))])) : null;
+  const metricKey = state.metric;
   const rows = dates.map((date) => {
-    const row = history.get(date), values = Object.create(null);
+    const row = history.get(date);
+    const values = Object.create(null);
+    const tokensBySeries = Object.create(null);
+    const costBySeries = Object.create(null);
+    const addSeriesPair = (label, tok, costVal) => {
+      const tVal = tok || 0;
+      const cVal = costVal || 0;
+      tokensBySeries[label] = tVal;
+      costBySeries[label] = cVal;
+      values[label] = metricKey === 'cost' ? cVal : tVal;
+    };
     if (state.user === 'all') {
       for (const user of selectedUsers) {
         const entry = row?.perUser[user.id];
-        values[user.id] = (state.provider === 'all' ? entry?.[state.metric] : entry?.perClient?.[state.provider]?.[state.metric]) || 0;
+        const src = state.provider === 'all' ? entry : entry?.perClient?.[state.provider];
+        addSeriesPair(user.id, src?.tokens || 0, src?.cost || 0);
       }
     } else if (accountMode) {
       for (const [acctId, map] of accountMaps.entries()) {
-        values[acctId] = map.get(date)?.[state.metric] || 0;
+        const src = map.get(date);
+        addSeriesPair(acctId, src?.tokens || 0, src?.cost || 0);
       }
     } else if (deviceMode) {
       for (const device of selectedDevices) {
         const entry = deviceMaps.get(device.id)?.get(date);
-        values[device.id] = (state.provider === 'all' ? entry?.[state.metric] : entry?.perClient?.[state.provider]?.[state.metric]) || 0;
+        const src = state.provider === 'all' ? entry : entry?.perClient?.[state.provider];
+        addSeriesPair(device.id, src?.tokens || 0, src?.cost || 0);
       }
     } else if (clientMode) {
       if (state.provider === 'all') {
-        for (const [label, entry] of Object.entries(row?.perClient || {})) values[label] = entry[state.metric] || 0;
+        for (const [label, entry] of Object.entries(row?.perClient || {})) {
+          addSeriesPair(label, entry?.tokens || 0, entry?.cost || 0);
+        }
       } else {
-        values[state.provider] = row?.perClient?.[state.provider]?.[state.metric] || 0;
+        const src = row?.perClient?.[state.provider];
+        addSeriesPair(state.provider, src?.tokens || 0, src?.cost || 0);
       }
     } else if (state.provider === 'all') {
-      let sum = 0;
+      let sumTok = 0, sumCost = 0;
       for (const [label, entry] of Object.entries(row?.perModel || {})) {
-        const v = entry[state.metric] || 0;
-        values[label] = v;
-        sum += v;
+        const tVal = entry?.tokens || 0;
+        const cVal = entry?.cost || 0;
+        addSeriesPair(label, tVal, cVal);
+        sumTok += tVal;
+        sumCost += cVal;
       }
-      const remainder = (row?.[state.metric] || 0) - sum;
-      if (remainder > 0) values.Unattributed = remainder;
-    } else values[state.provider] = row?.perClient?.[state.provider]?.[state.metric] || 0;
+      const remTok = Math.max(0, (row?.tokens || 0) - sumTok);
+      const remCost = Math.max(0, (row?.cost || 0) - sumCost);
+      if ((metricKey === 'cost' ? remCost : remTok) > 0) addSeriesPair('Unattributed', remTok, remCost);
+    } else {
+      const src = row?.perClient?.[state.provider];
+      addSeriesPair(state.provider, src?.tokens || 0, src?.cost || 0);
+    }
     let total = 0;
     for (const [label, value] of Object.entries(values)) {
       labels.set(label, (labels.get(label) || 0) + value);
       total += value;
     }
-    return { date, values, total };
+    return { date, values, tokensBySeries, costBySeries, total };
   });
   const order = [...labels].sort((a, b) => b[1] - a[1]).map(([label]) => label), rawTotal = rows.reduce((sum, row) => sum + row.total, 0);
   if (state.average) {
@@ -1984,7 +2045,7 @@ function renderChart({ animate = true } = {}) {
   const svgEl = $('usage-chart');
   const svgRect = svgEl.getBoundingClientRect();
   const cRect = svgEl.parentElement.getBoundingClientRect();
-  const width = Math.max(220, svgRect.width), left = 50, right = width - 8, top = 16, bottom = 246;
+  const width = Math.max(220, svgRect.width), left = 50, right = width - 8, bottom = 246;
   lastChartRenderWidth = Math.round(svgRect.width);
   state.chartVbWidth = width;
   if (svgRect.width && svgRect.height) {
@@ -2006,6 +2067,7 @@ function renderChart({ animate = true } = {}) {
   $('chart-group').value = state.chartGroup;
   $('chart-group').setAttribute('aria-label', t('Usage grouping'));
   $('chart-provider').closest('.provider-label').hidden = state.user !== 'all' && state.chartGroup === 'account';
+  syncUsageQuotaOverlayControl();
   const { rows, order, rawTotal } = chartData();
   state.chartRows = rows;
   state.chartOrder = order;
@@ -2015,7 +2077,31 @@ function renderChart({ animate = true } = {}) {
   const visibleTotal = rows.reduce((sum, row) => sum + visibleOrder.reduce((rowSum, label) => rowSum + (row.values[label] || 0), 0), 0);
   const valueAt = (row, label) => (state.average ? row.average : row.values)[label] || 0;
   const stackedView = state.user !== 'all' && state.chartGroup === 'model';
-  state.chartPlot = { left, width: right - left };
+  state.chartPlot = { left, width: Math.max(1, right - left) };
+
+  const usageBandSeries = resolveUsageQuotaSeries(visibleOrder);
+  const usageBands = usageBandSeries
+    ? buildQuotaCycleBands(
+      usageBandSeries,
+      rows.map((r) => r.date),
+      rows,
+      state.chartVisibleSet,
+      state.metric,
+      timezone(),
+      state.newest,
+      state.chartPlot
+    )
+    : [];
+  state.usageActiveBandSeries = usageBandSeries;
+  state.usageActiveBands = usageBands;
+  if (state.usageSelectedCycleKey && !usageBands.some((b) => b.cycleKey === state.usageSelectedCycleKey)) {
+    state.usageSelectedCycleKey = '';
+  }
+
+  const hasBands = usageBands.length > 0;
+  const bandTop = 6;
+  const top = hasBands ? 26 : 16;
+
   svgEl.setAttribute('viewBox', `0 0 ${width} 260`);
   const maximum = visibleOrder.length
     ? Math.max(0, ...rows.map((row) => stackedView ? visibleOrder.reduce((sum, label) => sum + valueAt(row, label), 0) : Math.max(0, ...visibleOrder.map((label) => valueAt(row, label))))) * 1.04 || 1
@@ -2024,6 +2110,7 @@ function renderChart({ animate = true } = {}) {
   const shouldAnimate = animate && !reducedMotion() && chartKey !== lastChartKey && visibleTotal > 0;
   lastChartKey = chartKey;
   let svg = `<title>Usage over time</title><defs><clipPath id="chart-clip"><rect class="chart-clip-rect${shouldAnimate ? ' is-animating' : ''}" x="${left}" y="${top - 6}" width="${Math.max(1, right - left + 4)}" height="${bottom - top + 12}"/></clipPath></defs>`;
+  if (hasBands) svg += renderQuotaBandsSvg(usageBands, state.usageSelectedCycleKey, bandTop, bottom, state.chartPlot.left, state.chartPlot.width);
   for (let i = 0; i < 5; i++) { const y = top + (bottom - top) * i / 4, value = maximum * (1 - i / 4); svg += `<line x1="${left}" y1="${y}" x2="${right}" y2="${y}" class="chart-grid"/><text x="${left - 8}" y="${y + 4}" text-anchor="end" class="chart-axis-label">${state.metric === 'tokens' ? compact(value) : money(value)}</text>`; }
   const stacked = rows.map(() => 0), x = (index) => left + index / Math.max(1, rows.length - 1) * (right - left), y = (value) => bottom - value / maximum * (bottom - top);
   let series = '', curves = '';
@@ -2037,8 +2124,19 @@ function renderChart({ animate = true } = {}) {
     if (stackedView) series += curve; else curves += curve;
   }
   svg += `<g clip-path="url(#chart-clip)">${series}${curves}</g>`;
-  svg += `<line id="chart-cursor" class="chart-cursor" y1="${top}" y2="${bottom}" style="display:none"/>`;
+  svg += `<line id="chart-cursor" class="chart-cursor" y1="${hasBands ? bandTop : top}" y2="${bottom}" style="display:none"/>`;
   svgEl.innerHTML = svg; svgEl.setAttribute('tabindex', '0');
+  renderQuotaCyclesStrip({
+    containerEl: $('usage-quota-cycles'),
+    kind: 'usage',
+    series: usageBandSeries,
+    bands: usageBands,
+    selectedKey: state.usageSelectedCycleKey,
+    metric: state.metric,
+    newest: state.newest,
+    seriesLabelFn: chartLabel,
+    seriesColorFn: chartColor
+  });
   const allHidden = order.length > 0 && visibleOrder.length === 0;
   $('chart-empty').textContent = allHidden ? t('All series hidden') : rawTotal > 0 && visibleTotal === 0 ? t('No data yet') : t('Waiting for device usage');
   $('chart-empty').hidden = !allHidden && visibleTotal > 0;
@@ -2089,7 +2187,8 @@ function inspectChart(index) {
   const entries = Object.entries(row.values).filter(([label, value]) => visibleSet.has(label) && (showAll || value > 0)).sort((a, b) => b[1] - a[1]);
   let visibleTotal = 0;
   for (const [label, value] of Object.entries(row.values)) if (visibleSet.has(label)) visibleTotal += value;
-  tooltip.innerHTML = `<strong>${dateLabel(row.date)}</strong><div class="chart-tooltip-total"><span>${t('Total')}</span><b>${format(visibleTotal)}</b></div><dl>${entries.map(([label, value]) => `<div><dt><i class="color-dot" style="background:${chartColor(label)}"></i><span>${esc(chartLabel(label))}</span></dt><dd>${format(value)}</dd></div>`).join('')}</dl>`;
+  const cycleRow = tooltipCycleRowHtml(state.usageActiveBands, row.date);
+  tooltip.innerHTML = `<strong>${dateLabel(row.date)}</strong>${cycleRow}<div class="chart-tooltip-total"><span>${t('Total')}</span><b>${format(visibleTotal)}</b></div><dl>${entries.map(([label, value]) => `<div><dt><i class="color-dot" style="background:${chartColor(label)}"></i><span>${esc(chartLabel(label))}</span></dt><dd>${format(value)}</dd></div>`).join('')}</dl>`;
   const tipWidth = Math.min(288, Math.max(0, rect.containerWidth - 16));
   const preferRight = position + 16;
   const preferLeft = position - tipWidth - 16;
@@ -2693,7 +2792,7 @@ function renderShareChart({ animate = true } = {}) {
   const svgRect = svgEl.getBoundingClientRect();
   const cRect = svgEl.parentElement.getBoundingClientRect();
   const width = Math.max(220, svgRect.width), height = 240;
-  const left = 50, right = width - 10, top = 16, bottom = height - 16;
+  const left = 50, right = width - 10, bottom = height - 16;
   lastShareChartRenderWidth = Math.round(svgRect.width);
   state.shareChartVbWidth = width;
   if (svgRect.width && svgRect.height) {
@@ -2738,6 +2837,33 @@ function renderShareChart({ animate = true } = {}) {
   state.shareChartRows = rows;
   state.shareChartPlot = { left, width: Math.max(1, right - left) };
 
+  const matchedShareSeries = resolveShareQuotaSeries();
+  const toggleWrap = $('share-show-cycles-wrap');
+  if (toggleWrap) toggleWrap.hidden = !matchedShareSeries;
+  if ($('share-show-cycles')) $('share-show-cycles').checked = state.shareShowCycles;
+  const activeShareSeries = matchedShareSeries && state.shareShowCycles ? matchedShareSeries : null;
+  const shareBands = activeShareSeries
+    ? buildQuotaCycleBands(
+      activeShareSeries,
+      report.dailyRows.map((r) => r.date),
+      report.dailyRows,
+      state.shareChartVisibleSet,
+      state.shareMetric,
+      timezone(),
+      false,
+      state.shareChartPlot
+    )
+    : [];
+  state.shareActiveBandSeries = activeShareSeries;
+  state.shareActiveBands = shareBands;
+  if (state.shareSelectedCycleKey && !shareBands.some((b) => b.cycleKey === state.shareSelectedCycleKey)) {
+    state.shareSelectedCycleKey = '';
+  }
+
+  const hasBands = shareBands.length > 0;
+  const bandTop = 6;
+  const top = hasBands ? 26 : 16;
+
   let visibleMonthTotal = 0;
   for (const id of visibleOrder) {
     const m = memberById.get(id);
@@ -2767,6 +2893,7 @@ function renderShareChart({ animate = true } = {}) {
   });
 
   let svg = `<title>${esc(t('Daily trend'))}</title><defs>${defs}</defs>`;
+  if (hasBands) svg += renderQuotaBandsSvg(shareBands, state.shareSelectedCycleKey, bandTop, bottom, state.shareChartPlot.left, state.shareChartPlot.width);
   for (let i = 0; i < 5; i++) {
     const y = top + (bottom - top) * i / 4;
     const value = maximum * (1 - i / 4);
@@ -2794,10 +2921,21 @@ function renderShareChart({ animate = true } = {}) {
   }
 
   svg += `<g clip-path="url(#share-chart-clip)">${areas}${lines}</g>`;
-  svg += `<line id="share-chart-cursor" class="chart-cursor" y1="${top}" y2="${bottom}" style="display:none"/>`;
+  svg += `<line id="share-chart-cursor" class="chart-cursor" y1="${hasBands ? bandTop : top}" y2="${bottom}" style="display:none"/>`;
   svgEl.innerHTML = svg;
   svgEl.setAttribute('tabindex', '0');
   svgEl.removeAttribute('data-index');
+  renderQuotaCyclesStrip({
+    containerEl: $('share-quota-cycles'),
+    kind: 'share',
+    series: activeShareSeries,
+    bands: shareBands,
+    selectedKey: state.shareSelectedCycleKey,
+    metric: state.shareMetric,
+    newest: false,
+    seriesLabelFn: (id) => userById.get(id)?.name || id,
+    seriesColorFn: (id) => memberById.get(id)?.color || userColor(id)
+  });
 
   const allHidden = order.length > 0 && visibleOrder.length === 0;
   const hasAnyData = peakVal > 0;
@@ -2858,8 +2996,9 @@ function inspectShareChart(index) {
   const tooltip = $('share-chart-tooltip');
   const wasHidden = tooltip.hidden;
   const heading = dateLabel(row.date) + (isCum ? ` · ${t('Cumulative')}` : '');
+  const cycleRow = tooltipCycleRowHtml(state.shareActiveBands, row.date);
   const totalLabel = t(isCum ? 'Cumulative total' : 'Daily total');
-  tooltip.innerHTML = `<strong>${esc(heading)}</strong><div class="chart-tooltip-total"><span>${esc(totalLabel)}</span><b>${fmt(visibleTotal)}</b></div><dl>${entries.map(([id, value]) => {
+  tooltip.innerHTML = `<strong>${esc(heading)}</strong>${cycleRow}<div class="chart-tooltip-total"><span>${esc(totalLabel)}</span><b>${fmt(visibleTotal)}</b></div><dl>${entries.map(([id, value]) => {
     const pct = visibleTotal > 0 ? (value / visibleTotal * 100).toFixed(1) : '0.0';
     const name = userById.get(id)?.name || id;
     return `<div><dt><i class="color-dot" style="background:${userColor(id)}"></i><span>${esc(name)}</span></dt><dd>${fmt(value)}<span class="chart-tooltip-pct">${pct}%</span></dd></div>`;
@@ -2997,6 +3136,10 @@ function renderMonthlyShare() {
     renderShareChart();
     syncShareSegmentedIndicators(wasVisualsHidden);
   } else {
+    state.shareActiveBands = [];
+    state.shareActiveBandSeries = null;
+    if ($('share-show-cycles-wrap')) $('share-show-cycles-wrap').hidden = true;
+    if ($('share-quota-cycles')) { $('share-quota-cycles').hidden = true; $('share-quota-cycles').innerHTML = ''; }
     hideShareChartTooltip();
   }
 
@@ -3035,6 +3178,8 @@ function getQuotaFormatter(kind) {
       fmt = new Intl.DateTimeFormat(loc, { timeZone: tz, month: 'short', day: 'numeric' });
     } else if (kind === 'shortDate') {
       fmt = new Intl.DateTimeFormat('en-US', { timeZone: tz, month: '2-digit', day: '2-digit' });
+    } else if (kind === 'isoDt') {
+      fmt = new Intl.DateTimeFormat('sv-SE', { timeZone: tz, year: 'numeric', month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit', hour12: false });
     } else {
       fmt = new Intl.DateTimeFormat(loc, { timeZone: tz, month: 'short', day: 'numeric', hour: '2-digit', minute: '2-digit', hour12: false });
     }
@@ -3057,6 +3202,687 @@ function formatQuotaShortDate(sec) {
 
 function formatQuotaDateTime(sec) {
   return getQuotaFormatter('dt').format(new Date(sec * 1000)).replace(/\b24:/, '00:');
+}
+
+function formatQuotaIsoDateTime(sec) {
+  return getQuotaFormatter('isoDt').format(new Date(sec * 1000)).replace(/\b24:/, '00:');
+}
+
+const QUOTA_7D_PERIOD_SEC = 7 * 86400;
+
+function getTzPartsFormatter(timeZone) {
+  let fmt = tzPartsFmtCache.get(timeZone);
+  if (!fmt) {
+    if (tzPartsFmtCache.size > 12) tzPartsFmtCache.clear();
+    fmt = new Intl.DateTimeFormat('en-US', {
+      timeZone,
+      year: 'numeric',
+      month: '2-digit',
+      day: '2-digit',
+      hour: '2-digit',
+      minute: '2-digit',
+      second: '2-digit',
+      hourCycle: 'h23'
+    });
+    tzPartsFmtCache.set(timeZone, fmt);
+  }
+  return fmt;
+}
+
+function tzWallAsUtcMs(ms, fmt) {
+  const parts = fmt.formatToParts(new Date(ms));
+  let y = 1970, m = 1, d = 1, hh = 0, mm = 0, ss = 0;
+  for (const p of parts) {
+    if (p.type === 'year') y = Number(p.value);
+    else if (p.type === 'month') m = Number(p.value);
+    else if (p.type === 'day') d = Number(p.value);
+    else if (p.type === 'hour') hh = Number(p.value) % 24;
+    else if (p.type === 'minute') mm = Number(p.value);
+    else if (p.type === 'second') ss = Number(p.value);
+  }
+  return Date.UTC(y, m - 1, d, hh, mm, ss);
+}
+
+function dayStartSecInTz(dateStr, timeZone = timezone()) {
+  const tz = timeZone || 'Asia/Shanghai';
+  const key = `${tz}|${dateStr}`;
+  const cached = dayStartSecCache.get(key);
+  if (cached !== undefined) return cached;
+  if (dayStartSecCache.size > 1600) dayStartSecCache.clear();
+  const y = Number(dateStr.slice(0, 4));
+  const m = Number(dateStr.slice(5, 7));
+  const d = Number(dateStr.slice(8, 10));
+  const utcMs = Date.UTC(y, m - 1, d, 0, 0, 0);
+  const fmt = getTzPartsFormatter(tz);
+  const offset1 = tzWallAsUtcMs(utcMs, fmt) - utcMs;
+  const candidate = utcMs - offset1;
+  const offset2 = tzWallAsUtcMs(candidate, fmt) - candidate;
+  const sec = Math.floor((utcMs - offset2) / 1000);
+  dayStartSecCache.set(key, sec);
+  return sec;
+}
+
+function getAll7dQuotaSeries() {
+  const qw = state.data?.quotaWindows;
+  if (!qw || !Array.isArray(qw.series) || qw.series.length === 0) return [];
+  return qw.series.filter((s) => s && s.k === '7d' && Array.isArray(s.w) && s.w.length > 0);
+}
+
+function pick7dSeriesForAccount(accountId, seriesList = getAll7dQuotaSeries()) {
+  if (!accountId || !seriesList.length) return null;
+  const candidates = seriesList.filter((s) => s.a === accountId);
+  if (candidates.length === 0) return null;
+  candidates.sort((a, b) => {
+    const oa = Object.hasOwn(QUOTA_POOL_ORDER, a.pl) ? QUOTA_POOL_ORDER[a.pl] : 50;
+    const ob = Object.hasOwn(QUOTA_POOL_ORDER, b.pl) ? QUOTA_POOL_ORDER[b.pl] : 50;
+    if (oa !== ob) return oa - ob;
+    const ra = a.w.reduce((best, w) => Math.max(best, w?.r || 0), 0);
+    const rb = b.w.reduce((best, w) => Math.max(best, w?.r || 0), 0);
+    return rb - ra;
+  });
+  return candidates[0];
+}
+
+function getAvailable7dAccounts() {
+  const all7d = getAll7dQuotaSeries();
+  if (!all7d.length) return [];
+  const byAcct = new Map();
+  const order = [];
+  const seen = new Set();
+  const has7dSet = new Set(all7d.map((s) => s.a));
+  for (const a of state.data?.quotaWindows?.accounts || []) {
+    if (a?.id && has7dSet.has(a.id) && !seen.has(a.id)) {
+      seen.add(a.id);
+      order.push(a.id);
+    }
+  }
+  for (const s of all7d) {
+    if (s.a && !seen.has(s.a)) {
+      seen.add(s.a);
+      order.push(s.a);
+    }
+  }
+  for (const acctId of order) {
+    const chosen = pick7dSeriesForAccount(acctId, all7d);
+    if (!chosen) continue;
+    const meta = quotaAccountMeta(acctId, chosen);
+    byAcct.set(acctId, { ...meta, series: chosen });
+  }
+  return [...byAcct.values()];
+}
+
+function pickPrimary7dSeriesByProvider(provider, userId = state.user, seriesList = getAll7dQuotaSeries()) {
+  const provAll = seriesList.filter((s) => s.pr === provider);
+  if (!provAll.length) return null;
+  let pool = provAll;
+  if (userId && userId !== 'all') {
+    const userScoped = getQuotaSeriesForUser(userId).filter((s) => s.k === '7d' && s.pr === provider);
+    if (userScoped.length > 0) pool = userScoped;
+  }
+  const acctIds = [...new Set(pool.map((s) => s.a))];
+  const acctOrderMap = new Map((state.data?.quotaWindows?.accounts || []).map((a, idx) => [a.id, idx]));
+  let bestSeries = null;
+  let bestScore = null;
+  for (const acctId of acctIds) {
+    const candidate = pick7dSeriesForAccount(acctId, pool);
+    if (!candidate) continue;
+    let userTok = 0;
+    let totalTok = 0;
+    let latestObs = 0;
+    for (const w of candidate.w || []) {
+      totalTok += w?.t || 0;
+      if (w?.o > latestObs) latestObs = w.o;
+      if (userId && userId !== 'all' && w?.m && Object.hasOwn(w.m, userId)) {
+        const entry = w.m[userId];
+        if (Array.isArray(entry)) userTok += entry[0] || 0;
+      }
+    }
+    const orderIdx = acctOrderMap.has(acctId) ? acctOrderMap.get(acctId) : 9999;
+    const score = [userTok, totalTok, latestObs, -orderIdx];
+    if (!bestScore || score[0] > bestScore[0]
+      || (score[0] === bestScore[0] && score[1] > bestScore[1])
+      || (score[0] === bestScore[0] && score[1] === bestScore[1] && score[2] > bestScore[2])
+      || (score[0] === bestScore[0] && score[1] === bestScore[1] && score[2] === bestScore[2] && score[3] > bestScore[3])) {
+      bestScore = score;
+      bestSeries = candidate;
+    }
+  }
+  return bestSeries;
+}
+
+function syncUsageQuotaOverlayControl() {
+  const wrap = $('chart-quota-wrap');
+  const select = $('chart-quota-overlay');
+  if (!wrap || !select) return;
+  const avail = getAvailable7dAccounts();
+  if (avail.length === 0) {
+    wrap.hidden = true;
+    return;
+  }
+  wrap.hidden = false;
+  const selectKey = `${state.lang}|${avail.map((a) => `${a.id}:${a.alias}`).join('\0')}`;
+  if (selectKey !== lastQuotaOverlaySelectKey) {
+    lastQuotaOverlaySelectKey = selectKey;
+    const opts = [`<option value="auto">${esc(t('Auto'))}</option>`];
+    for (const acct of avail) {
+      const label = /\(7d\)\s*$/i.test(acct.alias) ? acct.alias : `${acct.alias} (7d)`;
+      opts.push(`<option value="${esc(acct.id)}">${esc(label)}</option>`);
+    }
+    opts.push(`<option value="off">${esc(t('Off'))}</option>`);
+    select.innerHTML = opts.join('');
+  }
+  const validVal = state.chartQuotaOverlay === 'auto'
+    || state.chartQuotaOverlay === 'off'
+    || avail.some((a) => a.id === state.chartQuotaOverlay);
+  select.value = validVal ? state.chartQuotaOverlay : 'auto';
+  select.setAttribute('aria-label', t('Reset cycle bands'));
+}
+
+function resolveShareQuotaSeries() {
+  const all7d = getAll7dQuotaSeries();
+  if (!all7d.length) return null;
+  if (state.shareScope.startsWith('account:')) {
+    return pick7dSeriesForAccount(state.shareScope.slice(8), all7d);
+  }
+  if (state.shareScope.startsWith('group:')) {
+    const group = (state.data?.groups || []).find((g) => g.id === state.shareScope.slice(6));
+    if (group?.mode === 'accounts') {
+      return (group.accounts || []).length === 1 ? pick7dSeriesForAccount(group.accounts[0], all7d) : null;
+    }
+    return state.shareClient === 'codex' ? pickPrimary7dSeriesByProvider('codex', 'all', all7d) : null;
+  }
+  if ((state.shareScope === 'all' || state.shareScope === 'custom') && state.shareClient === 'codex') {
+    return pickPrimary7dSeriesByProvider('codex', 'all', all7d);
+  }
+  return null;
+}
+
+function resolveUsageQuotaSeries(visibleOrder = []) {
+  const all7d = getAll7dQuotaSeries();
+  if (!all7d.length || state.chartQuotaOverlay === 'off') return null;
+  if (state.chartQuotaOverlay && state.chartQuotaOverlay !== 'auto') {
+    const explicit = pick7dSeriesForAccount(state.chartQuotaOverlay, all7d);
+    if (explicit) return explicit;
+  }
+  if (state.user !== 'all' && state.chartGroup === 'account') {
+    const visibleAgy = (visibleOrder || []).filter((id) => id && id !== 'unattributed');
+    if (visibleAgy.length === 1) return pick7dSeriesForAccount(visibleAgy[0], all7d);
+    for (const acctId of visibleAgy) {
+      const matched = pick7dSeriesForAccount(acctId, all7d);
+      if (matched) return matched;
+    }
+    return null;
+  }
+  if (state.provider === 'codex') return pickPrimary7dSeriesByProvider('codex', state.user, all7d);
+  if (state.provider === 'antigravity') return pickPrimary7dSeriesByProvider('antigravity', state.user, all7d);
+  return null;
+}
+
+function buildQuotaCycleBands(series, dates, rows, visibleSet, metric, timeZone, newest, plot) {
+  if (!series || !Array.isArray(series.w) || series.w.length === 0 || !Array.isArray(dates) || dates.length === 0) return [];
+  const obsList = getSortedSeriesWindows(series).filter((w) => w && Number.isFinite(w.r) && w.r > 0);
+  if (obsList.length === 0) return [];
+
+  const tz = timeZone || 'Asia/Shanghai';
+  const chronDates = newest ? dates.slice().reverse() : dates.slice();
+  if (chronDates.length > 1 && chronDates[0] > chronDates[chronDates.length - 1]) chronDates.reverse();
+  const n = chronDates.length;
+
+  const dayStarts = new Array(n);
+  const dayEnds = new Array(n);
+  const dayMids = new Array(n);
+  for (let i = 0; i < n; i++) {
+    const ds = dayStartSecInTz(chronDates[i], tz);
+    const de = dayStartSecInTz(shift(chronDates[i], 1), tz);
+    dayStarts[i] = ds;
+    dayEnds[i] = de;
+    dayMids[i] = (ds + de) / 2;
+  }
+  const firstDayStartSec = dayStarts[0];
+  const lastDayEndSec = dayEnds[n - 1];
+
+  // Anchor-first backward greedy selection of strictly non-overlapping observed 7d windows
+  const OBS_JITTER_SEC = 3600;
+  const MAX_PROJ_SLOTS = 120;
+  const selectedObs = [];
+  for (let i = obsList.length - 1; i >= 0; i--) {
+    const obs = obsList[i];
+    const oReset = obs.r;
+    const oStart = Number.isFinite(obs.s) && obs.s > 0 && obs.s < oReset
+      ? obs.s
+      : oReset - QUOTA_7D_PERIOD_SEC;
+    if (selectedObs.length === 0) {
+      selectedObs.push({
+        startSec: oStart,
+        resetSec: oReset,
+        peakUsedTenths: Number.isFinite(obs.u) ? obs.u : null,
+        observed: true,
+        officialTokens: obs.t || 0,
+        officialCost: obs.c || 0,
+        officialMembers: obs.m || null,
+        src: obs.src || 'oauth'
+      });
+      continue;
+    }
+    const nextStart = selectedObs[selectedObs.length - 1].startSec;
+    if (oReset <= nextStart + OBS_JITTER_SEC) {
+      const clampedReset = Math.min(oReset, nextStart);
+      if (oStart < clampedReset) {
+        selectedObs.push({
+          startSec: oStart,
+          resetSec: clampedReset,
+          peakUsedTenths: Number.isFinite(obs.u) ? obs.u : null,
+          observed: true,
+          officialTokens: obs.t || 0,
+          officialCost: obs.c || 0,
+          officialMembers: obs.m || null,
+          src: obs.src || 'oauth'
+        });
+      }
+    }
+  }
+  selectedObs.reverse();
+
+  const rawBands = [];
+  const pushProjected = (slotStart, slotReset) => {
+    if (slotStart < slotReset && slotStart < lastDayEndSec && slotReset > firstDayStartSec) {
+      rawBands.push({
+        startSec: slotStart,
+        resetSec: slotReset,
+        peakUsedTenths: null,
+        observed: false,
+        officialTokens: 0,
+        officialCost: 0,
+        officialMembers: null,
+        src: 'projected'
+      });
+    }
+  };
+
+  // 1. Backward projected tail before oldest selected observed window
+  const oldestStart = selectedObs[0].startSec;
+  if (firstDayStartSec < oldestStart) {
+    const stepsBack = Math.min(MAX_PROJ_SLOTS, Math.ceil((oldestStart - firstDayStartSec) / QUOTA_7D_PERIOD_SEC));
+    for (let k = stepsBack; k >= 1; k--) {
+      const slotReset = oldestStart - (k - 1) * QUOTA_7D_PERIOD_SEC;
+      pushProjected(slotReset - QUOTA_7D_PERIOD_SEC, slotReset);
+    }
+  }
+
+  // 2. Selected observed backbone + projected slots strictly inside >=7d internal gaps
+  for (let i = 0; i < selectedObs.length; i++) {
+    if (i > 0) {
+      const gapStart = selectedObs[i - 1].resetSec;
+      const gapEnd = selectedObs[i].startSec;
+      const gapLen = gapEnd - gapStart;
+      if (gapLen >= QUOTA_7D_PERIOD_SEC) {
+        const gapSlots = Math.min(MAX_PROJ_SLOTS, Math.floor(gapLen / QUOTA_7D_PERIOD_SEC));
+        for (let k = gapSlots; k >= 1; k--) {
+          const slotReset = gapEnd - (k - 1) * QUOTA_7D_PERIOD_SEC;
+          const slotStart = slotReset - QUOTA_7D_PERIOD_SEC;
+          if (slotStart >= gapStart) pushProjected(slotStart, slotReset);
+        }
+      }
+    }
+    const b = selectedObs[i];
+    if (b.startSec < lastDayEndSec && b.resetSec > firstDayStartSec) {
+      rawBands.push(b);
+    }
+  }
+
+  // 3. Forward projected tail after newest selected observed window
+  const newestReset = selectedObs[selectedObs.length - 1].resetSec;
+  if (lastDayEndSec > newestReset) {
+    const stepsFwd = Math.min(MAX_PROJ_SLOTS, Math.ceil((lastDayEndSec - newestReset) / QUOTA_7D_PERIOD_SEC));
+    for (let k = 1; k <= stepsFwd; k++) {
+      const slotStart = newestReset + (k - 1) * QUOTA_7D_PERIOD_SEC;
+      pushProjected(slotStart, slotStart + QUOTA_7D_PERIOD_SEC);
+    }
+  }
+
+  const plotLeft = plot?.left ?? 50;
+  const plotWidth = Math.max(1, plot?.width ?? 1);
+  const plotRight = plotLeft + plotWidth;
+
+  const tsToXRaw = (tsSec) => {
+    if (n === 1) {
+      const span = Math.max(1, dayEnds[0] - dayStarts[0]);
+      const frac = (tsSec - dayStarts[0]) / span;
+      const u = newest ? (1 - frac) : frac;
+      return plotLeft + u * plotWidth;
+    }
+    let fracIdx;
+    if (tsSec <= dayMids[0]) {
+      fracIdx = (tsSec - dayMids[0]) / Math.max(1, dayEnds[0] - dayStarts[0]);
+    } else if (tsSec >= dayMids[n - 1]) {
+      fracIdx = (n - 1) + (tsSec - dayMids[n - 1]) / Math.max(1, dayEnds[n - 1] - dayStarts[n - 1]);
+    } else {
+      let lo = 0, hi = n - 2;
+      while (lo <= hi) {
+        const mid = (lo + hi) >> 1;
+        if (tsSec < dayMids[mid]) hi = mid - 1;
+        else if (tsSec > dayMids[mid + 1]) lo = mid + 1;
+        else { lo = mid; break; }
+      }
+      const j = Math.max(0, Math.min(n - 2, lo));
+      fracIdx = j + (tsSec - dayMids[j]) / Math.max(1, dayMids[j + 1] - dayMids[j]);
+    }
+    const u = newest ? ((n - 1) - fracIdx) / (n - 1) : fracIdx / (n - 1);
+    return plotLeft + u * plotWidth;
+  };
+
+  const rowEntries = (rows || []).map((row) => {
+    const ds = dayStartSecInTz(row.date, tz);
+    const de = dayStartSecInTz(shift(row.date, 1), tz);
+    return {
+      mid: (ds + de) / 2,
+      tokMap: row.tokensBySeries || row.tokens || (metric === 'tokens' ? row.values : null),
+      costMap: row.costBySeries || row.cost || (metric === 'cost' ? row.values : null),
+      valMap: metric === 'cost'
+        ? (row.costBySeries || row.cost || row.values)
+        : (row.tokensBySeries || row.tokens || row.values)
+    };
+  });
+
+  const nowSec = Math.floor(Date.now() / 1000);
+  const bands = [];
+  for (const b of rawBands) {
+    const x1Raw = tsToXRaw(b.startSec);
+    const x2Raw = tsToXRaw(b.resetSec);
+    const x1 = Math.max(plotLeft, Math.min(plotRight, x1Raw));
+    const x2 = Math.max(plotLeft, Math.min(plotRight, x2Raw));
+    const xStart = Math.min(x1, x2);
+    const xWidth = Math.abs(x2 - x1);
+
+    let totalValue = 0;
+    let totalTokens = 0;
+    let totalCost = 0;
+    let dayCount = 0;
+    const bySeries = Object.create(null);
+    for (const r of rowEntries) {
+      if (r.mid < b.startSec || r.mid >= b.resetSec) continue;
+      dayCount++;
+      if (!visibleSet || visibleSet.size === 0) continue;
+      for (const id of visibleSet) {
+        const v = r.valMap?.[id] || 0;
+        const tok = r.tokMap?.[id] || 0;
+        const cost = r.costMap?.[id] || 0;
+        if (v === 0 && tok === 0 && cost === 0) continue;
+        totalValue += v;
+        totalTokens += tok;
+        totalCost += cost;
+        let acc = bySeries[id];
+        if (!acc) {
+          acc = { value: 0, tokens: 0, cost: 0 };
+          bySeries[id] = acc;
+        }
+        acc.value += v;
+        acc.tokens += tok;
+        acc.cost += cost;
+      }
+    }
+
+    if (xWidth <= 0.5 && dayCount === 0) continue;
+
+    const peakPct = b.observed && b.peakUsedTenths !== null
+      ? Math.max(0, Math.min(100, b.peakUsedTenths / 10))
+      : null;
+
+    bands.push({
+      ...b,
+      cycleKey: String(b.resetSec),
+      x1,
+      x2,
+      xStart,
+      xWidth,
+      xResetRaw: x2Raw,
+      hasResetDivider: x2Raw > plotLeft + 2 && x2Raw < plotRight - 2,
+      value: totalValue,
+      tokens: totalTokens,
+      cost: totalCost,
+      dayCount,
+      bySeries,
+      rangeLabel: `${formatQuotaShortDate(b.startSec)}–${formatQuotaShortDate(b.resetSec)}`,
+      resetLabel: `${formatQuotaShortDate(b.resetSec)} ${formatQuotaClock(b.resetSec)}`,
+      resetFullLabel: formatQuotaIsoDateTime(b.resetSec),
+      isCurrent: b.startSec <= nowSec && nowSec < b.resetSec,
+      peakPct
+    });
+  }
+
+  return bands;
+}
+
+function estimateBandLabelWidth(text) {
+  let w = 0;
+  for (const ch of text) {
+    if (ch === ' ') w += 3.6;
+    else if (ch === '·') w += 4.6;
+    else if (ch === '%') w += 9.2;
+    else if (ch === '/' || ch === '–' || ch === '-') w += 5.6;
+    else w += 6.9;
+  }
+  return w;
+}
+
+function renderQuotaBandsSvg(bands, selectedKey, bandTop, bottom, plotLeft = 50, plotWidth = 600) {
+  if (!bands || bands.length === 0) return '';
+  const bandH = Math.max(1, bottom - bandTop);
+  const plotRight = plotLeft + Math.max(1, plotWidth);
+  const LABEL_CLEARANCE = 10;
+  let rects = '';
+  let dividers = '';
+  const seenDividers = new Set();
+  const labelCandidates = [];
+
+  for (let i = 0; i < bands.length; i++) {
+    const b = bands[i];
+    const isSel = Boolean(selectedKey && b.cycleKey === selectedKey);
+    const cls = `quota-band ${i % 2 === 0 ? 'is-even' : 'is-odd'}${b.isCurrent ? ' is-current' : ''}${isSel ? ' is-selected' : ''}`;
+    rects += `<rect class="${cls}" data-cycle-key="${esc(b.cycleKey)}" x="${b.xStart.toFixed(1)}" y="${bandTop}" width="${b.xWidth.toFixed(1)}" height="${bandH}"/>`;
+    if (b.hasResetDivider) {
+      const xKey = b.xResetRaw.toFixed(1);
+      if (!seenDividers.has(xKey)) {
+        seenDividers.add(xKey);
+        dividers += `<line class="quota-band-divider${b.isCurrent ? ' is-current' : ''}" x1="${xKey}" x2="${xKey}" y1="${bandTop}" y2="${bottom}"/>`;
+      }
+    }
+    if (b.xWidth >= 72) {
+      labelCandidates.push({ b, isSel });
+    }
+  }
+
+  labelCandidates.sort((a, b) => {
+    if (a.isSel !== b.isSel) return a.isSel ? -1 : 1;
+    if (a.b.isCurrent !== b.b.isCurrent) return a.b.isCurrent ? -1 : 1;
+    if (a.b.observed !== b.b.observed) return a.b.observed ? -1 : 1;
+    return b.b.xWidth - a.b.xWidth;
+  });
+
+  const placedLabels = [];
+  for (const { b, isSel } of labelCandidates) {
+    const options = b.peakPct !== null
+      ? [`${b.rangeLabel} · ${Math.round(b.peakPct)}%`, b.rangeLabel]
+      : [b.rangeLabel];
+    const cx = b.xStart + b.xWidth / 2;
+    for (const text of options) {
+      const estW = estimateBandLabelWidth(text);
+      if (estW + 6 > b.xWidth) continue;
+      const minX = cx - estW / 2;
+      const maxX = cx + estW / 2;
+      if (minX < plotLeft + 4 || maxX > plotRight - 4) continue;
+      const collides = placedLabels.some((p) => !(maxX + LABEL_CLEARANCE <= p.minX || minX >= p.maxX + LABEL_CLEARANCE));
+      if (collides) continue;
+      placedLabels.push({ b, isSel, cx, minX, maxX, text });
+      break;
+    }
+  }
+
+  placedLabels.sort((a, b) => a.cx - b.cx);
+  let labels = '';
+  for (const { b, isSel, cx, text } of placedLabels) {
+    const lblCls = `quota-band-label${b.isCurrent ? ' is-current' : ''}${isSel ? ' is-selected' : ''}`;
+    labels += `<text class="${lblCls}" data-cycle-label="${esc(b.cycleKey)}" x="${cx.toFixed(1)}" y="${bandTop + 12}" text-anchor="middle">${esc(text)}</text>`;
+  }
+
+  return `<g class="quota-bands-layer">${rects}${dividers}${labels}</g>`;
+}
+
+function buildCycleDetailHtml(band, kind, metric, seriesLabelFn, seriesColorFn) {
+  if (!band) return '';
+  const isCost = metric === 'cost';
+  const dataAttr = kind === 'share' ? 'data-share-cycle' : 'data-usage-cycle';
+  const resetPart = `(${t('Reset at')} ${band.resetLabel})`;
+  const srcPart = band.peakPct !== null
+    ? `<span class="quota-cycle-detail-badge quota-tone-${quotaTone(band.peakPct)}">${esc(t('Official'))} ${Math.round(band.peakPct)}%</span>`
+    : `<span class="quota-cycle-detail-muted">${esc(t('Projected'))}</span>`;
+  const totalLead = state.lang === 'zh' ? '共' : t('Total');
+  const totalPrimary = isCost ? money(band.cost) : compact(band.tokens);
+  const totalSecondary = isCost ? compact(band.tokens) : money(band.cost);
+  const entries = Object.entries(band.bySeries || {})
+    .filter(([, vals]) => (isCost ? vals.cost : vals.tokens) > 0)
+    .sort((a, b) => ((isCost ? b[1].cost : b[1].tokens) - (isCost ? a[1].cost : a[1].tokens)) || (b[1].tokens - a[1].tokens));
+  const denom = isCost ? band.cost : band.tokens;
+  const shown = entries.slice(0, 5);
+  const extra = entries.length - shown.length;
+  const breakdownHtml = shown.map(([id, vals]) => {
+    const val = isCost ? vals.cost : vals.tokens;
+    const pct = denom > 0 ? Math.round(val / denom * 100) : 0;
+    return `<span class="quota-cycle-detail-member"><i class="color-dot" style="background:${seriesColorFn(id)}"></i><span>${esc(seriesLabelFn(id))}</span><b>${pct}%</b></span>`;
+  }).join('') + (extra > 0 ? `<span class="quota-cycle-detail-muted">+${extra}</span>` : '');
+  return `<div class="quota-cycle-detail-main">`
+    + `<strong class="quota-cycle-detail-range">${esc(band.rangeLabel)}</strong>`
+    + `<span class="quota-cycle-detail-muted">${esc(resetPart)}</span>`
+    + `<span class="quota-cycle-detail-sep">·</span>${srcPart}`
+    + `<span class="quota-cycle-detail-sep">·</span>`
+    + `<span class="quota-cycle-detail-total">${esc(totalLead)} <b>${esc(totalPrimary)}</b> <span class="quota-cycle-detail-muted">(${esc(totalSecondary)})</span></span>`
+    + (breakdownHtml ? `<span class="quota-cycle-detail-sep">·</span><span class="quota-cycle-detail-members">${breakdownHtml}</span>` : '')
+    + `</div>`
+    + `<button type="button" class="quota-cycle-clear" ${dataAttr}="" aria-label="${esc(t('Clear selection'))}" title="${esc(t('Clear selection'))}">×</button>`;
+}
+
+function renderQuotaCyclesStrip({ containerEl, kind, series, bands, selectedKey, metric, newest, seriesLabelFn, seriesColorFn }) {
+  if (!containerEl) return;
+  if (!series || !bands || bands.length === 0) {
+    containerEl.hidden = true;
+    containerEl.innerHTML = '';
+    return;
+  }
+  const MAX_CHIPS = 10;
+  const truncated = bands.length > MAX_CHIPS;
+  const shown = truncated ? bands.slice(-MAX_CHIPS) : bands.slice();
+  if (newest) shown.reverse();
+  const meta = quotaAccountMeta(series.a, series);
+  const dataAttr = kind === 'share' ? 'data-share-cycle' : 'data-usage-cycle';
+  const isCost = metric === 'cost';
+
+  const chipsHtml = shown.map((b) => {
+    const isSel = Boolean(selectedKey && b.cycleKey === selectedKey);
+    const valText = isCost ? money(b.cost) : compact(b.tokens);
+    const statusText = b.observed && b.peakPct !== null
+      ? `${t('Official')} ${b.peakPct.toFixed(1)}%`
+      : t('Projected');
+    const tip = `${t('Reset at')}: ${b.resetFullLabel} · ${statusText} · ${compact(b.tokens)} Tokens (${money(b.cost)})`;
+    return `<button type="button" class="quota-cycle-chip${b.isCurrent ? ' is-current' : ''}${isSel ? ' is-selected' : ''}${b.observed ? ' is-observed' : ' is-projected'}" ${dataAttr}="${esc(b.cycleKey)}" aria-pressed="${isSel}" title="${esc(tip)}">`
+      + (b.isCurrent ? '<i class="quota-cycle-dot" aria-hidden="true"></i>' : '')
+      + `<span class="quota-cycle-range">${esc(b.rangeLabel)}</span>`
+      + (b.isCurrent ? `<span class="quota-cycle-tag">${esc(t('Current'))}</span>` : '')
+      + (b.peakPct !== null ? `<span class="quota-cycle-pct quota-tone-${quotaTone(b.peakPct)}">${Math.round(b.peakPct)}%</span>` : '')
+      + `<span class="quota-cycle-val">${esc(valText)}</span>`
+      + `</button>`;
+  }).join('');
+
+  const countHint = truncated
+    ? (state.lang === 'zh' ? `${t('Latest')} ${shown.length}/${bands.length} ${t('cycles')}` : `${t('Latest')} ${shown.length} / ${bands.length}`)
+    : '';
+  const selBand = selectedKey ? bands.find((b) => b.cycleKey === selectedKey) || null : null;
+  const detailHtml = selBand ? buildCycleDetailHtml(selBand, kind, metric, seriesLabelFn, seriesColorFn) : '';
+
+  containerEl.hidden = false;
+  containerEl.innerHTML = `<div class="quota-cycles-head">`
+    + `<span class="quota-cycles-label">${esc(t('Reset cycles'))} · ${esc(meta.alias)} (7d)</span>`
+    + (countHint ? `<span class="quota-cycles-count">${esc(countHint)}</span>` : '')
+    + `</div>`
+    + `<div class="quota-cycles-strip" role="group" aria-label="${esc(t('Reset cycles'))}">${chipsHtml}</div>`
+    + `<div class="quota-cycle-detail" id="${kind}-quota-cycle-detail"${selBand ? '' : ' hidden=""'}>${detailHtml}</div>`;
+
+  const stripKey = `${kind}|${series.a}|${bands.length}|${bands[bands.length - 1]?.cycleKey || ''}|${newest ? 1 : 0}`;
+  const prevKey = kind === 'share' ? lastShareCycleStripKey : lastUsageCycleStripKey;
+  if (stripKey !== prevKey) {
+    if (kind === 'share') lastShareCycleStripKey = stripKey;
+    else lastUsageCycleStripKey = stripKey;
+    const stripEl = containerEl.querySelector('.quota-cycles-strip');
+    if (stripEl && !newest) {
+      requestAnimationFrame(() => {
+        if (stripEl.scrollWidth > stripEl.clientWidth + 1) stripEl.scrollLeft = stripEl.scrollWidth;
+      });
+    }
+  }
+}
+
+function toggleQuotaCycleSelection(kind, cycleKey) {
+  const isShare = kind === 'share';
+  const prevKey = isShare ? state.shareSelectedCycleKey : state.usageSelectedCycleKey;
+  const nextKey = (!cycleKey || prevKey === cycleKey) ? '' : cycleKey;
+  if (isShare) state.shareSelectedCycleKey = nextKey;
+  else state.usageSelectedCycleKey = nextKey;
+
+  const svgEl = $(isShare ? 'share-daily-chart' : 'usage-chart');
+  if (svgEl) {
+    svgEl.querySelectorAll('.quota-band[data-cycle-key]').forEach((el) => {
+      el.classList.toggle('is-selected', Boolean(nextKey && el.dataset.cycleKey === nextKey));
+    });
+    svgEl.querySelectorAll('.quota-band-label[data-cycle-label]').forEach((el) => {
+      el.classList.toggle('is-selected', Boolean(nextKey && el.dataset.cycleLabel === nextKey));
+    });
+  }
+
+  const containerEl = $(isShare ? 'share-quota-cycles' : 'usage-quota-cycles');
+  const attrName = isShare ? 'shareCycle' : 'usageCycle';
+  const attrSel = isShare ? 'button[data-share-cycle]' : 'button[data-usage-cycle]';
+  if (containerEl) {
+    containerEl.querySelectorAll(attrSel).forEach((btn) => {
+      if (!btn.dataset[attrName]) return;
+      const active = Boolean(nextKey && btn.dataset[attrName] === nextKey);
+      btn.classList.toggle('is-selected', active);
+      btn.setAttribute('aria-pressed', active);
+    });
+  }
+
+  const detailEl = $(`${kind}-quota-cycle-detail`);
+  if (detailEl) {
+    const bands = isShare ? state.shareActiveBands : state.usageActiveBands;
+    const selBand = nextKey ? bands.find((b) => b.cycleKey === nextKey) || null : null;
+    if (selBand) {
+      const metric = isShare ? state.shareMetric : state.metric;
+      const labelFn = isShare ? ((id) => userById.get(id)?.name || id) : chartLabel;
+      const colorFn = isShare ? userColor : chartColor;
+      detailEl.innerHTML = buildCycleDetailHtml(selBand, kind, metric, labelFn, colorFn);
+      detailEl.hidden = false;
+    } else {
+      detailEl.hidden = true;
+      detailEl.innerHTML = '';
+    }
+  }
+}
+
+function findBandForDate(bands, dateStr) {
+  if (!bands || bands.length === 0 || !dateStr) return null;
+  const tz = timezone();
+  const s = dayStartSecInTz(dateStr, tz);
+  const e = dayStartSecInTz(shift(dateStr, 1), tz);
+  const mid = (s + e) / 2;
+  for (const b of bands) {
+    if (b.startSec <= mid && mid < b.resetSec) return b;
+  }
+  return null;
+}
+
+function tooltipCycleRowHtml(bands, dateStr) {
+  const b = findBandForDate(bands, dateStr);
+  if (!b) return '';
+  const pctPart = b.peakPct !== null ? ` (${Math.round(b.peakPct)}%)` : '';
+  return `<div class="chart-tooltip-cycle"><span>${esc(t('Reset cycle'))} ${esc(b.rangeLabel)}${esc(pctPart)}</span></div>`;
 }
 
 function formatQuotaDurationMin(mins) {
@@ -3787,6 +4613,7 @@ function renderQuotaView({ persist = false, snapIndicators = false } = {}) {
   if (!sel || !sel.activeWindow) {
     for (const id of sections) if ($(id)) $(id).hidden = true;
     if ($('quota-members-wrap')) $('quota-members-wrap').hidden = true;
+    if ($('quota-open-trend')) $('quota-open-trend').hidden = true;
     if (emptyEl) emptyEl.hidden = false;
     hideQuotaChartTooltip();
     return;
@@ -3799,6 +4626,14 @@ function renderQuotaView({ persist = false, snapIndicators = false } = {}) {
 
   const nowSec = Math.floor(Date.now() / 1000);
   const { availableProviders, effectiveProvider, providerSeries, acctOrder, acctKinds, poolSeries, activeSeries, windows, activeWindow } = sel;
+
+  const openTrendBtn = $('quota-open-trend');
+  if (openTrendBtn) {
+    const has7dForAcct = Boolean(activeSeries && pick7dSeriesForAccount(activeSeries.a));
+    openTrendBtn.hidden = !has7dForAcct;
+    openTrendBtn.dataset.trendAccount = has7dForAcct ? activeSeries.a : '';
+    openTrendBtn.dataset.trendProvider = has7dForAcct ? (activeSeries.pr || '') : '';
+  }
 
   // 1. Provider segmented toggle (hide unavailable providers gracefully)
   const provContainer = $('quota-provider-tabs');
@@ -4129,6 +4964,12 @@ function validateStateForData() {
       contextChanged = true;
     }
   }
+  if (state.chartQuotaOverlay !== 'auto' && state.chartQuotaOverlay !== 'off') {
+    const avail7d = getAvailable7dAccounts();
+    if (avail7d.length > 0 && !avail7d.some((a) => a.id === state.chartQuotaOverlay)) {
+      state.chartQuotaOverlay = 'auto';
+    }
+  }
   if (contextChanged) restoreHiddenSeriesForContext();
 
   for (const uid of [...state.shareHiddenUsers]) {
@@ -4205,8 +5046,59 @@ async function refresh() {
 
 document.addEventListener('click', (event) => {
   if (suppressHeat3dClick && event.target.closest('#heat-3d')) return;
-  const target = event.target.closest('[data-user],[data-tab],[data-period],[data-view],[data-metric],[data-share-metric],[data-share-curve],[data-share-scope],[data-share-series],[data-quota-provider],[data-quota-kind],[data-quota-pool],[data-quota-account],[data-quota-window],[data-day],[data-sort],[data-series],[data-share-user],#share-open-quota,#share-select-all,#share-deselect-all,#share-legend-hide-all,#share-legend-reset,#legend-more,#legend-hide-all,#legend-reset');
+  const target = event.target.closest('[data-user],[data-tab],[data-period],[data-view],[data-metric],[data-share-metric],[data-share-curve],[data-share-scope],[data-share-series],[data-share-cycle],[data-usage-cycle],[data-quota-provider],[data-quota-kind],[data-quota-pool],[data-quota-account],[data-quota-window],[data-day],[data-sort],[data-series],[data-share-user],#share-open-quota,#quota-open-trend,#share-select-all,#share-deselect-all,#share-legend-hide-all,#share-legend-reset,#legend-more,#legend-hide-all,#legend-reset');
   if (!target || target.disabled || !state.data) return;
+  if (target.dataset.shareCycle !== undefined) {
+    toggleQuotaCycleSelection('share', target.dataset.shareCycle);
+    return;
+  }
+  if (target.dataset.usageCycle !== undefined) {
+    toggleQuotaCycleSelection('usage', target.dataset.usageCycle);
+    return;
+  }
+  if (target.id === 'quota-open-trend') {
+    const acctId = target.dataset.trendAccount;
+    const prov = target.dataset.trendProvider;
+    if (!acctId) return;
+    hideQuotaChartTooltip();
+    const jumpToShare = state.user === 'all' && prov === 'antigravity' && accountById.has(acctId);
+    if (jumpToShare) {
+      state.shareScope = 'account:' + acctId;
+      state.shareShowCycles = true;
+      state.shareSelectedCycleKey = '';
+      const activeWin = latestQuotaSelection?.activeWindow;
+      if (activeWin?.s) {
+        const winMonth = formatQuotaIsoDateTime(activeWin.s).slice(0, 7);
+        if (availableShareMonths().includes(winMonth)) state.shareMonth = winMonth;
+      }
+      state.tab = 'share';
+      dirtyViews.share = true;
+      savePrefs();
+      syncUrl();
+      renderProfile({ syncNav: false, skipStats: true });
+      renderDevices();
+      renderControls();
+      flushActiveTab();
+      return;
+    }
+    state.chartQuotaOverlay = acctId;
+    state.usageSelectedCycleKey = '';
+    if (state.provider !== 'all' && state.provider !== prov) {
+      const clients = periodSummary('lifetime').clients || {};
+      state.provider = prov && Object.hasOwn(clients, prov) ? prov : 'all';
+      restoreHiddenSeriesForContext();
+    }
+    state.tab = 'usage';
+    dirtyViews.usage = true;
+    dirtyUsage.chart = true;
+    savePrefs();
+    syncUrl();
+    renderProfile({ syncNav: false });
+    renderDevices();
+    renderControls();
+    flushActiveTab();
+    return;
+  }
   if (target.id === 'share-open-quota') {
     const acctId = target.dataset.openQuotaAccount;
     if (!acctId) return;
@@ -4269,6 +5161,7 @@ document.addEventListener('click', (event) => {
     const nextScope = target.dataset.shareScope;
     if (state.shareScope === nextScope) return;
     state.shareScope = nextScope;
+    state.shareSelectedCycleKey = '';
     syncClientForGroup(state.shareScope);
     savePrefs();
     renderMonthlyShare();
@@ -4475,6 +5368,7 @@ document.addEventListener('click', (event) => {
     if (state.user !== 'all' && state.tab === 'share') state.tab = 'usage';
     if (state.tab === 'quota' && !hasQuotaForUser(state.user)) state.tab = 'usage';
     state.quotaWindowKey = '';
+    state.usageSelectedCycleKey = '';
     state.device = 'all';
     state.provider = 'all';
     state.showAllLegend = false;
@@ -4656,6 +5550,12 @@ $('chart-provider').addEventListener('change', (event) => {
   savePrefs();
   renderChart();
 });
+$('chart-quota-overlay').addEventListener('change', (event) => {
+  state.chartQuotaOverlay = event.target.value;
+  state.usageSelectedCycleKey = '';
+  savePrefs();
+  renderChart({ animate: false });
+});
 $('newest-first').addEventListener('change', (event) => { state.newest = event.target.checked; savePrefs(); renderChart(); });
 $('usage-chart').addEventListener('pointerenter', (event) => { if (event.pointerType !== 'touch') measureChartRect(); });
 $('usage-chart').addEventListener('pointermove', (event) => {
@@ -4774,12 +5674,19 @@ let shareResetTimer = 0;
 $('share').addEventListener('click', async () => { try { await copyTextSafe(location.href); clearTimeout(shareResetTimer); $('share').innerHTML = ICON_CHECK + '<span data-i18n="Copied">' + esc(t('Copied')) + '</span>'; shareResetTimer = setTimeout(() => { $('share').innerHTML = ICON_SHARE + '<span data-i18n="Share">' + esc(t('Share')) + '</span>'; }, 1500); } catch { $('notice').textContent = t('Page URL') + ': ' + location.href; $('notice').hidden = false; } });
 $('share-scope').addEventListener('change', (event) => {
   state.shareScope = event.target.value;
+  state.shareSelectedCycleKey = '';
   syncClientForGroup(state.shareScope);
   savePrefs();
   renderMonthlyShare();
 });
-$('share-month').addEventListener('change', (event) => { state.shareMonth = event.target.value; savePrefs(); renderMonthlyShare(); });
-$('share-client').addEventListener('change', (event) => { state.shareClient = event.target.value; savePrefs(); renderMonthlyShare(); });
+$('share-month').addEventListener('change', (event) => { state.shareMonth = event.target.value; state.shareSelectedCycleKey = ''; savePrefs(); renderMonthlyShare(); });
+$('share-client').addEventListener('change', (event) => { state.shareClient = event.target.value; state.shareSelectedCycleKey = ''; savePrefs(); renderMonthlyShare(); });
+$('share-show-cycles').addEventListener('change', (event) => {
+  state.shareShowCycles = event.target.checked;
+  if (!state.shareShowCycles) state.shareSelectedCycleKey = '';
+  savePrefs();
+  renderShareChart({ animate: false });
+});
 let shareCopyTimer = 0;
 $('share-copy').addEventListener('click', async () => {
   if (!latestMonthlyShare) return;

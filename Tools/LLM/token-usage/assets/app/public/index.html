@@ -210,6 +210,13 @@
                 <span data-i18n="Provider">Provider</span>
                 <select aria-label="Usage provider" id="chart-provider"><option data-i18n="All" value="all">All</option></select>
               </label>
+              <label class="quota-overlay-label" hidden="" id="chart-quota-wrap">
+                <span data-i18n="Reset cycles">Reset cycles</span>
+                <select aria-label="Reset cycle bands" id="chart-quota-overlay">
+                  <option data-i18n="Auto" value="auto">Auto</option>
+                  <option data-i18n="Off" value="off">Off</option>
+                </select>
+              </label>
               <label class="newest-first">
                 <input id="newest-first" type="checkbox"/>
                 <span data-i18n="Newest first">Newest first</span>
@@ -221,6 +228,7 @@
               <div class="chart-empty" data-i18n="Waiting for device usage" hidden="" id="chart-empty">Waiting for device usage</div>
             </div>
             <div class="chart-dates"><span id="chart-start"></span><span id="chart-end"></span></div>
+            <div class="quota-cycles-wrap usage-quota-cycles-wrap" hidden="" id="usage-quota-cycles"></div>
             <div class="chart-legend" id="chart-legend"></div>
           </section>
 
@@ -342,6 +350,10 @@
               <span class="share-submeta" id="share-trend-meta"></span>
             </div>
             <div class="share-trend-controls">
+              <label class="cycles-toggle" hidden="" id="share-show-cycles-wrap">
+                <input checked="" id="share-show-cycles" type="checkbox"/>
+                <span data-i18n="Reset cycles">Reset cycles</span>
+              </label>
               <div aria-label="Share metric" class="segmented tiny" role="group">
                 <button class="active" data-i18n="Tokens" data-share-metric="tokens" type="button">Tokens</button>
                 <button data-i18n="Cost" data-share-metric="cost" type="button">Cost</button>
@@ -362,6 +374,7 @@
             <span id="share-chart-mid"></span>
             <span id="share-chart-end"></span>
           </div>
+          <div class="quota-cycles-wrap share-quota-cycles-wrap" hidden="" id="share-quota-cycles"></div>
           <div class="chart-legend share-chart-legend" id="share-chart-legend"></div>
         </div>
       </div>
@@ -410,6 +423,7 @@
             <button data-quota-kind="7d" type="button">7d</button>
           </div>
           <div aria-label="Quota pool" class="quota-pool-pills" hidden="" id="quota-pool-pills" role="group"></div>
+          <button class="secondary-button share-quota-link" hidden="" id="quota-open-trend" type="button"><span data-i18n="View bands on chart →">View bands on chart →</span></button>
         </div>
       </div>
 
