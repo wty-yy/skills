@@ -456,6 +456,29 @@ h1 {
   color: var(--border-strong);
 }
 
+.profile-quota-row {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin-top: -8px;
+  padding: 0 20px 14px 84px;
+  min-width: 0;
+}
+
+.profile-quota-label {
+  font-size: 11px;
+  font-weight: 600;
+  color: var(--text-secondary);
+  white-space: nowrap;
+  margin-right: 2px;
+}
+
+.profile-quota-row .quota-live-pill {
+  height: 22px;
+  padding: 0 9px;
+}
+
 /* 3-tier action ladder */
 .profile-actions {
   display: flex;
@@ -1524,7 +1547,49 @@ h1 {
   line-height: 1;
   font-variant-numeric: tabular-nums;
   white-space: nowrap;
+  overflow: hidden;
   cursor: default;
+}
+
+.quota-live-pill.is-clickable {
+  cursor: pointer;
+  transition: background-color var(--transition-fast), border-color var(--transition-fast), color var(--transition-fast), transform var(--transition-fast), filter var(--transition-fast);
+}
+
+.quota-live-pill.is-clickable:hover {
+  border-color: var(--border-strong);
+  filter: brightness(1.08);
+}
+
+[data-theme="light"] .quota-live-pill.is-clickable:hover {
+  filter: brightness(0.96);
+}
+
+.quota-live-pill.is-clickable.tone-ok:hover {
+  border-color: var(--success);
+}
+
+.quota-live-pill.is-clickable.tone-warn:hover {
+  border-color: var(--warning);
+}
+
+.quota-live-pill.is-clickable.tone-danger:hover {
+  border-color: var(--danger);
+}
+
+.quota-live-pill.is-clickable:active {
+  transform: scale(0.98);
+}
+
+.quota-live-pill.is-clickable.is-active {
+  border-color: var(--accent);
+  box-shadow: inset 0 0 0 1px var(--accent-border);
+}
+
+.quota-live-pill-acct {
+  color: var(--text-primary);
+  font-weight: 600;
+  flex-shrink: 0;
 }
 
 .quota-live-pill.tone-ok {
@@ -1582,6 +1647,7 @@ h1 {
   color: var(--text-secondary);
   overflow: hidden;
   text-overflow: ellipsis;
+  min-width: 0;
 }
 
 .quota-tone-ok {
@@ -3283,6 +3349,15 @@ footer > div {
     margin-left: 0;
     justify-content: flex-end;
     gap: 6px;
+  }
+
+  .profile-quota-row {
+    margin-top: -2px;
+    padding: 0 16px 12px;
+  }
+
+  .profile-quota-row .quota-live-pill {
+    padding: 0 8px;
   }
 
   .profile-stats.is-share-mode {

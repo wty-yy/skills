@@ -181,7 +181,9 @@ const ZH = {
   "Latest": "近",
   "cycles": "个周期",
   "Clear selection": "取消选中",
-  "Reset at": "重置"
+  "Reset at": "重置",
+  "Click to view Monthly Share": "点击查看月度占比与重置周期",
+  "Click to overlay 7d reset cycles on Usage chart": "点击在用量趋势图叠加 7d 重置区间"
 };
 const t = (value) => state.lang === 'zh' ? ZH[value] || value : value;
 
@@ -278,6 +280,8 @@ let lastDeviceSelectKey = '';
 let lastHeatYearKey = '';
 let lastUsageCycleStripKey = '';
 let lastShareCycleStripKey = '';
+let lastProfileQuotaHtml = '';
+let lastProfileQuotaVisible = false;
 const dirtyViews = { usage: true, models: true, share: true };
 const dirtyUsage = { heat: true, day: true, chart: true, details: true };
 
@@ -1282,6 +1286,7 @@ function renderProfile({ syncNav = true, skipStats = false } = {}) {
   animateNumber('summary-days', activeDays1y, (v) => String(Math.round(v)), { key: 'days' });
   animateNumber('summary-devices', devices.length, (v) => String(Math.round(v)), { key: 'devices' });
   document.title = (people ? 'Overview' : selected[0].name) + ' · Token Usage';
+  renderProfileQuotaRow();
   return { sameUsers };
 }
 
@@ -1315,6 +1320,7 @@ function applyShareProfile(report) {
   animateNumber('summary-days', report.activeDays, (v) => String(Math.round(v)), { key: 'days' });
   animateNumber('summary-devices', report.deviceCount, (v) => String(Math.round(v)), { key: 'devices' });
   document.title = `${report.scopeLabel} · ${report.month} · Token Usage`;
+  renderProfileQuotaRow();
 }
 
 function heatDays() {
@@ -3082,6 +3088,32 @@ function formatQuotaIsoDateTime(sec) {
   return getQuotaFormatter('isoDt').format(new Date(sec * 1000)).replace(/\b24:/, '00:');
 }
 
+function formatResetCountdown(remainingSec) {
+  const sec = Math.max(0, Math.floor(Number(remainingSec) || 0));
+  if (sec < 60) return '<1m';
+  const totalMin = Math.floor(sec / 60);
+  if (totalMin < 60) return `${totalMin}m`;
+  if (totalMin < 1440) {
+    const h = Math.floor(totalMin / 60);
+    const m = totalMin % 60;
+    if (m === 0) return `${h}h`;
+    return state.lang === 'zh' ? `${h}h${m}m` : `${h}h ${m}m`;
+  }
+  const d = Math.floor(totalMin / 1440);
+  const h = Math.floor((totalMin % 1440) / 60);
+  if (h === 0) return state.lang === 'zh' ? `${d}天` : `${d}d`;
+  return state.lang === 'zh' ? `${d}天${h}h` : `${d}d ${h}h`;
+}
+
+function formatCompactQuotaAlias(alias) {
+  const raw = String(alias || '').trim();
+  if (!raw) return '';
+  return raw
+    .replace(/^共享账号\s+/u, '')
+    .replace(/^Shared account\s+/i, '')
+    .replace(/^(Codex)\s+账号\s+/iu, '$1 ');
+}
+
 const QUOTA_7D_PERIOD_SEC = 7 * 86400;
 
 function getTzPartsFormatter(timeZone) {
@@ -3679,13 +3711,15 @@ function liveAccountQuotaBadges(accountId, nowSec = Math.floor(Date.now() / 1000
     const meta = quotaAccountMeta(accountId, series);
     const poolLabel = series.lb || series.pl || '';
     const plan = series.plan || meta.plan || '';
-    const resetStr = kind === '7d'
-      ? `${formatQuotaShortDate(win.r)} ${formatQuotaClock(win.r)}`
-      : formatQuotaClock(win.r);
+    const remainingSec = Math.max(0, win.r - nowSec);
+    const countdownStr = formatResetCountdown(remainingSec);
+    const resetStr = remainingSec < 86400
+      ? formatQuotaClock(win.r)
+      : `${formatQuotaShortDate(win.r)} ${formatQuotaClock(win.r)}`;
     const valPart = `${kind} ${pct.toFixed(1)}%`;
     const resetPart = state.lang === 'zh'
-      ? `· ${resetStr}重置`
-      : `· resets ${resetStr}`;
+      ? `· ${countdownStr}后重置 (${resetStr})`
+      : `· resets in ${countdownStr} (${resetStr})`;
     const tipParts = [];
     if (poolLabel) tipParts.push(poolLabel);
     if (plan) tipParts.push(plan);
@@ -3701,6 +3735,8 @@ function liveAccountQuotaBadges(accountId, nowSec = Math.floor(Date.now() / 1000
       poolLabel,
       plan,
       resetSec: win.r,
+      remainingSec,
+      countdownStr,
       resetStr,
       valPart,
       resetPart,
@@ -3711,16 +3747,228 @@ function liveAccountQuotaBadges(accountId, nowSec = Math.floor(Date.now() / 1000
   return badges;
 }
 
-function renderLiveQuotaBadgesHtml(accountId) {
-  const badges = liveAccountQuotaBadges(accountId);
+function renderLiveQuotaPillsHtml(badges) {
+  return badges.map((b) => `<span class="quota-live-pill tone-${b.tone}" data-quota-live-kind="${b.kind}" title="${esc(b.title)}">`
+    + `<i class="quota-live-pill-dot" aria-hidden="true"></i>`
+    + `<strong class="quota-live-pill-val">${esc(b.valPart)}</strong> `
+    + `<span class="quota-live-pill-reset">${esc(b.resetPart)}</span>`
+    + `</span>`).join('');
+}
+
+function renderLiveQuotaBadgesHtml(accountId, nowSec = Math.floor(Date.now() / 1000)) {
+  const badges = liveAccountQuotaBadges(accountId, nowSec);
   if (badges.length === 0) return '';
-  return `<div class="quota-live-badges" aria-label="${esc(t('Live quota'))}">`
-    + badges.map((b) => `<span class="quota-live-pill tone-${b.tone}" data-quota-live-kind="${b.kind}" title="${esc(b.title)}">`
-      + `<i class="quota-live-pill-dot" aria-hidden="true"></i>`
-      + `<strong class="quota-live-pill-val">${esc(b.valPart)}</strong> `
-      + `<span class="quota-live-pill-reset">${esc(b.resetPart)}</span>`
-      + `</span>`).join('')
+  return `<div class="quota-live-badges" data-quota-live-account="${esc(accountId)}" aria-label="${esc(t('Live quota'))}">`
+    + renderLiveQuotaPillsHtml(badges)
     + `</div>`;
+}
+
+function getOrderedQuotaAccountIds() {
+  const qw = state.data?.quotaWindows;
+  if (!qw) return [];
+  const order = [];
+  const seen = new Set();
+  for (const a of qw.accounts || []) {
+    if (a?.id && !seen.has(a.id)) {
+      seen.add(a.id);
+      order.push(a.id);
+    }
+  }
+  for (const s of qw.series || []) {
+    if (s?.a && !seen.has(s.a)) {
+      seen.add(s.a);
+      order.push(s.a);
+    }
+  }
+  return order;
+}
+
+function pickLiveQuotaAccountByProvider(provider, userFilterSet = null, nowSec = Math.floor(Date.now() / 1000)) {
+  const qw = state.data?.quotaWindows;
+  if (!qw || !Array.isArray(qw.series) || qw.series.length === 0) return '';
+  const ordered = getOrderedQuotaAccountIds();
+  let bestId = '';
+  let bestScore = null;
+  for (let idx = 0; idx < ordered.length; idx++) {
+    const acctId = ordered[idx];
+    const meta = quotaAccountMeta(acctId);
+    if (meta.provider !== provider) continue;
+    const badges = liveAccountQuotaBadges(acctId, nowSec);
+    if (badges.length === 0) continue;
+    const acctSeries = qw.series.filter((s) => s && s.a === acctId && Array.isArray(s.w));
+    let memberTok = 0;
+    let totalTok = 0;
+    let latestLiveObs = 0;
+    for (const s of acctSeries) {
+      for (const w of s.w) {
+        totalTok += w?.t || 0;
+        if (Number.isFinite(w?.s) && Number.isFinite(w?.r) && w.s <= nowSec && nowSec < w.r) {
+          if ((w.o || 0) > latestLiveObs) latestLiveObs = w.o || 0;
+        }
+        if (userFilterSet && userFilterSet.size > 0 && w?.m) {
+          for (const uid of userFilterSet) {
+            const entry = Object.hasOwn(w.m, uid) ? w.m[uid] : null;
+            if (Array.isArray(entry)) memberTok += entry[0] || 0;
+          }
+        }
+      }
+    }
+    const has7d = badges.some((b) => b.kind === '7d') ? 1 : 0;
+    const score = [memberTok > 0 ? 1 : 0, has7d, latestLiveObs, totalTok, -idx];
+    if (!bestScore || score.some((v, i) => v !== bestScore[i] && v > bestScore[i] && score.slice(0, i).every((x, j) => x === bestScore[j]))) {
+      bestScore = score;
+      bestId = acctId;
+    }
+  }
+  return bestId;
+}
+
+function getProfileLiveQuotaEntries(userId = state.user, nowSec = Math.floor(Date.now() / 1000)) {
+  const ordered = getOrderedQuotaAccountIds();
+  if (ordered.length === 0) return [];
+  let allowedIds = null;
+  if (userId && userId !== 'all') {
+    allowedIds = new Set();
+    for (const s of getQuotaSeriesForUser(userId)) {
+      if (s?.a) allowedIds.add(s.a);
+    }
+    const userAcctDaily = state.data?.history?.[userId]?.accounts?.daily;
+    if (userAcctDaily && typeof userAcctDaily === 'object') {
+      for (const acctId of Object.keys(userAcctDaily)) {
+        if (acctId && acctId !== 'unattributed') allowedIds.add(acctId);
+      }
+    }
+    if (allowedIds.size === 0) return [];
+  }
+  const entries = [];
+  for (const acctId of ordered) {
+    if (allowedIds && !allowedIds.has(acctId)) continue;
+    const badges = liveAccountQuotaBadges(acctId, nowSec);
+    if (badges.length === 0) continue;
+    entries.push({ accountId: acctId, meta: quotaAccountMeta(acctId), badges });
+  }
+  return entries;
+}
+
+function buildCompactQuotaChipTooltip(meta, badges, isAgyShare) {
+  const lines = [];
+  const plan = meta.plan || badges.find((b) => b.plan)?.plan || '';
+  lines.push(plan ? `${meta.alias} · ${plan}` : meta.alias);
+  for (const b of badges) {
+    const dt = formatQuotaIsoDateTime(b.resetSec);
+    if (state.lang === 'zh') {
+      lines.push(`${b.kind} ${t('Used')} ${b.pct.toFixed(1)}% / ${t('Remaining')} ${b.remPct.toFixed(1)}% · ${b.countdownStr}后重置 (${dt})`);
+    } else {
+      lines.push(`${b.kind} ${t('Used')} ${b.pct.toFixed(1)}% / ${b.remPct.toFixed(1)}% ${t('Remaining').toLowerCase()} · resets in ${b.countdownStr} (${dt})`);
+    }
+  }
+  lines.push(t(isAgyShare ? 'Click to view Monthly Share' : 'Click to overlay 7d reset cycles on Usage chart'));
+  return lines.join('\n');
+}
+
+function renderProfileQuotaRow(nowSec = Math.floor(Date.now() / 1000)) {
+  const rowEl = $('profile-quota-row');
+  if (!rowEl || !state.data) return;
+
+  let html = '';
+  if (state.tab === 'share' && state.user === 'all') {
+    const directAcctId = resolveShareQuotaAccountId();
+    if (directAcctId) {
+      const badges = liveAccountQuotaBadges(directAcctId, nowSec);
+      if (badges.length > 0) html = renderLiveQuotaPillsHtml(badges);
+    } else if (state.shareClient === 'codex') {
+      const group = state.shareScope.startsWith('group:')
+        ? (state.data?.groups || []).find((g) => g.id === state.shareScope.slice(6))
+        : null;
+      const isCodexShareScope = state.shareScope === 'all'
+        || state.shareScope === 'custom'
+        || Boolean(group && group.mode !== 'accounts');
+      if (isCodexShareScope) {
+        const matchedSeries = resolveShareQuotaSeries();
+        let codexAcctId = matchedSeries?.pr === 'codex' && liveAccountQuotaBadges(matchedSeries.a, nowSec).length > 0
+          ? matchedSeries.a
+          : '';
+        if (!codexAcctId) {
+          codexAcctId = pickLiveQuotaAccountByProvider(
+            'codex',
+            state.shareScope === 'custom' ? state.shareSelectedUsers : null,
+            nowSec
+          );
+        }
+        if (codexAcctId) {
+          const badges = liveAccountQuotaBadges(codexAcctId, nowSec);
+          if (badges.length > 0) {
+            const meta = quotaAccountMeta(codexAcctId);
+            const shortAlias = formatCompactQuotaAlias(meta.alias);
+            html = `<span class="profile-quota-label" title="${esc(meta.alias)}">${esc(shortAlias)}</span> `
+              + renderLiveQuotaPillsHtml(badges);
+          }
+        }
+      }
+    }
+  } else {
+    const entries = getProfileLiveQuotaEntries(state.user, nowSec);
+    if (entries.length > 0) {
+      html = entries.map(({ accountId, meta, badges }) => {
+        const primary = badges.find((b) => b.kind === '7d') || badges[0];
+        const shortAlias = formatCompactQuotaAlias(meta.alias);
+        const isAgyShare = meta.provider === 'antigravity' && accountById.has(accountId);
+        const isActive = !isAgyShare && state.tab === 'usage' && state.chartQuotaOverlay === accountId;
+        const tip = buildCompactQuotaChipTooltip(meta, badges, isAgyShare);
+        return `<button type="button" class="quota-live-pill is-clickable tone-${primary.tone}${isActive ? ' is-active' : ''}" data-profile-quota-account="${esc(accountId)}" data-profile-quota-provider="${esc(meta.provider)}" title="${esc(tip)}">`
+          + `<i class="quota-live-pill-dot" aria-hidden="true"></i>`
+          + `<span class="quota-live-pill-acct">${esc(shortAlias)}:</span> `
+          + `<strong class="quota-live-pill-val">${esc(primary.valPart)}</strong> `
+          + `<span class="quota-live-pill-reset">· ${esc(primary.countdownStr)}</span>`
+          + `</button>`;
+      }).join('');
+    }
+  }
+
+  if (!html) {
+    if (!rowEl.hidden || lastProfileQuotaVisible) {
+      rowEl.hidden = true;
+      rowEl.innerHTML = '';
+      lastProfileQuotaHtml = '';
+      lastProfileQuotaVisible = false;
+    }
+    return;
+  }
+
+  rowEl.setAttribute('aria-label', t('Live quota'));
+  if (!lastProfileQuotaVisible || rowEl.hidden) {
+    rowEl.hidden = false;
+    lastProfileQuotaVisible = true;
+  }
+  if (html !== lastProfileQuotaHtml) {
+    rowEl.innerHTML = html;
+    lastProfileQuotaHtml = html;
+  }
+}
+
+function refreshLiveQuotaCountdowns(nowSec = Math.floor(Date.now() / 1000)) {
+  if (!state.data) return;
+  renderProfileQuotaRow(nowSec);
+  for (const containerId of ['usage-quota-cycles', 'share-quota-cycles']) {
+    const wrap = $(containerId);
+    if (!wrap || wrap.hidden) continue;
+    const badgesEl = wrap.querySelector('.quota-live-badges[data-quota-live-account]');
+    if (!badgesEl) continue;
+    const acctId = badgesEl.dataset.quotaLiveAccount;
+    const badges = liveAccountQuotaBadges(acctId, nowSec);
+    if (badges.length === 0) {
+      if (badgesEl.closest('.quota-cycles-head.is-live-only')) {
+        wrap.hidden = true;
+        wrap.innerHTML = '';
+      } else {
+        badgesEl.remove();
+      }
+      continue;
+    }
+    const nextHtml = renderLiveQuotaPillsHtml(badges);
+    if (badgesEl.innerHTML !== nextHtml) badgesEl.innerHTML = nextHtml;
+    badgesEl.setAttribute('aria-label', t('Live quota'));
+  }
 }
 
 function renderQuotaCyclesStrip({ containerEl, kind, series, bands, selectedKey, metric, newest, seriesLabelFn, seriesColorFn, fallbackAccountId = '' }) {
@@ -4120,11 +4368,13 @@ async function refresh() {
     lastRefreshAt = Date.now();
     const etag = response.headers.get('etag');
     if (etag && etag === lastStatsEtag && state.data) {
+      refreshLiveQuotaCountdowns();
       $('notice').hidden = true;
       return;
     }
     const next = await response.json();
     if (!etag && state.data && next?.generatedAt && next.generatedAt === state.data.generatedAt && next.schemaVersion === state.data.schemaVersion) {
+      refreshLiveQuotaCountdowns();
       $('notice').hidden = true;
       return;
     }
@@ -4138,8 +4388,48 @@ async function refresh() {
 
 document.addEventListener('click', (event) => {
   if (suppressHeat3dClick && event.target.closest('#heat-3d')) return;
-  const target = event.target.closest('[data-user],[data-tab],[data-period],[data-view],[data-metric],[data-share-metric],[data-share-curve],[data-share-scope],[data-share-series],[data-share-cycle],[data-usage-cycle],[data-day],[data-sort],[data-series],[data-share-user],#share-select-all,#share-deselect-all,#share-legend-hide-all,#share-legend-reset,#legend-more,#legend-hide-all,#legend-reset');
+  const target = event.target.closest('[data-profile-quota-account],[data-user],[data-tab],[data-period],[data-view],[data-metric],[data-share-metric],[data-share-curve],[data-share-scope],[data-share-series],[data-share-cycle],[data-usage-cycle],[data-day],[data-sort],[data-series],[data-share-user],#share-select-all,#share-deselect-all,#share-legend-hide-all,#share-legend-reset,#legend-more,#legend-hide-all,#legend-reset');
   if (!target || target.disabled || !state.data) return;
+  if (target.dataset.profileQuotaAccount !== undefined) {
+    const accountId = target.dataset.profileQuotaAccount;
+    const provider = target.dataset.profileQuotaProvider || '';
+    const isAgyShare = provider === 'antigravity' && accountById.has(accountId);
+    if (isAgyShare) {
+      state.user = 'all';
+      state.device = 'all';
+      state.tab = 'share';
+      state.shareScope = 'account:' + accountId;
+      state.shareSelectedCycleKey = '';
+      restoreHiddenSeriesForContext();
+      savePrefs();
+      syncUrl();
+      render();
+    } else {
+      state.chartQuotaOverlay = accountId;
+      state.usageSelectedCycleKey = '';
+      if (state.tab !== 'usage') {
+        const prevTab = state.tab;
+        if (prevTab === 'share') hideShareChartTooltip();
+        state.tab = 'usage';
+        savePrefs();
+        syncUrl();
+        if (prevTab === 'share') {
+          renderProfile({ syncNav: false });
+          renderDevices();
+        }
+        renderControls();
+        dirtyViews.usage = true;
+        dirtyUsage.chart = true;
+        flushActiveTab();
+        renderProfileQuotaRow();
+      } else {
+        savePrefs();
+        renderChart({ animate: false });
+        renderProfileQuotaRow();
+      }
+    }
+    return;
+  }
   if (target.dataset.shareCycle !== undefined) {
     toggleQuotaCycleSelection('share', target.dataset.shareCycle);
     return;
@@ -4307,6 +4597,7 @@ document.addEventListener('click', (event) => {
     savePrefs();
     syncUrl();
     if (prevTab === 'share') renderProfile({ syncNav: false });
+    else if (nextTab !== 'share') renderProfileQuotaRow();
     if (prevTab === 'share' || nextTab === 'share') renderDevices();
     renderControls();
     flushActiveTab();
@@ -4542,6 +4833,7 @@ $('chart-quota-overlay').addEventListener('change', (event) => {
   state.usageSelectedCycleKey = '';
   savePrefs();
   renderChart({ animate: false });
+  renderProfileQuotaRow();
 });
 $('newest-first').addEventListener('change', (event) => { state.newest = event.target.checked; savePrefs(); renderChart(); });
 $('usage-chart').addEventListener('pointerenter', (event) => { if (event.pointerType !== 'touch') measureChartRect(); });
@@ -4693,9 +4985,12 @@ document.fonts?.ready.then(() => {
   }
 });
 document.addEventListener('visibilitychange', () => {
-  if (!document.hidden && Date.now() - lastRefreshAt >= 60000) {
+  if (document.hidden) return;
+  if (Date.now() - lastRefreshAt >= 60000) {
     refresh();
     refreshUploads();
+  } else if (state.data) {
+    refreshLiveQuotaCountdowns();
   }
 });
 setInterval(() => {
