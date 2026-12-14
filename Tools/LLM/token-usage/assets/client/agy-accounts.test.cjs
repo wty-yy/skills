@@ -989,3 +989,330 @@ test('recordObservedIdeAccount attributes IDE sessions without any IDE state fil
   assert.equal(payload.daily[0].accounts[key1].tokens, 2500);
   assert.equal(payload.daily[0].accounts[key2].tokens, 5000);
 });
+
+test('merges AGY + Codex accounts with plans, supports Codex-only machines, delta ackedDayHashes, and budget trimming', (t) => {
+  const root = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'agy-codex-merge-')));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+
+  const codexKey1 = 'codex_111122223333';
+  const codexKey2 = 'codex_444455556666';
+
+  // 1. Codex-only machine (0 AGY files/sources) MUST still emit agyAccounts!
+  const codexOnlyHome = path.join(root, 'codex-only');
+  const codexOnlyState = path.join(codexOnlyHome, 'state');
+  fs.mkdirSync(codexOnlyHome, { recursive: true });
+  t.after(() => agy.resetMemoryCaches(codexOnlyState));
+
+  const extraAccountsOnly = {
+    [codexKey1]: {
+      hint: 'co***01@example.com',
+      provider: 'codex',
+      plan: 'Pro',
+      firstSeen: '2026-12-10T01:00:00.000Z',
+      lastSeen: '2026-12-11T05:00:00.000Z'
+    }
+  };
+  const extraDailyOnly = new Map([
+    ['2026-12-10', {
+      [codexKey1]: {
+        tokens: 15000, cost: 1.5, messages: 2, cacheReadTokens: 5000, cacheWriteTokens: 0, outputTokens: 1000, unclassifiedTokens: 0,
+        perModel: { 'gpt-6.2-sol': { tokens: 15000, cost: 1.5, cacheReadTokens: 5000, cacheWriteTokens: 0, outputTokens: 1000, unclassifiedTokens: 0 } }
+      },
+      // Any rogue unattributed entry in extraDailyByDate must be ignored
+      unattributed: { tokens: 99999, cost: 99, messages: 1, cacheReadTokens: 0, cacheWriteTokens: 0, outputTokens: 0, unclassifiedTokens: 0, perModel: {} }
+    }],
+    ['2026-12-11', {
+      [codexKey1]: {
+        tokens: 25000, cost: 2.5, messages: 3, cacheReadTokens: 8000, cacheWriteTokens: 0, outputTokens: 2000, unclassifiedTokens: 0,
+        perModel: { 'gpt-6.2-sol': { tokens: 25000, cost: 2.5, cacheReadTokens: 8000, cacheWriteTokens: 0, outputTokens: 2000, unclassifiedTokens: 0 } }
+      }
+    }]
+  ]);
+
+  const onlyAckedHashes = new Map();
+  let onlyAccountsKey = '';
+  const onlyEnriched = agy.enrichIngestPayload({ deviceId: 'codex-only-dev', history: { daily: [] } }, {
+    homeDir: codexOnlyHome,
+    stateDir: codexOnlyState,
+    env: {},
+    platform: 'linux',
+    timeZone: 'Asia/Shanghai',
+    extraAccounts: extraAccountsOnly,
+    extraDailyByDate: extraDailyOnly,
+    collectDayHashes: onlyAckedHashes,
+    onAccountsKey: (k) => { onlyAccountsKey = k; }
+  });
+  assert.ok(onlyEnriched.agyAccounts, 'Codex-only machine must emit agyAccounts');
+  assert.deepEqual(onlyEnriched.agyAccounts.accounts[codexKey1], {
+    provider: 'codex',
+    hint: 'co***01@example.com',
+    plan: 'Pro',
+    firstSeen: '2026-12-10T01:00:00.000Z',
+    lastSeen: '2026-12-11T05:00:00.000Z'
+  });
+  assert.deepEqual(onlyEnriched.agyAccounts.daily.map((d) => d.date), ['2026-12-10', '2026-12-11']);
+  assert.equal(Object.hasOwn(onlyEnriched.agyAccounts.daily[0].accounts, 'unattributed'), false);
+  assert.equal(onlyEnriched.agyAccounts.daily[0].accounts[codexKey1].tokens, 15000);
+  assert.equal(onlyAckedHashes.size, 2);
+
+  // Idle delta with unchanged Codex days + accountsKey omits agyAccounts
+  const onlyIdle = agy.enrichIngestPayload({ deviceId: 'codex-only-dev', history: { daily: [] } }, {
+    homeDir: codexOnlyHome,
+    stateDir: codexOnlyState,
+    env: {},
+    platform: 'linux',
+    timeZone: 'Asia/Shanghai',
+    extraAccounts: extraAccountsOnly,
+    extraDailyByDate: extraDailyOnly,
+    ackedDayHashes: onlyAckedHashes,
+    ackedAccountsKey: onlyAccountsKey
+  });
+  assert.equal(Object.hasOwn(onlyIdle, 'agyAccounts'), false, 'unchanged Codex-only delta must omit agyAccounts');
+
+  // 2. Coexisting AGY + Codex on the same date + agyPlans + delta + budget trim
+  const mixHome = path.join(root, 'mix-home');
+  const mixState = path.join(mixHome, 'state');
+  t.after(() => agy.resetMemoryCaches(mixState));
+
+  const agyEmail = 'mix.agy@gmail.com';
+  const agyKey = agy.accountKeyForEmail(agyEmail);
+  const convId = 'abababab-abab-4aba-8aba-abababababab';
+  const logDir = path.join(mixHome, '.gemini', 'antigravity-cli', 'log');
+  const convDir = path.join(mixHome, '.gemini', 'antigravity-cli', 'conversations');
+  fs.mkdirSync(logDir, { recursive: true });
+  fs.writeFileSync(path.join(logDir, 'cli-20261210_100000.log'), [
+    `I1210 10:00:00.000 1 a.go:1] applyAuthResult: email=${agyEmail}`,
+    `I1210 10:00:01.000 1 a.go:2] Resuming conversation ${convId}`
+  ].join('\n'));
+
+  const t10 = Math.floor(new Date(2026, 11, 10, 10, 5, 0).getTime() / 1000);
+  const t11 = Math.floor(new Date(2026, 11, 11, 10, 5, 0).getTime() / 1000);
+  createConvDb(path.join(convDir, `${convId}.db`), [[1, t10], [2, t11]], [
+    { stepIndex: 1, responseId: 'mix-r1', modelId: 'gemini-4-neon', input: 8000, output: 2000, cacheRead: 0, cacheWrite: 0 },
+    { stepIndex: 2, responseId: 'mix-r2', modelId: 'gemini-4-neon', input: 16000, output: 4000, cacheRead: 0, cacheWrite: 0 }
+  ]);
+
+  const ingestPayload = {
+    deviceId: 'mix-dev',
+    history: {
+      daily: [
+        { date: '2026-12-10', tokens: 25000, cost: 5.5, perClient: { antigravity: { tokens: 10000, cost: 4.0 }, codex: { tokens: 15000, cost: 1.5 } }, perModel: { 'gemini-4-neon': { tokens: 10000, cost: 4.0 } } },
+        { date: '2026-12-11', tokens: 45000, cost: 10.5, perClient: { antigravity: { tokens: 20000, cost: 8.0 }, codex: { tokens: 25000, cost: 2.5 } }, perModel: { 'gemini-4-neon': { tokens: 20000, cost: 8.0 } } }
+      ]
+    }
+  };
+
+  const mixExtraAccounts = {
+    [codexKey1]: { hint: 'co***01@example.com', provider: 'codex', plan: 'Pro', firstSeen: '2026-12-10T01:00:00.000Z', lastSeen: '2026-12-11T05:00:00.000Z' },
+    [codexKey2]: { hint: 'co***02@example.org', provider: 'codex', plan: 'Plus', firstSeen: '2026-12-11T02:00:00.000Z', lastSeen: '2026-12-11T06:00:00.000Z' }
+  };
+  const mixExtraDaily = {
+    '2026-12-10': {
+      [codexKey1]: { tokens: 15000, cost: 1.5, messages: 2, cacheReadTokens: 5000, cacheWriteTokens: 0, outputTokens: 1000, unclassifiedTokens: 0, perModel: { 'gpt-6.2-sol': { tokens: 15000, cost: 1.5, cacheReadTokens: 5000, cacheWriteTokens: 0, outputTokens: 1000, unclassifiedTokens: 0 } } }
+    },
+    '2026-12-11': {
+      [codexKey2]: { tokens: 25000, cost: 2.5, messages: 3, cacheReadTokens: 8000, cacheWriteTokens: 0, outputTokens: 2000, unclassifiedTokens: 0, perModel: { 'gpt-6-astra': { tokens: 25000, cost: 2.5, cacheReadTokens: 8000, cacheWriteTokens: 0, outputTokens: 2000, unclassifiedTokens: 0 } } }
+    }
+  };
+
+  const mixHashes = new Map();
+  let mixAcctKey = '';
+  const mixRes = agy.enrichIngestPayload(ingestPayload, {
+    homeDir: mixHome,
+    stateDir: mixState,
+    env: {},
+    platform: 'linux',
+    timeZone: 'Asia/Shanghai',
+    extraAccounts: mixExtraAccounts,
+    extraDailyByDate: mixExtraDaily,
+    agyPlans: { [agyKey]: 'Google AI Ultra' },
+    collectDayHashes: mixHashes,
+    onAccountsKey: (k) => { mixAcctKey = k; }
+  });
+
+  assert.equal(mixRes.agyAccounts.accounts[agyKey].provider, 'antigravity');
+  assert.equal(mixRes.agyAccounts.accounts[agyKey].plan, 'Google AI Ultra');
+  assert.equal(mixRes.agyAccounts.accounts[codexKey1].provider, 'codex');
+  assert.equal(mixRes.agyAccounts.accounts[codexKey1].plan, 'Pro');
+  assert.equal(mixRes.agyAccounts.accounts[codexKey2].plan, 'Plus');
+
+  // Same date 2026-12-10 has BOTH AGY (cost=4.0, unpolluted) and Codex (cost=1.5), zero unattributed leakage!
+  const day10 = mixRes.agyAccounts.daily.find((d) => d.date === '2026-12-10');
+  assert.equal(day10.accounts[agyKey].tokens, 10000);
+  assert.equal(day10.accounts[agyKey].cost, 4.0);
+  assert.equal(day10.accounts[codexKey1].tokens, 15000);
+  assert.equal(day10.accounts[codexKey1].cost, 1.5);
+  assert.equal(Object.hasOwn(day10.accounts, 'unattributed'), false);
+
+  // Delta when ONLY Codex updates on 2026-12-11 emits ONLY 2026-12-11 (with BOTH AGY and Codex on that date!)
+  const updatedExtraDaily = {
+    ...mixExtraDaily,
+    '2026-12-11': {
+      [codexKey2]: { tokens: 30000, cost: 3.0, messages: 4, cacheReadTokens: 10000, cacheWriteTokens: 0, outputTokens: 2500, unclassifiedTokens: 0, perModel: { 'gpt-6-astra': { tokens: 30000, cost: 3.0, cacheReadTokens: 10000, cacheWriteTokens: 0, outputTokens: 2500, unclassifiedTokens: 0 } } }
+    }
+  };
+  const deltaHashes = new Map();
+  const mixDelta = agy.enrichIngestPayload(ingestPayload, {
+    homeDir: mixHome,
+    stateDir: mixState,
+    env: {},
+    platform: 'linux',
+    timeZone: 'Asia/Shanghai',
+    extraAccounts: mixExtraAccounts,
+    extraDailyByDate: updatedExtraDaily,
+    agyPlans: { [agyKey]: 'Google AI Ultra' },
+    ackedDayHashes: mixHashes,
+    ackedAccountsKey: mixAcctKey,
+    collectDayHashes: deltaHashes
+  });
+  assert.deepEqual(mixDelta.agyAccounts.daily.map((d) => d.date), ['2026-12-11']);
+  assert.equal(mixDelta.agyAccounts.daily[0].accounts[agyKey].tokens, 20000);
+  assert.equal(mixDelta.agyAccounts.daily[0].accounts[codexKey2].tokens, 30000);
+  assert.equal(deltaHashes.has('2026-12-11'), true);
+  assert.equal(deltaHashes.has('2026-12-10'), false);
+
+  // Plan change alone (0 daily changes) invalidates ackedAccountsKey so updated plan ships on delta
+  const planChanged = agy.enrichIngestPayload(ingestPayload, {
+    homeDir: mixHome,
+    stateDir: mixState,
+    env: {},
+    platform: 'linux',
+    timeZone: 'Asia/Shanghai',
+    extraAccounts: mixExtraAccounts,
+    extraDailyByDate: mixExtraDaily,
+    agyPlans: { [agyKey]: 'Google AI Pro' },
+    ackedDayHashes: mixHashes,
+    ackedAccountsKey: mixAcctKey
+  });
+  assert.ok(planChanged.agyAccounts);
+  assert.equal(planChanged.agyAccounts.daily.length, 0);
+  assert.equal(planChanged.agyAccounts.accounts[agyKey].plan, 'Google AI Pro');
+
+  // Tight maxBytes trims oldest merged day and deletes dropped date from collectDayHashes
+  const fullBytes = Buffer.byteLength(JSON.stringify(mixRes.agyAccounts), 'utf8');
+  const tightBudget = Math.floor(fullBytes * 0.72);
+  const trimHashes = new Map();
+  const trimmed = agy.enrichIngestPayload(ingestPayload, {
+    homeDir: mixHome,
+    stateDir: mixState,
+    env: {},
+    platform: 'linux',
+    timeZone: 'Asia/Shanghai',
+    extraAccounts: mixExtraAccounts,
+    extraDailyByDate: mixExtraDaily,
+    agyPlans: { [agyKey]: 'Google AI Ultra' },
+    maxBytes: tightBudget,
+    collectDayHashes: trimHashes
+  });
+  assert.ok(trimmed.agyAccounts);
+  assert.deepEqual(trimmed.agyAccounts.daily.map((d) => d.date), ['2026-12-11']);
+  assert.ok(Buffer.byteLength(JSON.stringify(trimmed.agyAccounts), 'utf8') <= tightBudget);
+  assert.equal(trimHashes.has('2026-12-10'), false);
+  assert.equal(trimHashes.has('2026-12-11'), true);
+});
+
+test('preserves planUpdatedAt on Codex and AGY accounts, accepts { plan, planUpdatedAt } agyPlans, and triggers delta on plan/timestamp change', (t) => {
+  const root = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'agy-plan-ts-')));
+  const stateDir = path.join(root, 'state');
+  t.after(() => {
+    agy.resetMemoryCaches(stateDir);
+    fs.rmSync(root, { recursive: true, force: true });
+  });
+
+  const codexKey = 'codex_a1b2c3d4e5f6';
+  const agyKey = agy.accountKeyForEmail('pro.plan@gmail.com');
+
+  const extraAccounts1 = {
+    [codexKey]: {
+      hint: 'al***01@example.com',
+      provider: 'codex',
+      plan: 'Pro',
+      planUpdatedAt: '2026-11-25T03:25:56.000Z',
+      firstSeen: '2026-11-01T00:00:00.000Z',
+      lastSeen: '2026-11-25T03:25:56.000Z'
+    }
+  };
+  const agyPlans1 = {
+    [agyKey]: { plan: 'Pro', planUpdatedAt: '2026-12-14T10:00:00.000Z' }
+  };
+
+  const dayHashes = new Map();
+  let acctKey1 = '';
+  const first = agy.enrichIngestPayload({ deviceId: 'dev-plan', history: { daily: [] } }, {
+    homeDir: root,
+    stateDir,
+    env: {},
+    platform: 'linux',
+    extraAccounts: extraAccounts1,
+    agyPlans: agyPlans1,
+    collectDayHashes: dayHashes,
+    onAccountsKey: (k) => { acctKey1 = k; }
+  });
+  assert.ok(first.agyAccounts);
+  assert.equal(first.agyAccounts.accounts[codexKey].plan, 'Pro');
+  assert.equal(first.agyAccounts.accounts[codexKey].planUpdatedAt, '2026-11-25T03:25:56.000Z');
+  assert.equal(first.agyAccounts.accounts[agyKey].provider, 'antigravity');
+  assert.equal(first.agyAccounts.accounts[agyKey].plan, 'Pro');
+  assert.equal(first.agyAccounts.accounts[agyKey].planUpdatedAt, '2026-12-14T10:00:00.000Z');
+
+  // Identical plan + planUpdatedAt -> idle delta omits agyAccounts
+  const idle = agy.enrichIngestPayload({ deviceId: 'dev-plan', history: { daily: [] } }, {
+    homeDir: root,
+    stateDir,
+    env: {},
+    platform: 'linux',
+    extraAccounts: extraAccounts1,
+    agyPlans: agyPlans1,
+    ackedDayHashes: dayHashes,
+    ackedAccountsKey: acctKey1
+  });
+  assert.equal(Object.hasOwn(idle, 'agyAccounts'), false);
+
+  // Auth-only Codex transition Pro -> Free with empty firstSeen/lastSeen & newer planUpdatedAt triggers delta!
+  const extraAccounts2 = {
+    [codexKey]: {
+      hint: 'al***01@example.com',
+      provider: 'codex',
+      plan: 'Free',
+      planUpdatedAt: '2026-12-09T01:20:27.000Z',
+      firstSeen: '',
+      lastSeen: ''
+    }
+  };
+  let acctKey2 = '';
+  const changed = agy.enrichIngestPayload({ deviceId: 'dev-plan', history: { daily: [] } }, {
+    homeDir: root,
+    stateDir,
+    env: {},
+    platform: 'linux',
+    extraAccounts: extraAccounts2,
+    agyPlans: agyPlans1,
+    ackedDayHashes: dayHashes,
+    ackedAccountsKey: acctKey1,
+    onAccountsKey: (k) => { acctKey2 = k; }
+  });
+  assert.ok(changed.agyAccounts);
+  assert.notEqual(acctKey2, acctKey1);
+  assert.deepEqual(changed.agyAccounts.accounts[codexKey], {
+    provider: 'codex',
+    hint: 'al***01@example.com',
+    plan: 'Free',
+    planUpdatedAt: '2026-12-09T01:20:27.000Z',
+    firstSeen: null,
+    lastSeen: null
+  });
+
+  // Changing only planUpdatedAt also invalidates hashAccountsMeta
+  const tsOnly = agy.enrichIngestPayload({ deviceId: 'dev-plan', history: { daily: [] } }, {
+    homeDir: root,
+    stateDir,
+    env: {},
+    platform: 'linux',
+    extraAccounts: extraAccounts2,
+    agyPlans: { [agyKey]: { plan: 'Pro', planUpdatedAt: '2026-12-14T12:00:00.000Z' } },
+    ackedDayHashes: dayHashes,
+    ackedAccountsKey: acctKey2
+  });
+  assert.ok(tsOnly.agyAccounts);
+  assert.equal(tsOnly.agyAccounts.accounts[agyKey].planUpdatedAt, '2026-12-14T12:00:00.000Z');
+});

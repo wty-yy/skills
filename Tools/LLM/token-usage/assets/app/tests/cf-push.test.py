@@ -107,7 +107,12 @@ class PublishTests(unittest.TestCase):
             'generatedAt': '2026-12-11T15:00:00.000Z',
             'timeZone': 'Asia/Shanghai',
             'users': [],
-            'accounts': [{'id': 'agy_a1b2c3d4e5f6', 'alias': '共享账号 Alpha'}],
+            'accounts': [
+                {'id': 'agy_a1b2c3d4e5f6', 'alias': '共享账号 Alpha', 'provider': 'antigravity', 'plan': 'Google AI Ultra'},
+                {'id': 'agy_223344556677', 'alias': 'al***th@example.com', 'provider': 'antigravity', 'plan': ''},
+                {'id': 'codex_112233445566', 'alias': 'j***n@example.com', 'provider': 'codex', 'plan': 'Pro'},
+                {'id': 'codex_6677889900aa', 'alias': 'Codex 账号 #1', 'provider': 'codex', 'plan': 'Pro Lite'},
+            ],
             'groups': [],
             'history': {},
             'quotaWindows': {
@@ -167,10 +172,29 @@ class PublishTests(unittest.TestCase):
             },
         }
         push.assert_public(snapshot)
+        push.assert_public({
+            'accounts': [
+                {'id': 'agy_a1b2c3d4e5f6', 'alias': 'ag***01@example.com', 'provider': 'antigravity', 'plan': 'Google AI Ultra'},
+                {'id': 'codex_112233445566', 'alias': 'cx***01@example.com', 'provider': 'codex', 'plan': 'Pro'},
+                {'id': 'codex_6677889900aa', 'alias': 'Codex 账号 #1', 'provider': 'codex', 'plan': 'Free'},
+            ],
+            'scope': {
+                'kind': 'account',
+                'id': 'codex_112233445566',
+                'name': 'cx***01@example.com',
+                'mode': 'accounts',
+                'accounts': ['codex_112233445566'],
+                'provider': 'codex',
+                'plan': 'Pro',
+                'clients': ['codex'],
+            },
+        })
         with self.assertRaisesRegex(ValueError, 'Private field'):
             push.assert_public({'quotaWindows': {'accounts': [{'id': 'codex_112233445566', 'hint': 'al***th@example.com'}]}})
         with self.assertRaisesRegex(ValueError, 'Email address'):
             push.assert_public({'quotaWindows': {'accounts': [{'id': 'codex_112233445566', 'alias': 'raw@example.com'}]}})
+        with self.assertRaisesRegex(ValueError, 'Email address'):
+            push.assert_public({'accounts': [{'id': 'codex_112233445566', 'alias': 'Codex 账号 #1', 'provider': 'codex', 'plan': 'leak@example.com'}]})
 
     def test_uses_origin_etag_and_reads_deployment_once(self):
         with tempfile.TemporaryDirectory() as directory:

@@ -40,6 +40,8 @@ const AGY_HASH_SALT = 'token-usage-agy-v1:';
 const CODEX_HASH_SALT = 'token-usage-codex-v1:';
 const RETENTION_DAYS = 60;
 const RETENTION_SEC = RETENTION_DAYS * 86400;
+const DAILY_RETENTION_DAYS = 365;
+const DAILY_RETENTION_SEC = DAILY_RETENTION_DAYS * 86400;
 const FUTURE_MAX_SEC = 14 * 86400;
 const JITTER_TOL_5H_SEC = 300;
 const JITTER_TOL_7D_SEC = 900;
@@ -52,7 +54,7 @@ const DEFAULT_TIME_ZONE = 'Asia/Shanghai';
 const CODEX_CHUNK_BYTES = 512 * 1024;
 const CODEX_MIN_LINE_BYTES = 30;
 const CODEX_MAX_LINE_BYTES = 65536;
-const CODEX_CACHE_VERSION = 1;
+const CODEX_CACHE_VERSION = 3;
 const AGY_STATE_VERSION = 1;
 const MEMO_TTL_MS = 60_000;
 const OAUTH_TIMEOUT_MS = 8000;
@@ -62,6 +64,7 @@ const CLI_TIMEOUT_MS = 15_000;
 const MARKER_TOKEN_COUNT = Buffer.from('"token_count"');
 const MARKER_SESSION_META = Buffer.from('"session_meta"');
 const MARKER_TURN_CONTEXT = Buffer.from('"turn_context"');
+const MARKER_THREAD_SETTINGS = Buffer.from('"thread_settings_applied"');
 
 const syncSleepBuf = new Int32Array(new SharedArrayBuffer(4));
 function sleepSync(ms) {
@@ -492,7 +495,9 @@ function getMemState(stateDir) {
       codexCache: null,
       codexCacheStamp: '',
       codexCacheGen: 0,
+      codexReattrMemo: null,
       codexAggMemo: null,
+      codexDailyMemo: null,
       agyState: null,
       agyStateStamp: '',
       legacyHintUpgradeDone: false,
@@ -519,12 +524,19 @@ function resolveCodexHome(options = {}) {
   return path.join(homeDir, '.codex');
 }
 
-function readCodexAuth(codexHome) {
+function readCodexAuth(codexHome, nowSec = Math.floor(Date.now() / 1000)) {
   const authPath = path.join(codexHome, 'auth.json');
   const data = readJsonSafe(authPath, null);
   if (!data || typeof data !== 'object') {
-    return { accountKey: '', hint: '', plan: '' };
+    return { accountKey: '', hint: '', plan: '', planSec: 0 };
   }
+  let mtimeSec = 0;
+  try {
+    const stat = fs.statSync(authPath);
+    if (Number.isFinite(stat.mtimeMs) && stat.mtimeMs > 0) {
+      mtimeSec = Math.floor(stat.mtimeMs / 1000);
+    }
+  } catch {}
   const tokens = data.tokens && typeof data.tokens === 'object' ? data.tokens : {};
   const claims = decodeJwtPayload(tokens.id_token);
   const authClaim = claims && typeof claims['https://api.openai.com/auth'] === 'object'
@@ -539,7 +551,14 @@ function readCodexAuth(codexHome) {
   const accountKey = rawAccountId ? codexAccountKey(rawAccountId) : '';
   const hint = maskEmailHint(claims?.email || '');
   const plan = formatCodexPlan(authClaim?.chatgpt_plan_type || '');
-  return { accountKey, hint, plan };
+  const rawIat = Number(claims?.iat);
+  const iatSec = Number.isFinite(rawIat) && rawIat > 0 ? Math.floor(rawIat) : 0;
+  const rawPlanSec = Math.max(iatSec, mtimeSec);
+  const baseNowSec = Number.isFinite(Number(nowSec)) && Number(nowSec) > 0
+    ? Math.floor(Number(nowSec))
+    : Math.floor(Date.now() / 1000);
+  const planSec = plan && rawPlanSec > 0 ? Math.min(rawPlanSec, baseNowSec + 300) : 0;
+  return { accountKey, hint, plan, planSec };
 }
 
 function parseTimestampSec(raw) {
@@ -587,6 +606,7 @@ function findOrCreateFileWindow(fileWindows, pool, poolLabel, kind, windowMin, r
     windowMin,
     resetSec,
     plan: '',
+    firstObservedSec: 0,
     observedAtSec: 0,
     pts: [],
     tokens: 0,
@@ -597,11 +617,12 @@ function findOrCreateFileWindow(fileWindows, pool, poolLabel, kind, windowMin, r
   return created;
 }
 
-function processCodexLine(lineBuf, fileState, nowSec, cutoffSec, timeZone) {
+function processCodexLine(lineBuf, fileState, nowSec, cutoffSec, timeZone, dayRlHint = null) {
   const hasTok = lineBuf.includes(MARKER_TOKEN_COUNT);
   const hasMeta = !hasTok && lineBuf.includes(MARKER_SESSION_META);
   const hasTurn = !hasTok && !hasMeta && lineBuf.includes(MARKER_TURN_CONTEXT);
-  if (!hasTok && !hasMeta && !hasTurn) return;
+  const hasSettings = !hasTok && !hasMeta && !hasTurn && lineBuf.includes(MARKER_THREAD_SETTINGS);
+  if (!hasTok && !hasMeta && !hasTurn && !hasSettings) return;
 
   let obj;
   try {
@@ -611,7 +632,11 @@ function processCodexLine(lineBuf, fileState, nowSec, cutoffSec, timeZone) {
   }
   if (!obj || typeof obj !== 'object') return;
 
-  if (hasMeta || obj.type === 'session_meta') {
+  if (obj.type === 'session_meta') {
+    if (!fileState.createdSec) {
+      const metaSec = parseTimestampSec(obj.payload?.timestamp) || parseTimestampSec(obj.timestamp);
+      if (metaSec > 0) fileState.createdSec = metaSec;
+    }
     const creator = obj.payload?.creator_account_id;
     if (typeof creator === 'string' && creator.trim()) {
       const k = codexAccountKey(creator);
@@ -620,9 +645,17 @@ function processCodexLine(lineBuf, fileState, nowSec, cutoffSec, timeZone) {
     return;
   }
 
-  if (hasTurn || obj.type === 'turn_context') {
+  if (obj.type === 'turn_context') {
     if (typeof obj.payload?.model === 'string' && obj.payload.model.trim()) {
       fileState.currentModel = obj.payload.model.trim().slice(0, 128);
+    }
+    return;
+  }
+
+  if (obj.type === 'event_msg' && obj.payload?.type === 'thread_settings_applied') {
+    const m = obj.payload?.thread_settings?.model;
+    if (!fileState.currentModel && typeof m === 'string' && m.trim()) {
+      fileState.currentModel = m.trim().slice(0, 128);
     }
     return;
   }
@@ -631,9 +664,15 @@ function processCodexLine(lineBuf, fileState, nowSec, cutoffSec, timeZone) {
 
   const evSec = parseTimestampSec(obj.timestamp);
   if (evSec <= 0) return;
+  if (!fileState.firstSec || evSec < fileState.firstSec) fileState.firstSec = evSec;
+  if (!fileState.lastSec || evSec > fileState.lastSec) fileState.lastSec = evSec;
 
   // Extract token delta deduplicating repeated total_token_usage snapshots
   let deltaTokens = 0;
+  let deltaInput = 0;
+  let deltaCached = 0;
+  let deltaCacheWrite = 0;
+  let deltaOutput = 0;
   let deltaWeight = 0;
   let deltaMessages = 0;
   const info = obj.payload.info;
@@ -643,73 +682,104 @@ function processCodexLine(lineBuf, fileState, nowSec, cutoffSec, timeZone) {
     const totTotal = Number(tot?.total_tokens);
     const lastTotal = Number(last?.total_tokens);
 
+    const applyLast = () => {
+      deltaTokens = lastTotal;
+      const inTok = Math.max(0, Number(last.input_tokens) || 0);
+      deltaCached = Math.min(inTok, Math.max(0, Number(last.cached_input_tokens) || 0));
+      deltaInput = Math.max(0, inTok - deltaCached);
+      deltaCacheWrite = Math.max(0, Number(last.cache_write_input_tokens) || 0);
+      deltaOutput = Math.max(0, Number(last.output_tokens) || 0);
+      deltaMessages = 1;
+    };
+
     if (Number.isFinite(totTotal) && totTotal >= 0) {
+      const totIn = Math.max(0, Number(tot.input_tokens) || 0);
+      const totCached = Math.min(totIn, Math.max(0, Number(tot.cached_input_tokens) || 0));
+      const totCacheWrite = Math.max(0, Number(tot.cache_write_input_tokens) || 0);
+      const totOut = Math.max(0, Number(tot.output_tokens) || 0);
       if (totTotal > fileState.lastTotalTokens) {
         const diffTotal = totTotal - fileState.lastTotalTokens;
         if (last && Number.isFinite(lastTotal) && lastTotal > 0 && Math.abs(diffTotal - lastTotal) <= 5) {
-          deltaTokens = lastTotal;
-          const inTok = Math.max(0, Number(last.input_tokens) || 0);
-          const cachedTok = Math.min(inTok, Math.max(0, Number(last.cached_input_tokens) || 0));
-          const uncachedIn = Math.max(0, inTok - cachedTok);
-          const outTok = Math.max(0, Number(last.output_tokens) || 0);
-          const cacheWriteTok = Math.max(0, Number(last.cache_write_input_tokens) || 0);
-          deltaWeight = weightedUnits({
-            inputTokens: uncachedIn,
-            cacheReadTokens: cachedTok,
-            cacheWriteTokens: cacheWriteTok,
-            outputTokens: outTok
-          }) || deltaTokens;
+          applyLast();
         } else {
           deltaTokens = diffTotal;
-          const totIn = Math.max(0, Number(tot.input_tokens) || 0);
-          const totCached = Math.min(totIn, Math.max(0, Number(tot.cached_input_tokens) || 0));
-          const totOut = Math.max(0, Number(tot.output_tokens) || 0);
           const dIn = Math.max(0, totIn - (fileState.lastTotalInput || 0));
-          const dCached = Math.min(dIn, Math.max(0, totCached - (fileState.lastTotalCached || 0)));
-          const dOut = Math.max(0, totOut - (fileState.lastTotalOutput || 0));
-          deltaWeight = weightedUnits({
-            inputTokens: Math.max(0, dIn - dCached),
-            cacheReadTokens: dCached,
-            cacheWriteTokens: 0,
-            outputTokens: dOut
-          }) || deltaTokens;
-        }
-        deltaMessages = 1;
-        fileState.lastTotalTokens = totTotal;
-        fileState.lastTotalInput = Math.max(0, Number(tot.input_tokens) || 0);
-        fileState.lastTotalCached = Math.max(0, Number(tot.cached_input_tokens) || 0);
-        fileState.lastTotalOutput = Math.max(0, Number(tot.output_tokens) || 0);
-      } else if (totTotal < fileState.lastTotalTokens) {
-        if (last && Number.isFinite(lastTotal) && lastTotal > 0) {
-          deltaTokens = lastTotal;
-          const inTok = Math.max(0, Number(last.input_tokens) || 0);
-          const cachedTok = Math.min(inTok, Math.max(0, Number(last.cached_input_tokens) || 0));
-          const outTok = Math.max(0, Number(last.output_tokens) || 0);
-          deltaWeight = weightedUnits({
-            inputTokens: Math.max(0, inTok - cachedTok),
-            cacheReadTokens: cachedTok,
-            cacheWriteTokens: Math.max(0, Number(last.cache_write_input_tokens) || 0),
-            outputTokens: outTok
-          }) || deltaTokens;
+          deltaCached = Math.min(dIn, Math.max(0, totCached - (fileState.lastTotalCached || 0)));
+          deltaInput = Math.max(0, dIn - deltaCached);
+          deltaCacheWrite = Math.max(0, totCacheWrite - (fileState.lastTotalCacheWrite || 0));
+          deltaOutput = Math.max(0, totOut - (fileState.lastTotalOutput || 0));
           deltaMessages = 1;
         }
         fileState.lastTotalTokens = totTotal;
-        fileState.lastTotalInput = Math.max(0, Number(tot.input_tokens) || 0);
-        fileState.lastTotalCached = Math.max(0, Number(tot.cached_input_tokens) || 0);
-        fileState.lastTotalOutput = Math.max(0, Number(tot.output_tokens) || 0);
+        fileState.lastTotalInput = totIn;
+        fileState.lastTotalCached = totCached;
+        fileState.lastTotalCacheWrite = totCacheWrite;
+        fileState.lastTotalOutput = totOut;
+      } else if (totTotal < fileState.lastTotalTokens) {
+        if (last && Number.isFinite(lastTotal) && lastTotal > 0) applyLast();
+        fileState.lastTotalTokens = totTotal;
+        fileState.lastTotalInput = totIn;
+        fileState.lastTotalCached = totCached;
+        fileState.lastTotalCacheWrite = totCacheWrite;
+        fileState.lastTotalOutput = totOut;
       }
     } else if (last && Number.isFinite(lastTotal) && lastTotal > 0) {
-      deltaTokens = lastTotal;
-      const inTok = Math.max(0, Number(last.input_tokens) || 0);
-      const cachedTok = Math.min(inTok, Math.max(0, Number(last.cached_input_tokens) || 0));
-      const outTok = Math.max(0, Number(last.output_tokens) || 0);
-      deltaWeight = weightedUnits({
-        inputTokens: Math.max(0, inTok - cachedTok),
-        cacheReadTokens: cachedTok,
-        cacheWriteTokens: Math.max(0, Number(last.cache_write_input_tokens) || 0),
-        outputTokens: outTok
-      }) || deltaTokens;
-      deltaMessages = 1;
+      applyLast();
+    }
+  }
+
+  const dateKey = deltaTokens > 0 ? localDateKey(evSec * 1000, timeZone) : '';
+  if (deltaTokens > 0) {
+    deltaWeight = weightedUnits({
+      inputTokens: deltaInput,
+      cacheReadTokens: deltaCached,
+      cacheWriteTokens: deltaCacheWrite,
+      outputTokens: deltaOutput
+    }) || deltaTokens;
+
+    if (dateKey) {
+      if (!fileState.daily || typeof fileState.daily !== 'object') fileState.daily = {};
+      let day = fileState.daily[dateKey];
+      if (!day) {
+        day = {
+          tokens: 0,
+          messages: 0,
+          inputTokens: 0,
+          cacheReadTokens: 0,
+          cacheWriteTokens: 0,
+          outputTokens: 0,
+          firstSec: 0,
+          lastSec: 0,
+          plan: '',
+          reset7dSec: 0,
+          perModel: {}
+        };
+        fileState.daily[dateKey] = day;
+      }
+      if (!day.firstSec || evSec < day.firstSec) day.firstSec = evSec;
+      if (evSec > (day.lastSec || 0)) day.lastSec = evSec;
+      const hintRl = dayRlHint && dayRlHint[dateKey];
+      if (hintRl) {
+        if (!day.plan && hintRl.plan) day.plan = hintRl.plan;
+        if (!day.reset7dSec && hintRl.reset7dSec) day.reset7dSec = hintRl.reset7dSec;
+      }
+      day.tokens += deltaTokens;
+      day.messages += deltaMessages;
+      day.inputTokens += deltaInput;
+      day.cacheReadTokens += deltaCached;
+      day.cacheWriteTokens += deltaCacheWrite;
+      day.outputTokens += deltaOutput;
+      const modelName = fileState.currentModel || 'codex-unknown';
+      let pm = day.perModel[modelName];
+      if (!pm) {
+        pm = { tokens: 0, inputTokens: 0, cacheReadTokens: 0, cacheWriteTokens: 0, outputTokens: 0 };
+        day.perModel[modelName] = pm;
+      }
+      pm.tokens += deltaTokens;
+      pm.inputTokens += deltaInput;
+      pm.cacheReadTokens += deltaCached;
+      pm.cacheWriteTokens += deltaCacheWrite;
+      pm.outputTokens += deltaOutput;
     }
   }
 
@@ -717,9 +787,21 @@ function processCodexLine(lineBuf, fileState, nowSec, cutoffSec, timeZone) {
   if (!rl || typeof rl !== 'object') return;
 
   const plan = formatCodexPlan(rl.plan_type);
-  if (plan) fileState.plan = plan;
+  if (plan) {
+    if (!fileState.initialPlan) fileState.initialPlan = plan;
+    fileState.plan = plan;
+  }
   const { pool, poolLabel } = normalizeCodexPool(rl.limit_id, rl.limit_name);
-  const dateKey = deltaTokens > 0 ? localDateKey(evSec * 1000, timeZone) : '';
+  const evDateKey = dateKey || localDateKey(evSec * 1000, timeZone);
+  const dayObj = evDateKey && fileState.daily ? fileState.daily[evDateKey] : null;
+  if (dayObj) {
+    if (!dayObj.firstSec || evSec < dayObj.firstSec) dayObj.firstSec = evSec;
+    if (evSec > (dayObj.lastSec || 0)) dayObj.lastSec = evSec;
+    if (plan) dayObj.plan = plan;
+  } else if (dayRlHint && evDateKey && plan) {
+    if (!dayRlHint[evDateKey]) dayRlHint[evDateKey] = { plan: '', reset7dSec: 0 };
+    dayRlHint[evDateKey].plan = plan;
+  }
 
   const slots = [rl.primary, rl.secondary];
   const touchedKinds = new Set();
@@ -734,6 +816,14 @@ function processCodexLine(lineBuf, fileState, nowSec, cutoffSec, timeZone) {
     const usedPct = Number(slot.used_percent);
     const resetSec = Math.floor(Number(slot.resets_at));
     if (!Number.isFinite(usedPct) || !Number.isFinite(resetSec) || resetSec <= 1_500_000_000) continue;
+    if (kind === '7d' && resetSec <= nowSec + FUTURE_MAX_SEC) {
+      if (dayObj) {
+        if (pool === 'codex' || !dayObj.reset7dSec) dayObj.reset7dSec = resetSec;
+      } else if (dayRlHint && evDateKey) {
+        if (!dayRlHint[evDateKey]) dayRlHint[evDateKey] = { plan: '', reset7dSec: 0 };
+        if (pool === 'codex' || !dayRlHint[evDateKey].reset7dSec) dayRlHint[evDateKey].reset7dSec = resetSec;
+      }
+    }
     if (resetSec < cutoffSec || resetSec > nowSec + FUTURE_MAX_SEC) continue;
 
     touchedKinds.add(kind);
@@ -743,6 +833,7 @@ function processCodexLine(lineBuf, fileState, nowSec, cutoffSec, timeZone) {
     const dtMin = Math.round(clamp((evSec - startSec) / 60, 0, w.windowMin + 15));
     const usedTenths = Math.round(clamp(usedPct, 0, 100) * 10);
     w.pts.push([dtMin, usedTenths]);
+    if (!w.firstObservedSec || evSec < w.firstObservedSec) w.firstObservedSec = evSec;
     if (evSec > w.observedAtSec) w.observedAtSec = evSec;
     if (deltaTokens > 0) {
       w.tokens += deltaTokens;
@@ -764,23 +855,33 @@ function scanCodexFileIncremental(fp, stat, prevEntry, readBuf, nowSec, cutoffSe
   if (prevEntry && Number.isInteger(prevEntry.byteOffset) && prevEntry.byteOffset >= 0 && stat.size >= prevEntry.byteOffset) {
     startOffset = prevEntry.byteOffset;
     fileState = prevEntry;
+    if (!fileState.daily || typeof fileState.daily !== 'object') fileState.daily = {};
+    if (!Number.isFinite(fileState.createdSec)) fileState.createdSec = 0;
+    if (typeof fileState.initialPlan !== 'string') fileState.initialPlan = '';
   } else {
     fileState = {
       mtimeMs: stat.mtimeMs,
       size: stat.size,
       byteOffset: 0,
       accountKey: '',
+      createdSec: 0,
+      initialPlan: '',
       plan: '',
       currentModel: '',
+      firstSec: 0,
+      lastSec: 0,
       lastTotalTokens: 0,
       lastTotalInput: 0,
       lastTotalCached: 0,
+      lastTotalCacheWrite: 0,
       lastTotalOutput: 0,
+      daily: {},
       windows: {}
     };
   }
 
   let fd;
+  const dayRlHint = {};
   try {
     fd = fs.openSync(fp, 'r');
     let filePos = startOffset;
@@ -805,13 +906,13 @@ function scanCodexFileIncremental(fp, stat, prevEntry, readBuf, nowSec, cutoffSe
             const totalLen = carry.length + segLen;
             if (totalLen >= CODEX_MIN_LINE_BYTES && totalLen <= CODEX_MAX_LINE_BYTES) {
               const joined = Buffer.concat([carry, readBuf.subarray(lineStart, nl)], totalLen);
-              processCodexLine(joined, fileState, nowSec, cutoffSec, timeZone);
+              processCodexLine(joined, fileState, nowSec, cutoffSec, timeZone, dayRlHint);
             }
           }
           carry = null;
           carryOversized = false;
         } else if (segLen >= CODEX_MIN_LINE_BYTES && segLen <= CODEX_MAX_LINE_BYTES) {
-          processCodexLine(readBuf.subarray(lineStart, nl), fileState, nowSec, cutoffSec, timeZone);
+          processCodexLine(readBuf.subarray(lineStart, nl), fileState, nowSec, cutoffSec, timeZone, dayRlHint);
         }
 
         lastCompleteOffset = filePos + nl + 1;
@@ -849,7 +950,7 @@ function scanCodexFileIncremental(fp, stat, prevEntry, readBuf, nowSec, cutoffSe
         validTail = true;
       } catch {}
       if (validTail) {
-        processCodexLine(carry, fileState, nowSec, cutoffSec, timeZone);
+        processCodexLine(carry, fileState, nowSec, cutoffSec, timeZone, dayRlHint);
         lastCompleteOffset = filePos;
       }
     }
@@ -885,12 +986,363 @@ function loadCodexCache(stateDir, mem) {
   }
   let cache = stamp ? readJsonSafe(cacheFile, null) : null;
   if (!cache || cache.version !== CODEX_CACHE_VERSION || !cache.files || typeof cache.files !== 'object') {
-    cache = { version: CODEX_CACHE_VERSION, files: {} };
+    cache = { version: CODEX_CACHE_VERSION, knownAccounts: {}, files: {} };
+  }
+  if (!cache.knownAccounts || typeof cache.knownAccounts !== 'object') {
+    cache.knownAccounts = {};
   }
   mem.codexCache = cache;
   mem.codexCacheStamp = stamp;
   mem.codexCacheGen += 1;
+  mem.codexReattrMemo = null;
+  mem.codexAggMemo = null;
+  mem.codexDailyMemo = null;
   return { cache, cacheFile };
+}
+
+function recordKnownCodexAccount(cache, accountKey, hint, plan, planSec = 0) {
+  if (!CODEX_KEY_RE.test(accountKey || '')) return false;
+  if (!cache.knownAccounts || typeof cache.knownAccounts !== 'object') cache.knownAccounts = {};
+  const prev = cache.knownAccounts[accountKey];
+  const nextHint = preferBetterHint(hint || '', prev?.hint || '');
+  const cleanPlan = cleanLabel(plan || '', '');
+  const prevPlan = cleanLabel(prev?.plan || '', '');
+  const prevPlanSec = Number.isFinite(Number(prev?.planSec)) && Number(prev.planSec) > 0
+    ? Math.floor(Number(prev.planSec))
+    : 0;
+  const inPlanSec = Number.isFinite(Number(planSec)) && Number(planSec) > 0
+    ? Math.floor(Number(planSec))
+    : 0;
+
+  let nextPlan = prevPlan;
+  let nextPlanSec = prevPlanSec;
+  if (cleanPlan) {
+    if (!prevPlan || inPlanSec >= prevPlanSec) {
+      nextPlan = cleanPlan;
+      nextPlanSec = Math.max(inPlanSec, prevPlanSec);
+    }
+  }
+  if (!nextHint && !nextPlan) return false;
+  if (prev && prev.hint === nextHint && prev.plan === nextPlan && (prev.planSec || 0) === nextPlanSec) {
+    return false;
+  }
+  cache.knownAccounts[accountKey] = { hint: nextHint, plan: nextPlan, planSec: nextPlanSec };
+  return true;
+}
+
+function buildCodexReattributionContext(cache) {
+  const authOwners7d = [];
+  const switchTimeline = [];
+
+  for (const fe of Object.values(cache.files || {})) {
+    if (!fe || typeof fe !== 'object') continue;
+    const acctKey = CODEX_KEY_RE.test(fe.accountKey || '') ? fe.accountKey : '';
+    const createdSec = fe.createdSec || 0;
+    if (!acctKey || createdSec <= 0) continue;
+
+    const firstStartSec = Math.max(createdSec, fe.firstSec || 0);
+    const sessionPlan = fe.initialPlan || fe.plan || '';
+    switchTimeline.push({ createdSec, accountKey: acctKey, plan: sessionPlan });
+
+    const fileWindows = Object.values(fe.windows || {});
+    let earliest7dObs = Infinity;
+    for (let i = 0; i < fileWindows.length; i += 1) {
+      const w = fileWindows[i];
+      if (!w || w.kind !== '7d' || !(w.resetSec > 0)) continue;
+      const fo = w.firstObservedSec || w.observedAtSec || 0;
+      if (fo > 0 && fo < earliest7dObs) earliest7dObs = fo;
+    }
+
+    const seenResetForFile = new Set();
+    for (let i = 0; i < fileWindows.length; i += 1) {
+      const w = fileWindows[i];
+      if (!w || w.kind !== '7d' || !(w.resetSec > 0)) continue;
+      if (createdSec < w.resetSec - 7 * 86400 - 300 || createdSec > w.resetSec + 300) continue;
+      if (w.plan && fe.initialPlan && w.plan !== fe.initialPlan) continue;
+      const firstObs = w.firstObservedSec || w.observedAtSec || 0;
+      const nearStart = firstObs <= firstStartSec + 3600
+        || (firstObs === earliest7dObs && firstObs <= firstStartSec + 12 * 3600);
+      if (!nearStart) continue;
+      const pool = w.pool || 'codex';
+      const sig = `${pool}|${w.resetSec}`;
+      if (seenResetForFile.has(sig)) continue;
+      seenResetForFile.add(sig);
+      authOwners7d.push({ pool, resetSec: w.resetSec, accountKey: acctKey, plan: w.plan || sessionPlan });
+    }
+
+    for (const day of Object.values(fe.daily || {})) {
+      if (!day || !(day.reset7dSec > 0)) continue;
+      const rSec = day.reset7dSec;
+      if (createdSec < rSec - 7 * 86400 - 300 || createdSec > rSec + 300) continue;
+      if (day.plan && fe.initialPlan && day.plan !== fe.initialPlan) continue;
+      const dFirst = day.firstSec || day.lastSec || 0;
+      if (dFirst > firstStartSec + 3600) continue;
+      const sig = `codex|${rSec}`;
+      if (seenResetForFile.has(sig)) continue;
+      seenResetForFile.add(sig);
+      authOwners7d.push({ pool: 'codex', resetSec: rSec, accountKey: acctKey, plan: day.plan || sessionPlan });
+    }
+  }
+
+  switchTimeline.sort((a, b) => a.createdSec - b.createdSec || a.accountKey.localeCompare(b.accountKey));
+  return { authOwners7d, switchTimeline };
+}
+
+function getCodexReattributionContext(cache, mem) {
+  if (mem?.codexReattrMemo && mem.codexReattrMemo.gen === mem.codexCacheGen) {
+    return mem.codexReattrMemo.ctx;
+  }
+  const ctx = buildCodexReattributionContext(cache);
+  if (mem) mem.codexReattrMemo = { gen: mem.codexCacheGen, ctx };
+  return ctx;
+}
+
+function matchAuthoritative7dOwner(authOwners7d, resetSec, pool, baseAcctKey, targetPlan) {
+  if (!resetSec || resetSec <= 0) return '';
+  let matchedAcct = '';
+  for (let i = 0; i < authOwners7d.length; i += 1) {
+    const owner = authOwners7d[i];
+    if (pool && owner.pool && owner.pool !== pool) continue;
+    if (Math.abs(owner.resetSec - resetSec) > JITTER_TOL_7D_SEC) continue;
+    if (owner.accountKey === baseAcctKey) return '';
+    if (targetPlan && owner.plan && owner.plan !== targetPlan) continue;
+    if (!matchedAcct) {
+      matchedAcct = owner.accountKey;
+    } else if (matchedAcct !== owner.accountKey) {
+      return '';
+    }
+  }
+  return matchedAcct;
+}
+
+function matchSwitchTimeline(timeline, fileCreatedSec, observedSec, baseAcctKey, targetPlan) {
+  if (!targetPlan || observedSec <= fileCreatedSec) return '';
+  let candidateAcct = '';
+  for (let i = timeline.length - 1; i >= 0; i -= 1) {
+    const s = timeline[i];
+    if (s.createdSec > observedSec) continue;
+    if (s.createdSec <= fileCreatedSec) break;
+    if (s.accountKey === baseAcctKey) return '';
+    if (!candidateAcct) {
+      candidateAcct = s.accountKey;
+    } else if (s.accountKey !== candidateAcct) {
+      return '';
+    }
+    if (s.plan) {
+      return s.plan === targetPlan ? candidateAcct : '';
+    }
+  }
+  return '';
+}
+
+function resolveCodexFileAttribution(fe, baseAcctKey, ctx, timeZone) {
+  const createdSec = fe.createdSec || 0;
+  const firstStartSec = Math.max(createdSec, fe.firstSec || 0);
+  const initialPlan = fe.initialPlan || '';
+  const reattributedDays = new Map();
+  const dayAcctMap = new Map();
+  const winAcctMap = new Map();
+
+  const canReattribute = Boolean(createdSec > 0 && CODEX_KEY_RE.test(baseAcctKey || ''));
+
+  const resolveByRules = ({ observedSec, firstObsSec, reset7dSec, pool, plan }) => {
+    if (!canReattribute || !(observedSec > createdSec + 3600)) return baseAcctKey;
+
+    if (reset7dSec > 0) {
+      const predatesCycle = createdSec < reset7dSec - 7 * 86400 - 300;
+      const appearedOnResume = (firstObsSec || observedSec) > firstStartSec + 3600;
+      if (predatesCycle || appearedOnResume) {
+        const ownerB = matchAuthoritative7dOwner(ctx.authOwners7d, reset7dSec, pool, baseAcctKey, plan);
+        if (ownerB) return ownerB;
+      }
+    }
+
+    if (plan && initialPlan && plan !== initialPlan) {
+      const switchB = matchSwitchTimeline(ctx.switchTimeline, createdSec, observedSec, baseAcctKey, plan);
+      if (switchB) return switchB;
+    }
+
+    return baseAcctKey;
+  };
+
+  for (const [date, day] of Object.entries(fe.daily || {})) {
+    if (!day || typeof day !== 'object') continue;
+    const obsSec = day.lastSec || day.firstSec || 0;
+    const firstObsSec = day.firstSec || obsSec;
+    const resolved = resolveByRules({
+      observedSec: obsSec,
+      firstObsSec,
+      reset7dSec: day.reset7dSec || 0,
+      pool: '',
+      plan: day.plan || ''
+    });
+    dayAcctMap.set(date, resolved);
+    if (resolved !== baseAcctKey) reattributedDays.set(date, resolved);
+  }
+
+  const windowsEntries = Object.entries(fe.windows || {});
+  for (let i = 0; i < windowsEntries.length; i += 1) {
+    const [winKey, w] = windowsEntries[i];
+    if (!w || w.kind !== '7d') continue;
+    const obsSec = w.observedAtSec || 0;
+    const firstObsSec = w.firstObservedSec || obsSec;
+    const resolved = resolveByRules({
+      observedSec: obsSec,
+      firstObsSec,
+      reset7dSec: w.resetSec || 0,
+      pool: w.pool || 'codex',
+      plan: w.plan || ''
+    });
+    winAcctMap.set(winKey, resolved);
+    if (resolved !== baseAcctKey) {
+      if (obsSec > 0) {
+        const obsDate = localDateKey(obsSec * 1000, timeZone);
+        if (obsDate && !reattributedDays.has(obsDate)) reattributedDays.set(obsDate, resolved);
+      }
+      for (const d of Object.keys(w.perDay || {})) {
+        if (!reattributedDays.has(d)) reattributedDays.set(d, resolved);
+      }
+    }
+  }
+
+  for (let i = 0; i < windowsEntries.length; i += 1) {
+    const [winKey, w] = windowsEntries[i];
+    if (!w || w.kind !== '5h') continue;
+    const obsSec = w.observedAtSec || 0;
+    let resolved = baseAcctKey;
+    if (canReattribute && obsSec > createdSec + 3600) {
+      const obsDate = localDateKey(obsSec * 1000, timeZone);
+      if (obsDate && reattributedDays.has(obsDate)) {
+        resolved = reattributedDays.get(obsDate);
+      } else {
+        for (const d of Object.keys(w.perDay || {})) {
+          if (reattributedDays.has(d)) {
+            resolved = reattributedDays.get(d);
+            break;
+          }
+        }
+        if (resolved === baseAcctKey) {
+          resolved = resolveByRules({
+            observedSec: obsSec,
+            firstObsSec: w.firstObservedSec || obsSec,
+            reset7dSec: 0,
+            pool: w.pool || 'codex',
+            plan: w.plan || ''
+          });
+        }
+      }
+    }
+    winAcctMap.set(winKey, resolved);
+  }
+
+  return { dayAcctMap, winAcctMap, hasReattributed: reattributedDays.size > 0 };
+}
+
+function ensureCodexCacheScanned(options = {}) {
+  const nowMs = options.nowMs ?? Date.now();
+  const nowSec = Math.floor(nowMs / 1000);
+  const dailyCutoffMs = nowMs - DAILY_RETENTION_SEC * 1000;
+  const cutoffSec = nowSec - RETENTION_SEC;
+  const timeZone = options.timeZone || process.env.TZ || DEFAULT_TIME_ZONE;
+  const stateDir = defaultStateDir(options);
+  const mem = getMemState(stateDir);
+  const codexHome = options.codexHome || resolveCodexHome(options);
+  const sessionsDir = path.join(codexHome, 'sessions');
+
+  const authInfo = readCodexAuth(codexHome, nowSec);
+  const { cache, cacheFile } = loadCodexCache(stateDir, mem);
+
+  const liveFiles = [];
+  walkJsonlFiles(sessionsDir, dailyCutoffMs, liveFiles);
+  const liveSet = new Set();
+  let filesChanged = false;
+  let cacheDirty = false;
+  let readBuf = null;
+
+  for (let i = 0; i < liveFiles.length; i += 1) {
+    const { fp, mtimeMs, size } = liveFiles[i];
+    liveSet.add(fp);
+    const prev = cache.files[fp];
+    if (prev && prev.mtimeMs === mtimeMs && prev.size === size) continue;
+    if (!readBuf) readBuf = Buffer.allocUnsafe(CODEX_CHUNK_BYTES);
+    const updated = scanCodexFileIncremental(fp, { mtimeMs, size }, prev, readBuf, nowSec, cutoffSec, timeZone);
+    if (updated) {
+      cache.files[fp] = updated;
+      filesChanged = true;
+      cacheDirty = true;
+    }
+  }
+
+  for (const fp of Object.keys(cache.files)) {
+    if (!liveSet.has(fp)) {
+      delete cache.files[fp];
+      filesChanged = true;
+      cacheDirty = true;
+    }
+  }
+
+  // Persist knownAccounts ({ [codexKey]: { hint, plan, planSec } }) using reattributed files so
+  // account switches preserve hints/plans and cross-account resumes never poison creator_account_id
+  if (filesChanged) {
+    const reattrCtx = buildCodexReattributionContext(cache);
+    const newestPlanByAcct = new Map();
+    const notePlan = (k, plan, sec) => {
+      if (!CODEX_KEY_RE.test(k || '') || !plan) return;
+      const cur = newestPlanByAcct.get(k);
+      if (!cur || sec >= cur.sec) newestPlanByAcct.set(k, { sec, plan });
+    };
+
+    for (const fe of Object.values(cache.files)) {
+      if (!fe || typeof fe !== 'object') continue;
+      const baseAcctKey = CODEX_KEY_RE.test(fe.accountKey || '') ? fe.accountKey : authInfo.accountKey;
+      if (!CODEX_KEY_RE.test(baseAcctKey || '')) continue;
+      const { dayAcctMap, winAcctMap, hasReattributed } = resolveCodexFileAttribution(fe, baseAcctKey, reattrCtx, timeZone);
+
+      let sawAttributedPlan = false;
+      for (const [date, day] of Object.entries(fe.daily || {})) {
+        if (!day || !day.plan) continue;
+        const k = dayAcctMap.get(date) || baseAcctKey;
+        const sec = day.lastSec || day.firstSec || fe.lastSec || Math.floor((fe.mtimeMs || 0) / 1000);
+        notePlan(k, day.plan, sec);
+        sawAttributedPlan = true;
+      }
+      for (const [winKey, w] of Object.entries(fe.windows || {})) {
+        if (!w || !w.plan) continue;
+        const k = winAcctMap.get(winKey) || baseAcctKey;
+        const sec = w.observedAtSec || w.firstObservedSec || fe.lastSec || Math.floor((fe.mtimeMs || 0) / 1000);
+        notePlan(k, w.plan, sec);
+        sawAttributedPlan = true;
+      }
+      if (!sawAttributedPlan && fe.plan && !hasReattributed) {
+        const sec = fe.lastSec || Math.floor((fe.mtimeMs || 0) / 1000);
+        notePlan(baseAcctKey, fe.plan, sec);
+      }
+    }
+
+    for (const [k, info] of newestPlanByAcct.entries()) {
+      if (recordKnownCodexAccount(cache, k, '', info.plan, info.sec)) cacheDirty = true;
+    }
+  }
+  if (CODEX_KEY_RE.test(authInfo.accountKey || '')) {
+    if (recordKnownCodexAccount(cache, authInfo.accountKey, authInfo.hint, authInfo.plan, authInfo.planSec)) {
+      cacheDirty = true;
+    }
+  }
+
+  if (cacheDirty) {
+    mem.codexCacheGen += 1;
+    mem.codexReattrMemo = null;
+    mem.codexAggMemo = null;
+    mem.codexDailyMemo = null;
+    if (options.persist !== false) {
+      try {
+        writeJsonAtomic(cacheFile, cache);
+        mem.codexCacheStamp = fileStamp(cacheFile);
+      } catch {}
+    }
+  }
+
+  return { cache, authInfo, nowMs, nowSec, cutoffSec, timeZone, mem, cacheDirty };
 }
 
 function codexDailyCostForDay(tsDay) {
@@ -915,59 +1367,11 @@ function codexDailyCostForDay(tsDay) {
 }
 
 function scanCodexQuotaWindows(options = {}) {
-  const nowMs = options.nowMs ?? Date.now();
-  const nowSec = Math.floor(nowMs / 1000);
-  const cutoffMs = nowMs - RETENTION_SEC * 1000;
-  const cutoffSec = nowSec - RETENTION_SEC;
-  const timeZone = options.timeZone || process.env.TZ || DEFAULT_TIME_ZONE;
-  const stateDir = defaultStateDir(options);
-  const mem = getMemState(stateDir);
-  const codexHome = options.codexHome || resolveCodexHome(options);
-  const sessionsDir = path.join(codexHome, 'sessions');
-
-  const authInfo = readCodexAuth(codexHome);
-  const { cache, cacheFile } = loadCodexCache(stateDir, mem);
-
-  const liveFiles = [];
-  walkJsonlFiles(sessionsDir, cutoffMs, liveFiles);
-  const liveSet = new Set();
-  let cacheDirty = false;
-  let readBuf = null;
-
-  for (let i = 0; i < liveFiles.length; i += 1) {
-    const { fp, mtimeMs, size } = liveFiles[i];
-    liveSet.add(fp);
-    const prev = cache.files[fp];
-    if (prev && prev.mtimeMs === mtimeMs && prev.size === size) continue;
-    if (!readBuf) readBuf = Buffer.allocUnsafe(CODEX_CHUNK_BYTES);
-    const updated = scanCodexFileIncremental(fp, { mtimeMs, size }, prev, readBuf, nowSec, cutoffSec, timeZone);
-    if (updated) {
-      cache.files[fp] = updated;
-      cacheDirty = true;
-    }
-  }
-
-  for (const fp of Object.keys(cache.files)) {
-    if (!liveSet.has(fp)) {
-      delete cache.files[fp];
-      cacheDirty = true;
-    }
-  }
-
-  if (cacheDirty) {
-    mem.codexCacheGen += 1;
-    mem.codexAggMemo = null;
-    if (options.persist !== false) {
-      try {
-        writeJsonAtomic(cacheFile, cache);
-        mem.codexCacheStamp = fileStamp(cacheFile);
-      } catch {}
-    }
-  }
+  const { cache, authInfo, nowSec, cutoffSec, timeZone, mem, cacheDirty } = ensureCodexCacheScanned(options);
 
   const dailyRows = Array.isArray(options.historyDaily) ? options.historyDaily : [];
   const lastDaily = dailyRows.length > 0 ? dailyRows[dailyRows.length - 1] : null;
-  const aggKey = `${mem.codexCacheGen}|${authInfo.accountKey}|${authInfo.hint}|${authInfo.plan}|${dailyRows.length}|${lastDaily?.date || ''}:${lastDaily?.cost || 0}:${lastDaily?.tokens || 0}`;
+  const aggKey = `${mem.codexCacheGen}|${authInfo.accountKey}|${authInfo.hint}|${authInfo.plan}|${authInfo.planSec}|${timeZone}|${dailyRows.length}|${lastDaily?.date || ''}:${lastDaily?.cost || 0}:${lastDaily?.tokens || 0}`;
   if (
     !cacheDirty
     && mem.codexAggMemo
@@ -977,28 +1381,42 @@ function scanCodexQuotaWindows(options = {}) {
     return mem.codexAggMemo.result;
   }
 
-  // Group per-file windows by (accountKey, pool, kind)
+  const reattrCtx = getCodexReattributionContext(cache, mem);
+
+  // Group per-file windows by (accountKey, pool, kind) after cross-account resume reattribution
   const grouped = new Map();
-  const accounts = {};
-  const recordAccount = (key, hint, plan) => {
+  const acctMeta = new Map();
+  const recordAccount = (key, hint, plan, planSec) => {
     if (!CODEX_KEY_RE.test(key)) return;
-    const prev = accounts[key];
-    accounts[key] = {
-      provider: 'codex',
-      hint: hint || prev?.hint || '',
-      plan: plan || prev?.plan || ''
-    };
+    let prev = acctMeta.get(key);
+    if (!prev) {
+      prev = { hint: '', plan: '', planSec: 0 };
+      acctMeta.set(key, prev);
+    }
+    const known = cache.knownAccounts?.[key];
+    prev.hint = preferBetterHint(hint || '', preferBetterHint(prev.hint, known?.hint || ''));
+    const sec = Number.isFinite(Number(planSec)) && Number(planSec) > 0 ? Math.floor(Number(planSec)) : 0;
+    if (plan && (!prev.plan || sec >= prev.planSec)) {
+      prev.plan = plan;
+      prev.planSec = Math.max(sec, prev.planSec);
+    }
   };
 
   for (const fileEntry of Object.values(cache.files)) {
-    const acctKey = CODEX_KEY_RE.test(fileEntry.accountKey || '') ? fileEntry.accountKey : authInfo.accountKey;
-    if (!CODEX_KEY_RE.test(acctKey || '')) continue;
-    const hint = acctKey === authInfo.accountKey ? authInfo.hint : '';
-    const defaultPlan = fileEntry.plan || (acctKey === authInfo.accountKey ? authInfo.plan : '');
+    const baseAcctKey = CODEX_KEY_RE.test(fileEntry.accountKey || '') ? fileEntry.accountKey : authInfo.accountKey;
+    if (!CODEX_KEY_RE.test(baseAcctKey || '')) continue;
+    const { winAcctMap, hasReattributed } = resolveCodexFileAttribution(fileEntry, baseAcctKey, reattrCtx, timeZone);
 
-    for (const w of Object.values(fileEntry.windows || {})) {
+    for (const [winKey, w] of Object.entries(fileEntry.windows || {})) {
       if (!w || !Array.isArray(w.pts) || w.pts.length === 0) continue;
       if (w.resetSec < cutoffSec || w.resetSec > nowSec + FUTURE_MAX_SEC) continue;
+      const acctKey = winAcctMap.get(winKey) || baseAcctKey;
+      const known = cache.knownAccounts?.[acctKey];
+      const hint = preferBetterHint(acctKey === authInfo.accountKey ? authInfo.hint : '', known?.hint || '');
+      const baseDefaultPlan = acctKey === baseAcctKey
+        ? (fileEntry.initialPlan || (hasReattributed ? '' : fileEntry.plan) || '')
+        : '';
+      const defaultPlan = baseDefaultPlan || (acctKey === authInfo.accountKey ? authInfo.plan : '') || known?.plan || '';
       const groupKey = `${acctKey}|${w.pool}|${w.kind}`;
       let list = grouped.get(groupKey);
       if (!list) { list = []; grouped.set(groupKey, list); }
@@ -1096,7 +1514,8 @@ function scanCodexQuotaWindows(options = {}) {
         kindTotals.set(d, cur);
       }
 
-      recordAccount(first.accountKey, first.hint, plan);
+      const finalObsSec = observedAtSec || canonStartSec;
+      recordAccount(first.accountKey, first.hint, plan, finalObsSec);
       mergedWindows.push({
         provider: 'codex',
         accountKey: first.accountKey,
@@ -1108,7 +1527,7 @@ function scanCodexQuotaWindows(options = {}) {
         resetSec: canonResetSec,
         plan,
         source: 'codex_jsonl',
-        observedAtSec: observedAtSec || canonStartSec,
+        observedAtSec: finalObsSec,
         pts,
         tokens: Math.max(0, Math.round(tokens)),
         cost: 0,
@@ -1116,6 +1535,28 @@ function scanCodexQuotaWindows(options = {}) {
         _perDay: perDay
       });
     }
+  }
+
+  const accounts = {};
+  for (const [key, meta] of acctMeta.entries()) {
+    const known = cache.knownAccounts?.[key];
+    const isAuthAcct = key === authInfo.accountKey;
+    let resolvedPlan = meta.plan || '';
+    let resolvedPlanSec = meta.planSec || 0;
+    if (known?.plan && (!resolvedPlan || (known.planSec || 0) >= resolvedPlanSec)) {
+      resolvedPlan = known.plan;
+      resolvedPlanSec = Math.max(known.planSec || 0, resolvedPlanSec);
+    }
+    if (isAuthAcct && authInfo.plan && (!resolvedPlan || (authInfo.planSec || 0) >= resolvedPlanSec)) {
+      resolvedPlan = authInfo.plan;
+      resolvedPlanSec = authInfo.planSec || resolvedPlanSec;
+    }
+    accounts[key] = {
+      provider: 'codex',
+      hint: preferBetterHint(isAuthAcct ? authInfo.hint : '', preferBetterHint(meta.hint, known?.hint || '')),
+      plan: cleanLabel(resolvedPlan, ''),
+      planUpdatedAt: resolvedPlanSec > 0 ? new Date(resolvedPlanSec * 1000).toISOString() : ''
+    };
   }
 
   // Scale USD cost proportionally from latestHistoryDaily
@@ -1142,6 +1583,264 @@ function scanCodexQuotaWindows(options = {}) {
   const result = { accounts, windows: mergedWindows };
   mem.codexAggMemo = { key: aggKey, nowSec, result };
   return result;
+}
+
+function collectCodexAccountDaily(options = {}) {
+  const { cache, authInfo, timeZone, mem, cacheDirty } = ensureCodexCacheScanned(options);
+  const dailyRows = Array.isArray(options.historyDaily) ? options.historyDaily : [];
+  const lastDaily = dailyRows.length > 0 ? dailyRows[dailyRows.length - 1] : null;
+  const memoKey = `${mem.codexCacheGen}|${authInfo.accountKey}|${authInfo.hint}|${authInfo.plan}|${authInfo.planSec}|${timeZone}|${dailyRows.length}|${lastDaily?.date || ''}:${lastDaily?.cost || 0}:${lastDaily?.tokens || 0}`;
+  if (
+    !cacheDirty
+    && mem.codexDailyMemo
+    && mem.codexDailyMemo.key === memoKey
+    && mem.codexDailyMemo.historyRef === options.historyDaily
+  ) {
+    return mem.codexDailyMemo.result;
+  }
+
+  const reattrCtx = getCodexReattributionContext(cache, mem);
+  const rawByDate = new Map();
+  const acctTimes = new Map();
+
+  for (const fileEntry of Object.values(cache.files)) {
+    if (!fileEntry || typeof fileEntry !== 'object') continue;
+    const baseAcctKey = CODEX_KEY_RE.test(fileEntry.accountKey || '') ? fileEntry.accountKey : authInfo.accountKey;
+    if (!CODEX_KEY_RE.test(baseAcctKey || '')) continue;
+
+    const fileDaily = fileEntry.daily;
+    if (!fileDaily || typeof fileDaily !== 'object') continue;
+    const { dayAcctMap, hasReattributed } = resolveCodexFileAttribution(fileEntry, baseAcctKey, reattrCtx, timeZone);
+
+    for (const [date, day] of Object.entries(fileDaily)) {
+      if (!day || !(day.tokens > 0)) continue;
+      const acctKey = dayAcctMap.get(date) || baseAcctKey;
+      let byAcct = rawByDate.get(date);
+      if (!byAcct) { byAcct = new Map(); rawByDate.set(date, byAcct); }
+      let bucket = byAcct.get(acctKey);
+      if (!bucket) {
+        bucket = {
+          tokens: 0,
+          messages: 0,
+          inputTokens: 0,
+          cacheReadTokens: 0,
+          cacheWriteTokens: 0,
+          outputTokens: 0,
+          perModel: {}
+        };
+        byAcct.set(acctKey, bucket);
+      }
+      bucket.tokens += day.tokens || 0;
+      bucket.messages += day.messages || 0;
+      bucket.inputTokens += day.inputTokens || 0;
+      bucket.cacheReadTokens += day.cacheReadTokens || 0;
+      bucket.cacheWriteTokens += day.cacheWriteTokens || 0;
+      bucket.outputTokens += day.outputTokens || 0;
+
+      for (const [modelName, m] of Object.entries(day.perModel || {})) {
+        if (!m || !(m.tokens > 0)) continue;
+        let pm = bucket.perModel[modelName];
+        if (!pm) {
+          pm = { tokens: 0, inputTokens: 0, cacheReadTokens: 0, cacheWriteTokens: 0, outputTokens: 0 };
+          bucket.perModel[modelName] = pm;
+        }
+        pm.tokens += m.tokens || 0;
+        pm.inputTokens += m.inputTokens || 0;
+        pm.cacheReadTokens += m.cacheReadTokens || 0;
+        pm.cacheWriteTokens += m.cacheWriteTokens || 0;
+        pm.outputTokens += m.outputTokens || 0;
+      }
+
+      const dFirst = day.firstSec || day.lastSec || fileEntry.firstSec || (fileEntry.mtimeMs ? Math.floor(fileEntry.mtimeMs / 1000) : 0);
+      const dLast = day.lastSec || day.firstSec || fileEntry.lastSec || (fileEntry.mtimeMs ? Math.floor(fileEntry.mtimeMs / 1000) : 0);
+      const dPlan = day.plan || (acctKey === baseAcctKey ? (fileEntry.initialPlan || (hasReattributed ? '' : fileEntry.plan) || '') : '');
+      let meta = acctTimes.get(acctKey);
+      if (!meta) {
+        meta = { firstSec: 0, lastSec: 0, plan: '', planSec: 0 };
+        acctTimes.set(acctKey, meta);
+      }
+      if (dFirst > 0 && (!meta.firstSec || dFirst < meta.firstSec)) meta.firstSec = dFirst;
+      if (dLast > 0 && dLast > meta.lastSec) meta.lastSec = dLast;
+      if (dPlan && dLast >= meta.planSec) {
+        meta.plan = dPlan;
+        meta.planSec = dLast;
+      }
+    }
+  }
+
+  const tokscaleByDate = new Map(dailyRows.map((row) => [row.date, row]));
+  const dailyByDate = new Map();
+  const sortedDates = [...rawByDate.keys()].sort();
+
+  for (const date of sortedDates) {
+    const byAcct = rawByDate.get(date);
+    if (!byAcct || byAcct.size === 0) continue;
+    const tsDay = tokscaleByDate.get(date);
+    const codexDay = codexDailyCostForDay(tsDay);
+    const tsModels = tsDay?.perModel || {};
+
+    const modelWeightTotals = new Map();
+    const modelTokenTotals = new Map();
+    let dayWeightTotal = 0;
+    for (const bucket of byAcct.values()) {
+      for (const [model, m] of Object.entries(bucket.perModel)) {
+        const w = weightedUnits(m) || m.tokens;
+        modelWeightTotals.set(model, (modelWeightTotals.get(model) || 0) + w);
+        modelTokenTotals.set(model, (modelTokenTotals.get(model) || 0) + m.tokens);
+        dayWeightTotal += w;
+      }
+    }
+
+    const dayOut = {};
+    let rawDayCostSum = 0;
+    for (const [acctKey, bucket] of byAcct.entries()) {
+      const perModelOut = {};
+      let acctCost = 0;
+      for (const [model, m] of Object.entries(bucket.perModel)) {
+        const tsModel = tsModels[model];
+        let mCost = 0;
+        if (tsModel && tsModel.cost > 0 && tsModel.tokens > 0) {
+          const totalMWeight = modelWeightTotals.get(model) || 1;
+          const totalMTokens = modelTokenTotals.get(model) || 1;
+          const codexModelCost = tsModel.tokens > totalMTokens
+            ? tsModel.cost * (totalMTokens / tsModel.tokens)
+            : tsModel.cost;
+          const w = weightedUnits(m) || m.tokens;
+          mCost = codexModelCost * (w / totalMWeight);
+        } else if (codexDay && codexDay.cost > 0 && dayWeightTotal > 0) {
+          const w = weightedUnits(m) || m.tokens;
+          mCost = codexDay.cost * (w / dayWeightTotal);
+        }
+        acctCost += mCost;
+        perModelOut[model] = {
+          tokens: Math.max(0, Math.round(m.tokens)),
+          cost: mCost,
+          cacheReadTokens: Math.max(0, Math.round(m.cacheReadTokens)),
+          cacheWriteTokens: Math.max(0, Math.round(m.cacheWriteTokens)),
+          outputTokens: Math.max(0, Math.round(m.outputTokens)),
+          unclassifiedTokens: 0
+        };
+      }
+      rawDayCostSum += acctCost;
+      dayOut[acctKey] = {
+        tokens: Math.max(0, Math.round(bucket.tokens)),
+        cost: acctCost,
+        messages: Math.max(0, Math.round(bucket.messages)),
+        cacheReadTokens: Math.max(0, Math.round(bucket.cacheReadTokens)),
+        cacheWriteTokens: Math.max(0, Math.round(bucket.cacheWriteTokens)),
+        outputTokens: Math.max(0, Math.round(bucket.outputTokens)),
+        unclassifiedTokens: 0,
+        perModel: perModelOut
+      };
+    }
+
+    if (codexDay && codexDay.cost > 0 && rawDayCostSum > 0) {
+      const scale = codexDay.cost / rawDayCostSum;
+      for (const entry of Object.values(dayOut)) {
+        entry.cost = Math.round(entry.cost * scale * 1e8) / 1e8;
+        for (const m of Object.values(entry.perModel)) {
+          m.cost = Math.round(m.cost * scale * 1e8) / 1e8;
+        }
+      }
+    } else {
+      for (const entry of Object.values(dayOut)) {
+        entry.cost = Math.round(entry.cost * 1e8) / 1e8;
+        for (const m of Object.values(entry.perModel)) {
+          m.cost = Math.round(m.cost * 1e8) / 1e8;
+        }
+      }
+    }
+
+    dailyByDate.set(date, dayOut);
+  }
+
+  const accounts = {};
+  for (const [acctKey, meta] of acctTimes.entries()) {
+    const known = cache.knownAccounts?.[acctKey];
+    const isAuthAcct = acctKey === authInfo.accountKey;
+    const hint = preferBetterHint(isAuthAcct ? authInfo.hint : '', known?.hint || '');
+    let resolvedPlan = meta.plan || '';
+    let resolvedPlanSec = meta.planSec || 0;
+    if (known?.plan && (!resolvedPlan || (known.planSec || 0) >= resolvedPlanSec)) {
+      resolvedPlan = known.plan;
+      resolvedPlanSec = Math.max(known.planSec || 0, resolvedPlanSec);
+    }
+    if (isAuthAcct && authInfo.plan && (!resolvedPlan || (authInfo.planSec || 0) >= resolvedPlanSec)) {
+      resolvedPlan = authInfo.plan;
+      resolvedPlanSec = authInfo.planSec || resolvedPlanSec;
+    }
+    accounts[acctKey] = {
+      hint,
+      provider: 'codex',
+      plan: cleanLabel(resolvedPlan, ''),
+      planUpdatedAt: resolvedPlanSec > 0 ? new Date(resolvedPlanSec * 1000).toISOString() : '',
+      firstSeen: meta.firstSec ? new Date(meta.firstSec * 1000).toISOString() : null,
+      lastSeen: meta.lastSec ? new Date(meta.lastSec * 1000).toISOString() : null
+    };
+  }
+  if (
+    CODEX_KEY_RE.test(authInfo.accountKey || '')
+    && authInfo.plan
+    && !Object.hasOwn(accounts, authInfo.accountKey)
+  ) {
+    const known = cache.knownAccounts?.[authInfo.accountKey];
+    let resolvedPlan = authInfo.plan;
+    let resolvedPlanSec = authInfo.planSec || 0;
+    if (known?.plan && (known.planSec || 0) > resolvedPlanSec) {
+      resolvedPlan = known.plan;
+      resolvedPlanSec = known.planSec;
+    }
+    accounts[authInfo.accountKey] = {
+      hint: preferBetterHint(authInfo.hint, known?.hint || ''),
+      provider: 'codex',
+      plan: cleanLabel(resolvedPlan, ''),
+      planUpdatedAt: resolvedPlanSec > 0 ? new Date(resolvedPlanSec * 1000).toISOString() : '',
+      firstSeen: '',
+      lastSeen: ''
+    };
+  }
+
+  const result = { accounts, dailyByDate };
+  mem.codexDailyMemo = { key: memoKey, historyRef: options.historyDaily, result };
+  return result;
+}
+
+function getKnownAgyPlans(stateDirOrOptions) {
+  const resolved = typeof stateDirOrOptions === 'string' && stateDirOrOptions.trim()
+    ? path.resolve(stateDirOrOptions)
+    : defaultStateDir(stateDirOrOptions && typeof stateDirOrOptions === 'object' ? stateDirOrOptions : {});
+  const mem = getMemState(resolved);
+  const { state } = loadAgyWindowState(resolved, mem);
+  const plans = {};
+  for (const [key, meta] of Object.entries(state?.accounts || {})) {
+    if (!AGY_KEY_RE.test(key)) continue;
+    const plan = cleanLabel(meta?.plan || '', '');
+    if (!plan) continue;
+    const pSec = (Number.isFinite(Number(meta?.planSec)) && Number(meta.planSec) > 0)
+      ? Math.floor(Number(meta.planSec))
+      : (Number.isFinite(Number(meta?.lastSeenSec)) && Number(meta.lastSeenSec) > 0 ? Math.floor(Number(meta.lastSeenSec)) : 0);
+    plans[key] = {
+      plan,
+      planUpdatedAt: pSec > 0 ? new Date(pSec * 1000).toISOString() : ''
+    };
+  }
+  for (const w of state?.windows || []) {
+    if (!w || !AGY_KEY_RE.test(w.accountKey || '')) continue;
+    const plan = cleanLabel(w.plan || '', '');
+    if (!plan) continue;
+    const wSec = Number.isFinite(Number(w.observedAtSec)) && Number(w.observedAtSec) > 0
+      ? Math.floor(Number(w.observedAtSec))
+      : (Number.isFinite(Number(w.startSec)) && Number(w.startSec) > 0 ? Math.floor(Number(w.startSec)) : 0);
+    const prev = plans[w.accountKey];
+    const prevSec = prev?.planUpdatedAt ? Math.floor(Date.parse(prev.planUpdatedAt) / 1000) : 0;
+    if (!prev || wSec > prevSec) {
+      plans[w.accountKey] = {
+        plan,
+        planUpdatedAt: wSec > 0 ? new Date(wSec * 1000).toISOString() : ''
+      };
+    }
+  }
+  return plans;
 }
 
 // --- Antigravity Multi-Account Live Probes + 429 Anchors + Persistent State ---
@@ -1238,6 +1937,22 @@ function readOauthTokenEntry(filePath) {
     expiresAt: parseExpiryMs(tok.expiry ?? tok.expiry_date ?? tok.expires_at ?? data.expiry),
     idToken,
     projectId: String(data.project_id || data.projectId || '').trim()
+  };
+}
+
+function extractAgyAccountPlan(snapshot, source, nowSec) {
+  if (!snapshot || typeof snapshot !== 'object') return null;
+  const email = normalizeEmail(snapshot.accountEmail || '');
+  const accountKey = agyAccountKey(email);
+  if (!accountKey) return null;
+  const plan = cleanLabel(snapshot.accountPlan || '', '');
+  if (!plan) return null;
+  return {
+    accountKey,
+    hint: maskEmailHint(email),
+    plan,
+    observedAtSec: nowSec,
+    source
   };
 }
 
@@ -1464,23 +2179,46 @@ function loadAgyWindowState(stateDir, mem) {
   return { state, stateFile };
 }
 
+function mergeAgyAccountMeta(state, entry, nowSec) {
+  if (!entry || !AGY_KEY_RE.test(entry.accountKey || '')) return false;
+  const prevAcct = state.accounts[entry.accountKey];
+  const nextHint = preferBetterHint(entry.hint || '', prevAcct?.hint || '');
+  const cleanPlan = cleanLabel(entry.plan || '', '');
+  const prevPlan = cleanLabel(prevAcct?.plan || '', '');
+  const prevPlanSec = Number.isFinite(Number(prevAcct?.planSec)) && Number(prevAcct.planSec) > 0
+    ? Math.floor(Number(prevAcct.planSec))
+    : 0;
+  const obsSec = Number.isFinite(Number(entry.observedAtSec)) && Number(entry.observedAtSec) > 0
+    ? Math.floor(Number(entry.observedAtSec))
+    : nowSec;
+  let nextPlan = prevPlan;
+  let nextPlanSec = prevPlanSec;
+  if (cleanPlan) {
+    if (!prevPlan || obsSec >= prevPlanSec) {
+      nextPlan = cleanPlan;
+      nextPlanSec = Math.max(obsSec, prevPlanSec);
+    }
+  }
+  const needsPlanSecBackfill = Boolean(nextPlan && !prevPlanSec && nextPlanSec > 0);
+  if (prevAcct && prevAcct.hint === nextHint && prevAcct.plan === nextPlan && !needsPlanSecBackfill) {
+    return false;
+  }
+  state.accounts[entry.accountKey] = {
+    provider: 'antigravity',
+    hint: nextHint,
+    plan: nextPlan,
+    planSec: nextPlanSec,
+    lastSeenSec: Math.max(prevAcct?.lastSeenSec || 0, obsSec)
+  };
+  return true;
+}
+
 function mergeAgyObservationIntoState(state, obs, nowSec, cutoffSec) {
   if (!obs || !AGY_KEY_RE.test(obs.accountKey || '')) return false;
   if (obs.resetSec < cutoffSec || obs.resetSec > nowSec + FUTURE_MAX_SEC) return false;
 
-  let dirty = false;
-  const prevAcct = state.accounts[obs.accountKey];
-  const nextHint = preferBetterHint(obs.hint, prevAcct?.hint || '');
-  const nextPlan = obs.plan || prevAcct?.plan || '';
-  if (!prevAcct || prevAcct.hint !== nextHint || prevAcct.plan !== nextPlan) {
-    state.accounts[obs.accountKey] = {
-      provider: 'antigravity',
-      hint: nextHint,
-      plan: nextPlan,
-      lastSeenSec: Math.max(prevAcct?.lastSeenSec || 0, obs.observedAtSec || nowSec)
-    };
-    dirty = true;
-  }
+  let dirty = mergeAgyAccountMeta(state, obs, nowSec);
+  const nextPlan = state.accounts[obs.accountKey]?.plan || '';
 
   const tol = jitterToleranceForKind(obs.kind);
   let target = null;
@@ -1623,6 +2361,7 @@ async function probeAgyLiveSnapshots(sources, options = {}) {
 
   const { oauthMod, probeMod, cliQuotaMod } = loadTokenMonitorAgyHelpers(options);
   const readings = [];
+  const rawPlans = [];
   const tasks = [];
 
   // Tier 1: Direct OAuth HTTPS in parallel across all discovered OAuth files (read-only, in-memory refresh only)
@@ -1676,7 +2415,11 @@ async function probeAgyLiveSnapshots(sources, options = {}) {
             } catch {}
           }
           const finalSnap = snap ? { ...snap, accountEmail: snap.accountEmail || email } : null;
-          return { tier: 'oauth', items: extractAgyWindowsFromSnapshot(finalSnap, 'oauth', nowSec) };
+          return {
+            tier: 'oauth',
+            items: extractAgyWindowsFromSnapshot(finalSnap, 'oauth', nowSec),
+            accountPlan: extractAgyAccountPlan(finalSnap, 'oauth', nowSec)
+          };
         })());
       }
     }
@@ -1695,7 +2438,7 @@ async function probeAgyLiveSnapshots(sources, options = {}) {
         env,
         platform
       });
-      if (!snap) return { tier: 'rpc', items: [] };
+      if (!snap) return { tier: 'rpc', items: [], accountPlan: null };
       const rpcEmail = normalizeEmail(snap.accountEmail || '');
       if (rpcEmail) {
         try {
@@ -1713,17 +2456,20 @@ async function probeAgyLiveSnapshots(sources, options = {}) {
         } catch {}
       }
       const accountEmail = rpcEmail || resolveIdeFallbackEmail(sources);
+      const rpcSnap = { ...snap, accountEmail };
       return {
         tier: 'rpc',
-        items: extractAgyWindowsFromSnapshot({ ...snap, accountEmail }, 'rpc', nowSec)
+        items: extractAgyWindowsFromSnapshot(rpcSnap, 'rpc', nowSec),
+        accountPlan: extractAgyAccountPlan(rpcSnap, 'rpc', nowSec)
       };
     })());
   }
 
   const settled = await Promise.allSettled(tasks);
   for (const res of settled) {
-    if (res.status === 'fulfilled' && Array.isArray(res.value?.items)) {
-      readings.push(...res.value.items);
+    if (res.status === 'fulfilled' && res.value) {
+      if (Array.isArray(res.value.items)) readings.push(...res.value.items);
+      if (res.value.accountPlan) rawPlans.push(res.value.accountPlan);
     }
   }
 
@@ -1736,7 +2482,10 @@ async function probeAgyLiveSnapshots(sources, options = {}) {
   ) {
     const desktopEmail = resolveIdeFallbackEmail(sources);
     const desktopKey = agyAccountKey(desktopEmail);
-    const alreadyCovered = desktopKey && readings.some((r) => r.accountKey === desktopKey);
+    const alreadyCovered = desktopKey && (
+      readings.some((r) => r.accountKey === desktopKey)
+      || rawPlans.some((p) => p.accountKey === desktopKey)
+    );
     if (desktopKey && !alreadyCovered) {
       try {
         const signal = typeof AbortSignal.timeout === 'function'
@@ -1744,7 +2493,10 @@ async function probeAgyLiveSnapshots(sources, options = {}) {
           : undefined;
         const cliSnap = await cliQuotaMod.readAntigravityCliQuota({ env, signal });
         if (cliSnap) {
-          readings.push(...extractAgyWindowsFromSnapshot({ ...cliSnap, accountEmail: desktopEmail }, 'cli', nowSec));
+          const fullCliSnap = { ...cliSnap, accountEmail: desktopEmail };
+          readings.push(...extractAgyWindowsFromSnapshot(fullCliSnap, 'cli', nowSec));
+          const cliPlan = extractAgyAccountPlan(fullCliSnap, 'cli', nowSec);
+          if (cliPlan) rawPlans.push(cliPlan);
         }
       } catch {}
     }
@@ -1759,7 +2511,14 @@ async function probeAgyLiveSnapshots(sources, options = {}) {
       deduped.set(k, r);
     }
   }
-  return [...deduped.values()];
+  const dedupedPlans = new Map();
+  for (const p of rawPlans) {
+    const prev = dedupedPlans.get(p.accountKey);
+    if (!prev || (SOURCE_PRIORITY[p.source] || 0) > (SOURCE_PRIORITY[prev.source] || 0)) {
+      dedupedPlans.set(p.accountKey, p);
+    }
+  }
+  return { readings: [...deduped.values()], accountPlans: [...dedupedPlans.values()] };
 }
 
 function attributeAgyWindowUsage(windows, options = {}) {
@@ -1780,6 +2539,10 @@ function attributeAgyWindowUsage(windows, options = {}) {
     env: options.env,
     homeDir: options.homeDir,
     platform: options.platform,
+    timeZone: options.timeZone,
+    nowMs: options.nowMs,
+    ensureFresh: true,
+    persist: false,
     minTsSec,
     maxTsSec
   });
@@ -1943,6 +2706,7 @@ async function collectAgyQuotaWindows(options = {}) {
     const hasInjectedMocks = Boolean(options.oauthMod || options.probeMod || options.cliQuotaMod);
     const probeKey = `${options.homeDir || ''}|${sources.cliOauthFiles.join(',')}|${sources.ideStates.join(',')}`;
     let liveReadings;
+    let livePlans;
     if (
       memoTtlMs > 0
       && !hasInjectedMocks
@@ -1952,10 +2716,18 @@ async function collectAgyQuotaWindows(options = {}) {
       && (nowMs - mem.liveProbeMemo.atMs) < memoTtlMs
     ) {
       liveReadings = mem.liveProbeMemo.readings;
+      livePlans = mem.liveProbeMemo.accountPlans || [];
     } else {
-      liveReadings = await probeAgyLiveSnapshots(sources, { ...options, stateDir, nowMs });
+      const probed = await probeAgyLiveSnapshots(sources, { ...options, stateDir, nowMs });
+      liveReadings = Array.isArray(probed?.readings) ? probed.readings : [];
+      livePlans = Array.isArray(probed?.accountPlans) ? probed.accountPlans : [];
       if (memoTtlMs > 0 && !hasInjectedMocks) {
-        mem.liveProbeMemo = { key: probeKey, atMs: nowMs, readings: liveReadings };
+        mem.liveProbeMemo = { key: probeKey, atMs: nowMs, readings: liveReadings, accountPlans: livePlans };
+      }
+    }
+    for (const planEntry of livePlans) {
+      if (mergeAgyAccountMeta(state, planEntry, nowSec)) {
+        stateDirty = true;
       }
     }
     for (const obs of liveReadings) {
@@ -2008,16 +2780,37 @@ async function collectAgyQuotaWindows(options = {}) {
   }
 
   // 4. Build output windows and attribute exact (tokens, cost, messages) from agy-accounts cache
-  const accounts = {};
+  const acctBuild = new Map();
   const windows = [];
   for (const w of state.windows) {
     if (!AGY_KEY_RE.test(w.accountKey || '')) continue;
     const acct = state.accounts[w.accountKey] || {};
-    accounts[w.accountKey] = {
-      provider: 'antigravity',
-      hint: acct.hint || '',
-      plan: w.plan || acct.plan || ''
-    };
+    const acctPlan = cleanLabel(acct.plan || '', '');
+    const acctPlanSec = (Number.isFinite(Number(acct.planSec)) && Number(acct.planSec) > 0)
+      ? Math.floor(Number(acct.planSec))
+      : (acctPlan && Number.isFinite(Number(acct.lastSeenSec)) && Number(acct.lastSeenSec) > 0 ? Math.floor(Number(acct.lastSeenSec)) : 0);
+    const winPlan = cleanLabel(w.plan || '', '');
+    const winPlanSec = w.observedAtSec || w.startSec || 0;
+    let resolvedPlan = winPlan || acctPlan;
+    let resolvedPlanSec = winPlan ? winPlanSec : acctPlanSec;
+    if (acctPlan && (!resolvedPlan || acctPlanSec >= resolvedPlanSec)) {
+      resolvedPlan = acctPlan;
+      resolvedPlanSec = acctPlanSec;
+    }
+    const prevOut = acctBuild.get(w.accountKey);
+    if (!prevOut) {
+      acctBuild.set(w.accountKey, {
+        hint: acct.hint || '',
+        plan: resolvedPlan,
+        planSec: resolvedPlan ? resolvedPlanSec : 0
+      });
+    } else {
+      prevOut.hint = preferBetterHint(acct.hint || '', prevOut.hint);
+      if (resolvedPlan && (!prevOut.plan || resolvedPlanSec >= prevOut.planSec)) {
+        prevOut.plan = resolvedPlan;
+        prevOut.planSec = resolvedPlanSec;
+      }
+    }
     windows.push({
       provider: 'antigravity',
       accountKey: w.accountKey,
@@ -2027,7 +2820,7 @@ async function collectAgyQuotaWindows(options = {}) {
       windowMin: w.windowMin,
       startSec: w.startSec,
       resetSec: w.resetSec,
-      plan: w.plan || acct.plan || '',
+      plan: winPlan || acctPlan || '',
       source: w.source,
       observedAtSec: w.observedAtSec || w.startSec,
       pts: w.pts.map(([dt, u]) => [dt, u]),
@@ -2035,6 +2828,29 @@ async function collectAgyQuotaWindows(options = {}) {
       cost: 0,
       messages: 0
     });
+  }
+  const accounts = {};
+  for (const [key, meta] of acctBuild.entries()) {
+    accounts[key] = {
+      provider: 'antigravity',
+      hint: meta.hint,
+      plan: meta.plan,
+      planUpdatedAt: meta.plan && meta.planSec > 0 ? new Date(meta.planSec * 1000).toISOString() : ''
+    };
+  }
+  for (const [key, acct] of Object.entries(state.accounts || {})) {
+    if (!AGY_KEY_RE.test(key) || Object.hasOwn(accounts, key)) continue;
+    const plan = cleanLabel(acct?.plan || '', '');
+    if (!plan) continue;
+    const pSec = (Number.isFinite(Number(acct.planSec)) && Number(acct.planSec) > 0)
+      ? Math.floor(Number(acct.planSec))
+      : (Number.isFinite(Number(acct.lastSeenSec)) && Number(acct.lastSeenSec) > 0 ? Math.floor(Number(acct.lastSeenSec)) : 0);
+    accounts[key] = {
+      provider: 'antigravity',
+      hint: acct.hint || '',
+      plan,
+      planUpdatedAt: pSec > 0 ? new Date(pSec * 1000).toISOString() : ''
+    };
   }
 
   attributeAgyWindowUsage(windows, { ...options, stateDir });
@@ -2089,8 +2905,8 @@ function windowIdentityKey(w) {
   return `${w.provider}|${w.accountKey}|${w.pool}|${w.kind}|${w.resetSec}`;
 }
 
-function hashWindowEntry(w, accountHint = '') {
-  const sig = JSON.stringify([
+function hashWindowEntry(w, accountHint = '', accountPlan = '') {
+  const fields = [
     w.startSec,
     w.resetSec,
     w.poolLabel,
@@ -2101,8 +2917,9 @@ function hashWindowEntry(w, accountHint = '') {
     w.cost,
     w.messages,
     accountHint || ''
-  ]);
-  return crypto.createHash('sha256').update(sig).digest('base64url').slice(0, 16);
+  ];
+  if (accountPlan && accountPlan !== w.plan) fields.push(accountPlan);
+  return crypto.createHash('sha256').update(JSON.stringify(fields)).digest('base64url').slice(0, 16);
 }
 
 function getAckedHash(ackedWindowHashes, key) {
@@ -2134,11 +2951,15 @@ function trimQuotaWindowsToBudget(payload, maxBytes, collectWindowHashes) {
       if (keptKeys.size >= MAX_ACCOUNTS_PER_REQ) continue;
       keptKeys.add(k);
       const meta = allAccounts[k] || {};
-      out[k] = {
+      const entry = {
         provider: winList[i].provider,
         hint: String(meta.hint || '').slice(0, 80),
         plan: cleanLabel(meta.plan || winList[i].plan || '', '')
       };
+      if (typeof meta.planUpdatedAt === 'string' && meta.planUpdatedAt && Number.isFinite(Date.parse(meta.planUpdatedAt))) {
+        entry.planUpdatedAt = meta.planUpdatedAt;
+      }
+      out[k] = entry;
     }
     return { accounts: out, keptKeys };
   };
@@ -2229,7 +3050,8 @@ async function collectQuotaWindowsPayload(options = {}) {
 
   for (const w of sanitized) {
     const key = windowIdentityKey(w);
-    const digest = hashWindowEntry(w, rawCollected.accounts[w.accountKey]?.hint || '');
+    const acctMeta = rawCollected.accounts[w.accountKey];
+    const digest = hashWindowEntry(w, acctMeta?.hint || '', acctMeta?.plan || '');
     if (ackedWindowHashes && getAckedHash(ackedWindowHashes, key) === digest) {
       continue;
     }
@@ -2249,6 +3071,7 @@ async function collectQuotaWindowsPayload(options = {}) {
 
 module.exports = {
   QUOTA_ACCOUNT_KEY_RE,
+  CODEX_CACHE_VERSION,
   agyAccountKey,
   codexAccountKey,
   maskEmailHint,
@@ -2265,6 +3088,8 @@ module.exports = {
   parseLog429File,
   readCodexAuth,
   scanCodexQuotaWindows,
+  collectCodexAccountDaily,
+  getKnownAgyPlans,
   resolveIdeFallbackEmail,
   extractAgyWindowsFromSnapshot,
   collectAgyQuotaWindows,

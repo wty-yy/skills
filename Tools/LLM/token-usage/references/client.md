@@ -36,22 +36,24 @@ npm run preview
 - **开关、换行规范与测试**：可在 `.env` 中设置 `TOKEN_MONITOR_AUTO_UPDATE=0` 关闭自动更新（`--dry-run` 与 `--accounts` 模式自动跳过）。仓库通过 `assets/client/.gitattributes`（`*.cjs text eol=lf`）与 `manage.py` 二进制写入统一标准化 `.cjs` 为纯 LF，避免 Windows `autocrlf` 导致与服务端 `client-release` 规范哈希不一致。在客户端目录运行 `npm test`（执行 `node --test name.test.cjs agy-accounts.test.cjs updater.test.cjs quota-windows.test.cjs`，在 Windows 下完整隔离 `USERPROFILE`/`APPDATA`/`LOCALAPPDATA`）可验证全套客户端逻辑。
 - **已有机器原地升级**：若本机已存在指向目标 Hub 的采集器，**必须**在原目录原地升级并保留原有 `.env` 与 `TOKEN_MONITOR_DEVICE_ID`（不要新建第二个采集器或更换设备 ID）；升级到含 `updater.cjs` 的版本后，后续客户端脚本升级将自动完成，无需再手动跑 skill。
 
-### 多 Antigravity（AGY）账号自动识别（支持切号与同机双开）
+### 多 Antigravity（AGY）与 Codex 账号自动识别（支持切号与同机双开）
 
-客户端内置 `agy-accounts.cjs`，随 `run.cjs` 自动启用（无需手动切号命令；如需关闭可在 `.env` 设置 `TOKEN_MONITOR_AGY_ACCOUNTS_ENABLED=0`）：
+客户端内置 `agy-accounts.cjs`（与 `quota-windows.cjs` 联动），随 `run.cjs` 自动启用（无需手动切号命令；如需关闭可在 `.env` 设置 `TOKEN_MONITOR_AGY_ACCOUNTS_ENABLED=0`）：
 - **AGY CLI 单号切换与同机多开（如 `agy` + `agy2`）**：自动读取主目录 `~/.gemini/antigravity-cli/log/cli-*.log`、自动发现 `~/.agy*-home/.gemini/antigravity-cli/log/`（亦可通过 `--agy-homes` 或 `.env` 中 `TOKEN_MONITOR_AGY_HOMES=路径1,路径2` 指定自定义多配置目录），结合对话 `.db` 中 `gen_metadata`、`steps.metadata` 时间戳与 `root_cascade_id`（子 Agent / Swarm 自动继承父会话归属），即使同一会话在不同时间切换不同 Gmail 也能按每次生成精准拆分。
 - **AGY IDE 跨平台切号（兼容 Antigravity 2.0）**：自动每 30 秒轻量检测 `state.vscdb`（含 `-wal`）及 Antigravity 2.0 `app_storage.json`（提取 `agy.onboarding.lastLoginUsername`，跨平台覆盖 Linux `~/.config/Antigravity/...`、macOS `~/Library/Application Support/Antigravity/...`、Windows `%APPDATA%\Antigravity\...`）修改时间，按最新来源原子更新本地切号时间线（`state/agy-auth-timeline.json`），将后续 IDE 会话自动归属到对应账号；启用追踪前的历史 IDE 会话诚实计入 `unattributed`，不误归当前账号。
-- **低开销与隐私脱敏**：本地在 `state/agy-account-cache.json` 使用**无损 v2 增量缓存**（模型索引表 + 提升 `rootCascadeId` + 秒级时间戳 + 内存态缓存 + WAL 感知 SQLite 校验与读取失败不投毒），缓存体积减半且热扫描低于 20 ms；上传时仅携带确定性哈希 ID（`agy_<12位sha256>`，同一邮箱在不同用户/不同电脑上生成相同 ID，便于服务端自动汇总共享号）和完整域名脱敏提示（统一 `aa***aa@domain.tld`：前缀长度 `>=6` 为 `ab***ef@domain.tld`，长度 `5` 为 `ab***e@domain.tld`，长度 `3–4` 为 `ab***@domain.tld`，长度 `2` 为 `a***@domain.tld`，长度 `1` 为 `***@domain.tld`；合并时优先于旧版 `@d***` 及更短前缀提示、不降级，原始邮箱绝不上报）。可运行 `npm run accounts` 查看本机识别到的脱敏账号 ID。
+- **Codex 按账号每日 Token / 费用归因与跨账号续写重归因**：基于 `quota-windows.cjs` 的 `CODEX_CACHE_VERSION=3` 一次性历史回填 + 增量 JSONL 扫描，产出 `codex_<12位sha256>` 账号级每日 Token 与估算费用，并与 `agy_*` 共同写入 `agyAccounts` 随增量协议上传；当同一 Codex 线程在不同日期切换账号续写时，结合 7d 重置归属与切号时间线自动将续写日期的用量及 7d 重置重归因至实际续写账号，避免误归原会话创建账号。
+- **低开销与隐私脱敏**：本地在 `state/agy-account-cache.json` 使用**无损 v2 增量缓存**（模型索引表 + 提升 `rootCascadeId` + 秒级时间戳 + 内存态缓存 + WAL 感知 SQLite 校验与读取失败不投毒），缓存体积减半且热扫描低于 20 ms；上传时仅携带确定性哈希 ID（`agy_<12位sha256>` / `codex_<12位sha256>`，同一邮箱在不同用户/不同电脑上生成相同 ID，便于服务端自动汇总共享号）和完整域名脱敏提示（统一 `aa***aa@domain.tld`：前缀长度 `>=6` 为 `ab***ef@domain.tld`，长度 `5` 为 `ab***e@domain.tld`，长度 `3–4` 为 `ab***@domain.tld`，长度 `2` 为 `a***@domain.tld`，长度 `1` 为 `***@domain.tld`；合并时优先于旧版 `@d***` 及更短前缀提示、不降级，原始邮箱绝不上报）。可运行 `npm run accounts` 查看本机识别到的脱敏账号 ID。
 
-### 官方 5h / 7d 配额重置窗口采集（`quota-windows.cjs`）
+### 官方 5h / 7d 配额重置窗口与套餐等级采集（`quota-windows.cjs`）
 
 客户端内置 `quota-windows.cjs`，与上传周期同步执行（**零额外常驻定时器**，无窗口变化时自动省略字段并完整保留 ~78 B 空闲心跳；如需关闭可在 `.env` 设置 `TOKEN_MONITOR_QUOTA_WINDOWS_ENABLED=0`）：
-- **Codex 本地增量 JSONL 扫描（零网络请求）**：增量解析本地 Codex 会话 JSONL 中的 `rate_limits`（5h / 7d 官方已用百分比与重置时间），本地维护增量缓存，热扫描 `< 5 ms`；账号仅以确定性哈希 `codex_<12位sha256>` 上报，不外传原始会话、账号 UUID 或邮箱。
-- **Antigravity 多账号分级探测与历史锚点**：
-  - **Tier 1 直连 OAuth**：读取主目录与多配置目录（支持无头服务器与 `switch-agy` 切号账号）的本地凭证，仅在内存中刷新访问令牌（绝不改写磁盘 OAuth 文件），查询各模型池官方剩余配额与重置时刻；
+- **Codex 本地增量 JSONL 扫描与 `auth.json` 套餐同步（零网络请求）**：升级至 `CODEX_CACHE_VERSION=3`（首次自动一次性回填历史按账号每日用量与 `rate_limits`，后续按 `mtime/size` 增量扫描，热扫描 `< 5 ms`），支持跨账号续写线程重归因；同时读取 `~/.codex/auth.json` 同步最新订阅等级（`plan`）及修改时间戳（`planUpdatedAt`），即使本机无新增 Codex 会话也能将退订/升降级后的最新套餐刷新至服务端而不污染 `lastSeen`；账号仅以确定性哈希 `codex_<12位sha256>` 上报，不外传原始会话、账号 UUID 或邮箱。
+- **Antigravity 多账号分级探测、零窗口套餐持久化与历史锚点**：
+  - **Tier 1 直连 OAuth**：读取主目录与多配置目录（支持无头服务器与 `switch-agy` 切号账号）的本地凭证，仅在内存中刷新访问令牌（绝不改写磁盘 OAuth 文件），查询各模型池官方剩余配额、重置时刻与订阅等级（`Pro`/`Free`/`Ultra`）；
   - **Tier 2 本地 RPC（含 Antigravity 2.0 归因回退）**：无直连 OAuth 凭证时回退查询本机运行的 Antigravity RPC；若 RPC 响应省略邮箱，自动按最新修改时间回退读取 `app_storage.json` / `state.vscdb` 中的登录邮箱完成账号归属；
+  - **零窗口 `accountPlan` 持久化**：当 OAuth 或 RPC 返回账号订阅等级（`Pro`/`Free`/`Ultra`）但暂无可用 `resetTime` 窗口（零窗口）时，仍独立上报 `accountPlan`（含 `planUpdatedAt`），确保服务端与页面持久展示准确套餐徽标；
   - **`log429` 历史锚点与池级归因**：结合本地日志中的 429 限流时间戳重建历史耗尽锚点，并关联每次配额窗口内的分模型池 Token / 估算费用消耗。
-- **按窗口哈希增量上报**：本地记录服务端已确认的窗口摘要（`ackedWindowHashes`），仅在服务端声明 `capabilities.quotaWindows: 1` 且窗口数据发生变化时随 `/api/ingest` 或 `/api/ingest/delta` 附带 `quotaWindows`，避免重复上传与打破空闲心跳。
+- **按窗口哈希增量上报**：本地记录服务端已确认的窗口与套餐摘要（`ackedWindowHashes`），仅在服务端声明 `capabilities.quotaWindows: 1` 且窗口或套餐元数据发生变化时随 `/api/ingest` 或 `/api/ingest/delta` 附带 `quotaWindows`，避免重复上传与打破空闲心跳。
 
 首次安装未指定名称时，脚本在交互终端询问；非交互运行缺少名称时会停止，由 agent 询问用户后以 `--name` 重试。名称保存在 `.env` 的 `TOKEN_MONITOR_DEVICE_NAME`，上传时作为 `displayName` 附加到原生协议。
 

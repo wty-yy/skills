@@ -600,36 +600,36 @@ function patchGlobalFetch({ autoUpdateEnabled = false, isOnce = false, isDryRun 
     const qwMod = getQuotaWindows();
     const quotaEnabled = Boolean(qwMod && String(process.env.TOKEN_MONITOR_QUOTA_WINDOWS_ENABLED ?? '1') !== '0');
 
+    const collectExtraAccountInputs = (historyDaily) => {
+      if (!qwMod) return {};
+      const extra = {};
+      try {
+        if (typeof qwMod.collectCodexAccountDaily === 'function') {
+          const codex = qwMod.collectCodexAccountDaily({ stateDir, historyDaily });
+          if (codex && codex.accounts && codex.dailyByDate) {
+            extra.extraAccounts = codex.accounts;
+            extra.extraDailyByDate = codex.dailyByDate;
+          }
+        }
+      } catch {}
+      try {
+        if (typeof qwMod.getKnownAgyPlans === 'function') {
+          extra.agyPlans = qwMod.getKnownAgyPlans(stateDir);
+        }
+      } catch {}
+      return extra;
+    };
+
     if (isFullIngest) {
       if (Array.isArray(parsed?.history?.daily)) {
         latestHistoryDaily = parsed.history.daily;
       }
+      const historyDaily = Array.isArray(latestHistoryDaily) ? latestHistoryDaily : [];
       let nextPayload = parsed;
       let changed = false;
       if (configuredName) {
         nextPayload = { ...nextPayload, displayName: configuredName };
         changed = true;
-      }
-
-      const pendingDayHashes = new Map();
-      let pendingAccountsKey = '';
-      if (agyEnabled) {
-        try {
-          const baseBytes = Buffer.byteLength(changed ? JSON.stringify(nextPayload) : options.body, 'utf8');
-          const agyBudget = Math.min(512 * 1024, Math.max(0, MAX_JSON_BODY_BYTES - AGY_BUDGET_MARGIN_BYTES - baseBytes));
-          if (agyBudget > 256) {
-            const enriched = agy.enrichIngestPayload(nextPayload, {
-              stateDir,
-              maxBytes: agyBudget,
-              collectDayHashes: pendingDayHashes,
-              onAccountsKey: (k) => { pendingAccountsKey = k; }
-            });
-            if (enriched !== nextPayload) {
-              nextPayload = enriched;
-              changed = true;
-            }
-          }
-        } catch {}
       }
 
       const pendingQuotaHashes = new Map();
@@ -640,7 +640,7 @@ function patchGlobalFetch({ autoUpdateEnabled = false, isOnce = false, isDryRun 
           if (quotaBudget > 256) {
             const qw = await qwMod.collectQuotaWindowsPayload({
               stateDir,
-              historyDaily: Array.isArray(latestHistoryDaily) ? latestHistoryDaily : [],
+              historyDaily,
               maxBytes: quotaBudget,
               collectWindowHashes: pendingQuotaHashes,
               fetchFn: originalFetch,
@@ -648,6 +648,29 @@ function patchGlobalFetch({ autoUpdateEnabled = false, isOnce = false, isDryRun 
             });
             if (qw && Array.isArray(qw.windows) && qw.windows.length > 0) {
               nextPayload = { ...nextPayload, quotaWindows: qw };
+              changed = true;
+            }
+          }
+        } catch {}
+      }
+
+      const pendingDayHashes = new Map();
+      let pendingAccountsKey = '';
+      if (agyEnabled) {
+        try {
+          const baseBytes = Buffer.byteLength(changed ? JSON.stringify(nextPayload) : options.body, 'utf8');
+          const agyBudget = Math.min(512 * 1024, Math.max(0, MAX_JSON_BODY_BYTES - AGY_BUDGET_MARGIN_BYTES - baseBytes));
+          if (agyBudget > 256) {
+            const extraInputs = collectExtraAccountInputs(historyDaily);
+            const enriched = agy.enrichIngestPayload(nextPayload, {
+              stateDir,
+              maxBytes: agyBudget,
+              collectDayHashes: pendingDayHashes,
+              onAccountsKey: (k) => { pendingAccountsKey = k; },
+              ...extraInputs
+            });
+            if (enriched !== nextPayload) {
+              nextPayload = enriched;
               changed = true;
             }
           }
@@ -672,38 +695,13 @@ function patchGlobalFetch({ autoUpdateEnabled = false, isOnce = false, isDryRun 
     }
 
     // POST /api/ingest/delta
+    const historyDaily = Array.isArray(latestHistoryDaily) ? latestHistoryDaily : [];
     const sendDisplayName = Boolean(configuredName && configuredName !== lastSentDisplayName);
     let nextPayload = parsed;
     let changed = false;
     if (sendDisplayName) {
       nextPayload = { ...nextPayload, displayName: configuredName };
       changed = true;
-    }
-
-    const pendingDayHashes = new Map();
-    let pendingAccountsKey = '';
-    let hasAgySidecar = false;
-    if (agyEnabled) {
-      try {
-        const baseBytes = Buffer.byteLength(changed ? JSON.stringify(nextPayload) : options.body, 'utf8');
-        const agyBudget = Math.min(512 * 1024, Math.max(0, MAX_JSON_BODY_BYTES - AGY_BUDGET_MARGIN_BYTES - baseBytes));
-        if (agyBudget > 256) {
-          const synthetic = { history: { daily: Array.isArray(latestHistoryDaily) ? latestHistoryDaily : [] } };
-          const enriched = agy.enrichIngestPayload(synthetic, {
-            stateDir,
-            maxBytes: agyBudget,
-            ackedDayHashes: ackedAgyDayHashes,
-            ackedAccountsKey: ackedAgyAccountsKey,
-            collectDayHashes: pendingDayHashes,
-            onAccountsKey: (k) => { pendingAccountsKey = k; }
-          });
-          if (enriched && enriched.agyAccounts) {
-            nextPayload = { ...nextPayload, agyAccounts: enriched.agyAccounts };
-            hasAgySidecar = true;
-            changed = true;
-          }
-        }
-      } catch {}
     }
 
     const pendingQuotaHashes = new Map();
@@ -715,7 +713,7 @@ function patchGlobalFetch({ autoUpdateEnabled = false, isOnce = false, isDryRun 
         if (quotaBudget > 256) {
           const qw = await qwMod.collectQuotaWindowsPayload({
             stateDir,
-            historyDaily: Array.isArray(latestHistoryDaily) ? latestHistoryDaily : [],
+            historyDaily,
             maxBytes: quotaBudget,
             ackedWindowHashes: ackedQuotaWindowHashes,
             collectWindowHashes: pendingQuotaHashes,
@@ -725,6 +723,34 @@ function patchGlobalFetch({ autoUpdateEnabled = false, isOnce = false, isDryRun 
           if (qw && Array.isArray(qw.windows) && qw.windows.length > 0) {
             nextPayload = { ...nextPayload, quotaWindows: qw };
             hasQuotaSidecar = true;
+            changed = true;
+          }
+        }
+      } catch {}
+    }
+
+    const pendingDayHashes = new Map();
+    let pendingAccountsKey = '';
+    let hasAgySidecar = false;
+    if (agyEnabled) {
+      try {
+        const baseBytes = Buffer.byteLength(changed ? JSON.stringify(nextPayload) : options.body, 'utf8');
+        const agyBudget = Math.min(512 * 1024, Math.max(0, MAX_JSON_BODY_BYTES - AGY_BUDGET_MARGIN_BYTES - baseBytes));
+        if (agyBudget > 256) {
+          const extraInputs = collectExtraAccountInputs(historyDaily);
+          const synthetic = { history: { daily: historyDaily } };
+          const enriched = agy.enrichIngestPayload(synthetic, {
+            stateDir,
+            maxBytes: agyBudget,
+            ackedDayHashes: ackedAgyDayHashes,
+            ackedAccountsKey: ackedAgyAccountsKey,
+            collectDayHashes: pendingDayHashes,
+            onAccountsKey: (k) => { pendingAccountsKey = k; },
+            ...extraInputs
+          });
+          if (enriched && enriched.agyAccounts) {
+            nextPayload = { ...nextPayload, agyAccounts: enriched.agyAccounts };
+            hasAgySidecar = true;
             changed = true;
           }
         }
@@ -892,14 +918,54 @@ if (require.main !== module) {
     process.exit(1);
   }
   const rows = agy.summarizeLocalAccounts({ stateDir });
+  const qwMod = getQuotaWindows();
+  const agyPlans = typeof qwMod?.getKnownAgyPlans === 'function' ? qwMod.getKnownAgyPlans(stateDir) : {};
+  for (const row of rows) {
+    if (!row.provider && row.accountKey !== 'unattributed') row.provider = 'antigravity';
+    const planEntry = agyPlans[row.accountKey];
+    const planLabel = typeof planEntry === 'string' ? planEntry : (planEntry?.plan || '');
+    if (planLabel) row.plan = planLabel;
+  }
+  if (typeof qwMod?.collectCodexAccountDaily === 'function') {
+    try {
+      const codex = qwMod.collectCodexAccountDaily({ stateDir });
+      const codexTotals = new Map();
+      for (const [date, byAcct] of codex.dailyByDate.entries()) {
+        for (const [key, stats] of Object.entries(byAcct)) {
+          const meta = codex.accounts[key] || {};
+          const cur = codexTotals.get(key) || {
+            accountKey: key,
+            provider: 'codex',
+            hint: meta.hint || '',
+            plan: meta.plan || '',
+            tokens: 0,
+            messages: 0,
+            days: 0,
+            lastDate: ''
+          };
+          cur.tokens += stats.tokens || 0;
+          cur.messages += stats.messages || 0;
+          cur.days += 1;
+          if (date > cur.lastDate) cur.lastDate = date;
+          codexTotals.set(key, cur);
+        }
+      }
+      for (const row of codexTotals.values()) rows.push(row);
+      rows.sort((a, b) => b.tokens - a.tokens || a.accountKey.localeCompare(b.accountKey));
+    } catch {}
+  }
   if (process.argv.includes('--json')) {
     console.log(JSON.stringify(rows, null, 2));
   } else if (rows.length === 0) {
-    console.log('No Antigravity accounts detected on this machine yet.');
+    console.log('No Antigravity or Codex accounts detected on this machine yet.');
   } else {
-    console.log('Detected Antigravity accounts (privacy-hashed IDs):');
+    console.log('Detected local accounts (privacy-hashed IDs):');
     for (const row of rows) {
-      const label = row.accountKey === 'unattributed' ? 'unattributed (older/IDE pre-tracking)' : `${row.accountKey}  (${row.hint || 'masked'})`;
+      const tag = row.provider === 'codex' ? 'Codex' : (row.accountKey === 'unattributed' ? '' : 'AGY');
+      const metaParts = [row.hint || 'masked', tag, row.plan].filter(Boolean).join(' · ');
+      const label = row.accountKey === 'unattributed'
+        ? 'unattributed (older/IDE pre-tracking)'
+        : `${row.accountKey}  (${metaParts})`;
       console.log(`  ${label}  tokens=${row.tokens.toLocaleString()}  days=${row.days}  last=${row.lastDate || '-'}`);
     }
   }

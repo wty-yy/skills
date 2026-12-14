@@ -963,3 +963,329 @@ test('fetch interceptor attaches x-token-usage-client-version on /api/ingest, /a
     { url: '/api/ingest/heartbeat', ver: expectedVersion }
   ]);
 });
+
+test('run.cjs wires Codex daily attribution + AGY plans into /api/ingest, /api/ingest/delta, and --accounts without duplicate scans', (t) => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'token-codex-agy-wire-'));
+  const home = path.join(root, 'home');
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+
+  fs.copyFileSync(path.join(__dirname, 'run.cjs'), path.join(root, 'run.cjs'));
+  fs.copyFileSync(path.join(__dirname, 'agy-accounts.cjs'), path.join(root, 'agy-accounts.cjs'));
+  fs.copyFileSync(path.join(__dirname, 'quota-windows.cjs'), path.join(root, 'quota-windows.cjs'));
+
+  const mockPkg = path.join(root, 'node_modules/token-monitor');
+  fs.mkdirSync(path.join(mockPkg, 'src/shared'), { recursive: true });
+  fs.writeFileSync(path.join(mockPkg, 'package.json'), '{"name":"token-monitor","version":"0.0.0"}\n');
+  fs.writeFileSync(path.join(mockPkg, 'src/shared/syncPayload.js'), `
+    module.exports = {
+      createSyncPayloadUploader() {
+        return async (fetchFn, url, options) => {
+          const response = await fetchFn(url, {
+            method: 'POST',
+            headers: { 'content-type': 'application/json', ...(options.headers || {}) },
+            body: JSON.stringify(options.wireBody)
+          });
+          return { response };
+        };
+      }
+    };
+  `);
+
+  const qw = require(path.join(root, 'quota-windows.cjs'));
+  const agy = require(path.join(root, 'agy-accounts.cjs'));
+
+  // Seed AGY CLI log + DB + pre-existing quota-windows-state.json with known AGY plan
+  const agyEmail = 'wire.ultra@gmail.com';
+  const agyKey = agy.accountKeyForEmail(agyEmail);
+  const convId = 'cdcdcdcd-cdcd-4cdc-8cdc-cdcdcdcdcdcd';
+  const logDir = path.join(home, '.gemini', 'antigravity-cli', 'log');
+  const convDir = path.join(home, '.gemini', 'antigravity-cli', 'conversations');
+  fs.mkdirSync(logDir, { recursive: true });
+  fs.mkdirSync(convDir, { recursive: true });
+  fs.writeFileSync(path.join(logDir, 'cli-20261214_100000.log'), [
+    `I1214 10:00:00.000 1 a.go:1] applyAuthResult: email=${agyEmail}`,
+    `I1214 10:00:01.000 1 a.go:2] Resuming conversation ${convId}`
+  ].join('\n'));
+  const encodeVarint = (val) => {
+    let v = BigInt(val); const out = [];
+    while (v >= 0x80n) { out.push(Number((v & 0x7fn) | 0x80n)); v >>= 7n; }
+    out.push(Number(v)); return Buffer.from(out);
+  };
+  const pbVarint = (fn, val) => Buffer.concat([encodeVarint((fn << 3) | 0), encodeVarint(val)]);
+  const pbBytes = (fn, buf) => { const b = Buffer.isBuffer(buf) ? buf : Buffer.from(buf, 'utf8'); return Buffer.concat([encodeVarint((fn << 3) | 2), encodeVarint(b.length), b]); };
+  const tDaySec = Math.floor(new Date(2026, 11, 14, 10, 5, 0).getTime() / 1000);
+  const db = new DatabaseSync(path.join(convDir, `${convId}.db`));
+  db.exec('CREATE TABLE steps (idx INTEGER PRIMARY KEY, metadata BLOB); CREATE TABLE gen_metadata (idx INTEGER PRIMARY KEY, data BLOB);');
+  db.prepare('INSERT INTO steps VALUES (?, ?)').run(1, pbBytes(1, pbVarint(1, tDaySec)));
+  const usage = Buffer.concat([pbVarint(2, 8000), pbVarint(3, 2000), pbBytes(11, 'wire-agy-1')]);
+  const kv = (k, v) => pbBytes(20, Buffer.concat([pbBytes(1, k), pbBytes(2, v)]));
+  db.prepare('INSERT INTO gen_metadata VALUES (?, ?)').run(0, Buffer.concat([
+    pbBytes(1, Buffer.concat([pbBytes(4, usage), pbBytes(19, 'gemini-4-neon'), kv('trajectory_source', 'CORTEX_TRAJECTORY_SOURCE_CLI'), kv('last_step_index', '1')])),
+    pbVarint(2, 1)
+  ]));
+  db.close();
+
+  const stateDir = path.join(root, 'state');
+  fs.mkdirSync(stateDir, { recursive: true });
+  fs.writeFileSync(path.join(stateDir, 'quota-windows-state.json'), JSON.stringify({
+    version: 1,
+    accounts: { [agyKey]: { provider: 'antigravity', hint: 'wi***ra@gmail.com', plan: 'Google AI Ultra', lastSeenSec: tDaySec } },
+    windows: [],
+    log429Cache: {}
+  }));
+
+  // Seed Codex auth.json + session JSONL on 2026-12-14
+  const codexUuid = 'eeeeeeee-ffff-4eee-8fff-eeeeeeeeeeee';
+  const codexKey = qw.codexAccountKey(codexUuid);
+  const codexHome = path.join(home, '.codex');
+  const codexSessDir = path.join(codexHome, 'sessions', '2026', '12');
+  fs.mkdirSync(codexSessDir, { recursive: true });
+  const h = Buffer.from(JSON.stringify({ alg: 'none', typ: 'JWT' })).toString('base64url');
+  const p = Buffer.from(JSON.stringify({
+    email: 'wire.codex@example.com',
+    'https://api.openai.com/auth': { chatgpt_account_id: codexUuid, chatgpt_plan_type: 'pro' }
+  })).toString('base64url');
+  fs.writeFileSync(path.join(codexHome, 'auth.json'), JSON.stringify({
+    auth_mode: 'chatgpt',
+    tokens: { account_id: codexUuid, id_token: `${h}.${p}.sig` }
+  }));
+  const codexFile = path.join(codexSessDir, 'rollout-codex-day.jsonl');
+  fs.writeFileSync(codexFile, [
+    JSON.stringify({ type: 'session_meta', timestamp: '2026-12-14T02:00:00Z', payload: { creator_account_id: codexUuid } }),
+    JSON.stringify({ type: 'event_msg', timestamp: '2026-12-14T02:00:01Z', payload: { type: 'thread_settings_applied', thread_settings: { model: 'gpt-6.2-sol' } } }),
+    JSON.stringify({
+      type: 'event_msg',
+      timestamp: '2026-12-14T02:05:00Z',
+      payload: {
+        type: 'token_count',
+        info: {
+          total_token_usage: { input_tokens: 9000, cached_input_tokens: 0, output_tokens: 1000, total_tokens: 10000 },
+          last_token_usage: { input_tokens: 9000, cached_input_tokens: 0, output_tokens: 1000, total_tokens: 10000 }
+        },
+        rate_limits: null
+      }
+    })
+  ].join('\n') + '\n');
+
+  const script = `
+    const fs = require('node:fs');
+    const http = require('node:http');
+    const zlib = require('node:zlib');
+    const assert = require('node:assert/strict');
+    const { createSyncPayloadUploader } = require('token-monitor/src/shared/syncPayload');
+
+    const received = [];
+    const server = http.createServer((req, res) => {
+      const chunks = [];
+      req.on('data', (c) => chunks.push(c));
+      req.on('end', () => {
+        const raw = Buffer.concat(chunks);
+        const enc = req.headers['content-encoding'] || '';
+        const body = JSON.parse((enc === 'gzip' ? zlib.gunzipSync(raw) : raw).toString('utf8'));
+        received.push({ url: req.url, body });
+        res.writeHead(200, { 'content-type': 'application/json' });
+        res.end(JSON.stringify({
+          ok: true,
+          deviceId: body.deviceId || 'dev-mix',
+          upload: { version: 1, revision: 'rev-1' },
+          capabilities: { gzip: 1, heartbeat: 1, agyDelta: 1, quotaWindows: 1 }
+        }));
+      });
+    });
+
+    server.listen(0, '127.0.0.1', async () => {
+      const base = 'http://127.0.0.1:' + server.address().port;
+      try {
+        const upload = createSyncPayloadUploader();
+        const daily1 = [{
+          date: '2026-12-14',
+          tokens: 20000,
+          cost: 5.5,
+          perClient: { antigravity: { tokens: 10000, cost: 3.0 }, codex: { tokens: 10000, cost: 2.5 } },
+          perModel: { 'gemini-4-neon': { tokens: 10000, cost: 3.0 }, 'gpt-6.2-sol': { tokens: 10000, cost: 2.5 } }
+        }];
+
+        // 1. Full /api/ingest merges AGY (with plan) + Codex (with plan, hint, cost)
+        const r1 = await upload(fetch, base + '/api/ingest', {
+          summary: { deviceId: 'dev-mix', history: { daily: daily1 } },
+          wireBody: { deviceId: 'dev-mix', history: { daily: daily1 } }
+        });
+        assert.equal(r1.response.status, 200);
+        const aa1 = received[0].body.agyAccounts;
+        assert.ok(aa1);
+        assert.equal(aa1.accounts[${JSON.stringify(agyKey)}].provider, 'antigravity');
+        assert.equal(aa1.accounts[${JSON.stringify(agyKey)}].plan, 'Google AI Ultra');
+        assert.equal(aa1.accounts[${JSON.stringify(codexKey)}].provider, 'codex');
+        assert.equal(aa1.accounts[${JSON.stringify(codexKey)}].plan, 'Pro');
+        assert.equal(aa1.accounts[${JSON.stringify(codexKey)}].hint, 'wi***ex@example.com');
+        const d1 = aa1.daily.find((d) => d.date === '2026-12-14');
+        assert.equal(d1.accounts[${JSON.stringify(agyKey)}].cost, 3.0);
+        assert.equal(d1.accounts[${JSON.stringify(codexKey)}].tokens, 10000);
+        assert.equal(d1.accounts[${JSON.stringify(codexKey)}].cost, 2.5);
+
+        // 2. Idle delta converts to /api/ingest/heartbeat
+        const r2 = await upload(fetch, base + '/api/ingest/delta', {
+          summary: { deviceId: 'dev-mix', history: { daily: daily1 } },
+          wireBody: { deviceId: 'dev-mix', baseRevision: 'rev-1', patch: [{ op: 'replace', path: '/updatedAt', value: '2026-12-14T03:00:00Z' }] }
+        });
+        assert.equal(r2.response.status, 200);
+        assert.equal(received[1].url, '/api/ingest/heartbeat');
+
+        // 3. Append new Codex turn (rate_limits: null) -> delta emits updated agyAccounts with scaled Codex cost!
+        fs.appendFileSync(${JSON.stringify(codexFile)}, JSON.stringify({
+          type: 'event_msg',
+          timestamp: '2026-12-14T02:30:00Z',
+          payload: {
+            type: 'token_count',
+            info: {
+              total_token_usage: { input_tokens: 18000, cached_input_tokens: 0, output_tokens: 2000, total_tokens: 20000 },
+              last_token_usage: { input_tokens: 9000, cached_input_tokens: 0, output_tokens: 1000, total_tokens: 10000 }
+            },
+            rate_limits: null
+          }
+        }) + '\\n');
+        const bumped = (Date.now() + 5000) / 1000;
+        fs.utimesSync(${JSON.stringify(codexFile)}, bumped, bumped);
+
+        const daily2 = [{
+          date: '2026-12-14',
+          tokens: 30000,
+          cost: 8.0,
+          perClient: { antigravity: { tokens: 10000, cost: 3.0 }, codex: { tokens: 20000, cost: 5.0 } },
+          perModel: { 'gemini-4-neon': { tokens: 10000, cost: 3.0 }, 'gpt-6.2-sol': { tokens: 20000, cost: 5.0 } }
+        }];
+        const r3 = await upload(fetch, base + '/api/ingest/delta', {
+          summary: { deviceId: 'dev-mix', history: { daily: daily2 } },
+          wireBody: { deviceId: 'dev-mix', baseRevision: 'rev-1', patch: [{ op: 'replace', path: '/updatedAt', value: '2026-12-14T03:10:00Z' }] }
+        });
+        assert.equal(r3.response.status, 200);
+        assert.equal(received[2].url, '/api/ingest/delta');
+        const d3 = received[2].body.agyAccounts.daily[0];
+        assert.equal(d3.accounts[${JSON.stringify(codexKey)}].tokens, 20000);
+        assert.equal(d3.accounts[${JSON.stringify(codexKey)}].cost, 5.0);
+        assert.equal(d3.accounts[${JSON.stringify(agyKey)}].tokens, 10000);
+
+        console.log('codex+agy wire verified');
+      } catch (e) {
+        console.error(e);
+        process.exitCode = 1;
+      } finally {
+        server.close();
+      }
+    });
+  `;
+
+  const result = spawnSync(process.execPath, ['--require', path.join(root, 'run.cjs'), '-e', script], {
+    cwd: root,
+    env: isolatedHomeEnv(home, { TZ: 'Asia/Shanghai', TOKEN_MONITOR_QUOTA_LIVE_PROBES: '0' }),
+    encoding: 'utf8',
+    timeout: 15000
+  });
+  assert.equal(result.status, 0, result.stderr);
+  assert.match(result.stdout, /codex\+agy wire verified/);
+
+  // Verify --accounts --json lists both AGY and Codex accounts with provider, hint, and plan
+  const acctRes = spawnSync(process.execPath, [path.join(root, 'run.cjs'), '--accounts', '--json'], {
+    cwd: root,
+    env: isolatedHomeEnv(home, { TZ: 'Asia/Shanghai' }),
+    encoding: 'utf8',
+    timeout: 10000
+  });
+  assert.equal(acctRes.status, 0, acctRes.stderr);
+  const rows = JSON.parse(acctRes.stdout.trim());
+  const agyRow = rows.find((r) => r.accountKey === agyKey);
+  const codexRow = rows.find((r) => r.accountKey === codexKey);
+  assert.ok(agyRow && codexRow);
+  assert.equal(agyRow.provider, 'antigravity');
+  assert.equal(agyRow.plan, 'Google AI Ultra');
+  assert.equal(codexRow.provider, 'codex');
+  assert.equal(codexRow.plan, 'Pro');
+  assert.equal(codexRow.hint, 'wi***ex@example.com');
+  assert.equal(codexRow.tokens, 20000);
+});
+
+test('run.cjs runs collectQuotaWindowsPayload before agy.enrichIngestPayload so freshly probed AGY plans attach on first /api/ingest', (t) => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'token-qw-order-'));
+  const home = path.join(root, 'home');
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+
+  fs.copyFileSync(path.join(__dirname, 'run.cjs'), path.join(root, 'run.cjs'));
+  fs.copyFileSync(path.join(__dirname, 'agy-accounts.cjs'), path.join(root, 'agy-accounts.cjs'));
+  fs.copyFileSync(path.join(__dirname, 'quota-windows.cjs'), path.join(root, 'quota-windows.cjs'));
+
+  const agyEmail = 'first.probe.pro@gmail.com';
+  const agy = require(path.join(root, 'agy-accounts.cjs'));
+  const agyKey = agy.accountKeyForEmail(agyEmail);
+
+  const oauthDir = path.join(home, '.gemini', 'antigravity-cli');
+  fs.mkdirSync(oauthDir, { recursive: true });
+  fs.writeFileSync(path.join(oauthDir, 'antigravity-oauth-token'), JSON.stringify({
+    token: { access_token: 'tok-order', refresh_token: 'ref-order', expiry: '2026-12-20T00:00:00Z' },
+    id_token_email: agyEmail
+  }));
+
+  // Mock token-monitor oauth & probe helpers: OAuth returns Pro with resetTime: null (0 windows)
+  const mockPkg = path.join(root, 'node_modules/token-monitor');
+  fs.mkdirSync(path.join(mockPkg, 'src/shared/providers/antigravity'), { recursive: true });
+  fs.writeFileSync(path.join(mockPkg, 'package.json'), '{"name":"token-monitor","version":"0.0.0"}\n');
+  fs.writeFileSync(path.join(mockPkg, 'src/shared/providers/antigravity/oauth.js'), `
+    module.exports = {
+      _officialOAuthClient: () => ({ clientId: 'cid', clientSecret: 'csec' }),
+      async fetchRemoteSnapshot(account) {
+        return {
+          accountEmail: account.accountEmail,
+          accountPlan: 'Pro',
+          windows: [{ kind: 'session', name: 'Gemini 5-hour', remainingFraction: 1.0, resetTime: null }]
+        };
+      }
+    };
+  `);
+  fs.writeFileSync(path.join(mockPkg, 'src/shared/providers/antigravity/probe.js'), `
+    module.exports = { async probe() { return null; } };
+  `);
+
+  const script = `
+    const http = require('node:http');
+    const assert = require('node:assert/strict');
+    const received = [];
+    const server = http.createServer((req, res) => {
+      const chunks = [];
+      req.on('data', (c) => chunks.push(c));
+      req.on('end', () => {
+        received.push(JSON.parse(Buffer.concat(chunks).toString('utf8')));
+        res.writeHead(200, { 'content-type': 'application/json' });
+        res.end(JSON.stringify({ ok: true, deviceId: 'dev-order', upload: { version: 1, revision: 'r1' }, capabilities: { quotaWindows: 1 } }));
+      });
+    });
+    server.listen(0, '127.0.0.1', async () => {
+      try {
+        const res = await fetch('http://127.0.0.1:' + server.address().port + '/api/ingest', {
+          method: 'POST',
+          headers: { 'content-type': 'application/json' },
+          body: JSON.stringify({ deviceId: 'dev-order', history: { daily: [] } })
+        });
+        assert.equal(res.status, 200);
+        const body = received[0];
+        assert.ok(body.agyAccounts, 'agyAccounts must be attached on first /api/ingest');
+        assert.equal(body.agyAccounts.accounts[${JSON.stringify(agyKey)}].plan, 'Pro');
+        assert.ok(body.agyAccounts.accounts[${JSON.stringify(agyKey)}].planUpdatedAt);
+        assert.equal(Object.hasOwn(body, 'quotaWindows'), false, '0 extractable windows omits quotaWindows');
+        console.log('first-upload plan order verified');
+      } catch (e) {
+        console.error(e);
+        process.exitCode = 1;
+      } finally {
+        server.close();
+      }
+    });
+  `;
+
+  const res = spawnSync(process.execPath, ['--require', path.join(root, 'run.cjs'), '-e', script], {
+    cwd: root,
+    env: isolatedHomeEnv(home, { TZ: 'Asia/Shanghai' }),
+    encoding: 'utf8',
+    timeout: 15000
+  });
+  assert.equal(res.status, 0, res.stderr);
+  assert.match(res.stdout, /first-upload plan order verified/);
+});

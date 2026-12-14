@@ -7,6 +7,8 @@ const crypto = require('node:crypto');
 
 const HASH_SALT = 'token-usage-agy-v1:';
 const ACCOUNT_KEY_RE = /^agy_[0-9a-f]{12}$/;
+const CODEX_KEY_RE = /^codex_[0-9a-f]{12}$/;
+const MERGED_ACCOUNT_KEY_RE = /^(?:agy|codex)_[0-9a-f]{12}$/;
 const FULL_DOMAIN_MASK_RE = /^[a-z0-9._%+-]{0,2}\*{3}[a-z0-9._%+-]{0,2}@[a-z0-9.-]+\.[a-z]{2,}$/;
 const LEGACY_MASKED_HINT_RE = /@[^\s@]*\*{3}$/;
 const UUID_RE = /[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}/i;
@@ -407,8 +409,10 @@ function getMemState(stateDir) {
     state = {
       timeline: null,
       timelineFileStamp: '',
+      timelineDirtyOnDisk: false,
       cache: null,
       cacheFileStamp: '',
+      cacheDirtyOnDisk: false,
       modelIndex: null,
       cacheGen: 0,
       lastScan: null
@@ -475,6 +479,7 @@ function loadOrInitTimeline(stateDir, mem, nowMs) {
     }
     mem.timeline = timeline;
     mem.timelineFileStamp = diskStamp;
+    mem.timelineDirtyOnDisk = false;
   }
   return { timeline, timelineFile, diskStamp };
 }
@@ -623,10 +628,12 @@ function sampleAuthSources(options = {}) {
 
   for (const file of sources.cliOauthFiles || []) checkCliSource(file);
 
-  if (persistDirty && options.persist !== false) {
+  if (persistDirty) mem.timelineDirtyOnDisk = true;
+  if (mem.timelineDirtyOnDisk && options.persist !== false) {
     try {
       writeJsonAtomic(timelineFile, timeline);
       mem.timelineFileStamp = fileStamp(timelineFile);
+      mem.timelineDirtyOnDisk = false;
     } catch {}
   }
   return timeline;
@@ -684,11 +691,13 @@ function recordObservedIdeAccount(options = {}) {
     }
   }
 
-  const persisted = Boolean(persistDirty && options.persist !== false);
+  if (persistDirty) mem.timelineDirtyOnDisk = true;
+  const persisted = Boolean(mem.timelineDirtyOnDisk && options.persist !== false);
   if (persisted) {
     try {
       writeJsonAtomic(timelineFile, timeline);
       mem.timelineFileStamp = fileStamp(timelineFile);
+      mem.timelineDirtyOnDisk = false;
     } catch {}
   }
 
@@ -1414,6 +1423,7 @@ function loadOrCreateCache(stateDir, mem) {
   mem.cache = cache;
   mem.modelIndex = modelIndex;
   mem.cacheFileStamp = diskStamp;
+  mem.cacheDirtyOnDisk = false;
   mem.cacheGen += 1;
   return { cache, modelIndex, cacheFile };
 }
@@ -1517,12 +1527,14 @@ function scanAgyAccounts(options = {}) {
 
   if (cacheDirty) {
     mem.cacheGen += 1;
-    if (options.persist !== false) {
-      try {
-        writeJsonAtomic(cacheFile, cache);
-        mem.cacheFileStamp = fileStamp(cacheFile);
-      } catch {}
-    }
+    mem.cacheDirtyOnDisk = true;
+  }
+  if (mem.cacheDirtyOnDisk && options.persist !== false) {
+    try {
+      writeJsonAtomic(cacheFile, cache);
+      mem.cacheFileStamp = fileStamp(cacheFile);
+      mem.cacheDirtyOnDisk = false;
+    } catch {}
   }
 
   // 15s scan memoization when zero files, timeline, timezone, or source dirs changed
@@ -1705,9 +1717,29 @@ function hashDayEntry(dayEntry) {
   return crypto.createHash('sha256').update(JSON.stringify(dayEntry)).digest('base64url').slice(0, 16);
 }
 
+function cleanPlanLabel(raw) {
+  const s = String(raw || '').replace(/[\r\n\t]+/g, ' ').replace(/\s+/g, ' ').trim();
+  if (!s || s.includes('@')) return '';
+  return s.slice(0, 48);
+}
+
+function cleanIsoTimestamp(raw) {
+  if (typeof raw !== 'string') return '';
+  const trimmed = raw.trim();
+  if (!trimmed) return '';
+  const ms = Date.parse(trimmed);
+  return Number.isFinite(ms) && ms > 0 ? new Date(ms).toISOString() : '';
+}
+
 function hashAccountsMeta(accounts) {
-  const pairs = Object.keys(accounts).sort().map((k) => [k, accounts[k]?.hint || '']);
-  return JSON.stringify(pairs);
+  const rows = Object.keys(accounts).sort().map((k) => [
+    k,
+    accounts[k]?.hint || '',
+    accounts[k]?.provider || '',
+    accounts[k]?.plan || '',
+    accounts[k]?.planUpdatedAt || ''
+  ]);
+  return JSON.stringify(rows);
 }
 
 function getAckedHash(ackedDayHashes, date) {
@@ -1717,9 +1749,46 @@ function getAckedHash(ackedDayHashes, date) {
 
 function buildAgyAccountsPayload(ingestPayload, options = {}) {
   const { accountsMeta, dailyMap } = scanAgyAccounts(options);
+  const extraAccounts = (options.extraAccounts && typeof options.extraAccounts === 'object')
+    ? options.extraAccounts
+    : {};
+  const extraDailyMap = new Map();
+  if (options.extraDailyByDate instanceof Map) {
+    for (const [d, entry] of options.extraDailyByDate.entries()) {
+      if (typeof d === 'string' && d && entry && typeof entry === 'object') extraDailyMap.set(d, entry);
+    }
+  } else if (options.extraDailyByDate && typeof options.extraDailyByDate === 'object') {
+    for (const [d, entry] of Object.entries(options.extraDailyByDate)) {
+      if (typeof d === 'string' && d && entry && typeof entry === 'object') extraDailyMap.set(d, entry);
+    }
+  }
+  const getAgyPlanInfo = (key) => {
+    if (!options.agyPlans) return { plan: '', planUpdatedAt: '' };
+    const raw = options.agyPlans instanceof Map ? options.agyPlans.get(key) : options.agyPlans[key];
+    if (typeof raw === 'string') {
+      return { plan: cleanPlanLabel(raw), planUpdatedAt: '' };
+    }
+    if (raw && typeof raw === 'object') {
+      const plan = cleanPlanLabel(raw.plan);
+      const planUpdatedAt = plan ? cleanIsoTimestamp(raw.planUpdatedAt) : '';
+      return { plan, planUpdatedAt };
+    }
+    return { plan: '', planUpdatedAt: '' };
+  };
+  const agyPlanKeys = [];
+  if (options.agyPlans instanceof Map) {
+    for (const key of options.agyPlans.keys()) {
+      if (ACCOUNT_KEY_RE.test(key) && getAgyPlanInfo(key).plan) agyPlanKeys.push(key);
+    }
+  } else if (options.agyPlans && typeof options.agyPlans === 'object') {
+    for (const key of Object.keys(options.agyPlans)) {
+      if (ACCOUNT_KEY_RE.test(key) && getAgyPlanInfo(key).plan) agyPlanKeys.push(key);
+    }
+  }
+
   const dailyRows = Array.isArray(ingestPayload?.history?.daily) ? ingestPayload.history.daily : [];
   const tokscaleByDate = new Map(dailyRows.map((row) => [row.date, row]));
-  const dates = [...dailyMap.keys()].sort();
+  const dates = [...new Set([...dailyMap.keys(), ...extraDailyMap.keys()])].sort();
   const usedAccounts = new Set();
   const daily = [];
   const ackedDayHashes = options.ackedDayHashes || null;
@@ -1727,85 +1796,127 @@ function buildAgyAccountsPayload(ingestPayload, options = {}) {
 
   for (const date of dates) {
     const byAcct = dailyMap.get(date);
-    if (!byAcct || byAcct.size === 0) continue;
-    const tsDay = tokscaleByDate.get(date);
-    const agyClient = tsDay?.perClient?.antigravity || null;
-    const tsModels = tsDay?.perModel || {};
-
-    const modelWeightTotals = new Map();
-    const modelTokenTotals = new Map();
-    let dayWeightTotal = 0;
-    for (const bucket of byAcct.values()) {
-      for (const [model, m] of Object.entries(bucket.perModel)) {
-        const w = weightedUnits(m) || m.tokens;
-        modelWeightTotals.set(model, (modelWeightTotals.get(model) || 0) + w);
-        modelTokenTotals.set(model, (modelTokenTotals.get(model) || 0) + m.tokens);
-        dayWeightTotal += w;
-      }
-    }
-
+    const extraDay = extraDailyMap.get(date);
     const rawAccountEntries = {};
-    let rawDayCostSum = 0;
-    for (const [accountKey, bucket] of byAcct.entries()) {
-      const perModelOut = {};
-      let acctCost = 0;
-      for (const [model, m] of Object.entries(bucket.perModel)) {
-        const tsModel = tsModels[model];
-        let mCost = 0;
-        if (tsModel && tsModel.cost > 0 && tsModel.tokens > 0) {
-          const totalMWeight = modelWeightTotals.get(model) || 1;
-          const totalMTokens = modelTokenTotals.get(model) || 1;
-          const agyModelCost = tsModel.tokens > totalMTokens
-            ? tsModel.cost * (totalMTokens / tsModel.tokens)
-            : tsModel.cost;
+
+    if (byAcct && byAcct.size > 0) {
+      const tsDay = tokscaleByDate.get(date);
+      const agyClient = tsDay?.perClient?.antigravity || null;
+      const tsModels = tsDay?.perModel || {};
+
+      const modelWeightTotals = new Map();
+      const modelTokenTotals = new Map();
+      let dayWeightTotal = 0;
+      for (const bucket of byAcct.values()) {
+        for (const [model, m] of Object.entries(bucket.perModel)) {
           const w = weightedUnits(m) || m.tokens;
-          mCost = agyModelCost * (w / totalMWeight);
-        } else if (agyClient && agyClient.cost > 0 && dayWeightTotal > 0) {
-          const w = weightedUnits(m) || m.tokens;
-          mCost = agyClient.cost * (w / dayWeightTotal);
+          modelWeightTotals.set(model, (modelWeightTotals.get(model) || 0) + w);
+          modelTokenTotals.set(model, (modelTokenTotals.get(model) || 0) + m.tokens);
+          dayWeightTotal += w;
         }
-        acctCost += mCost;
-        perModelOut[model] = {
-          tokens: m.tokens,
-          cost: mCost,
-          cacheReadTokens: m.cacheReadTokens,
-          cacheWriteTokens: m.cacheWriteTokens,
-          outputTokens: m.outputTokens,
-          unclassifiedTokens: 0
+      }
+
+      let rawDayCostSum = 0;
+      for (const [accountKey, bucket] of byAcct.entries()) {
+        const perModelOut = {};
+        let acctCost = 0;
+        for (const [model, m] of Object.entries(bucket.perModel)) {
+          const tsModel = tsModels[model];
+          let mCost = 0;
+          if (tsModel && tsModel.cost > 0 && tsModel.tokens > 0) {
+            const totalMWeight = modelWeightTotals.get(model) || 1;
+            const totalMTokens = modelTokenTotals.get(model) || 1;
+            const agyModelCost = tsModel.tokens > totalMTokens
+              ? tsModel.cost * (totalMTokens / tsModel.tokens)
+              : tsModel.cost;
+            const w = weightedUnits(m) || m.tokens;
+            mCost = agyModelCost * (w / totalMWeight);
+          } else if (agyClient && agyClient.cost > 0 && dayWeightTotal > 0) {
+            const w = weightedUnits(m) || m.tokens;
+            mCost = agyClient.cost * (w / dayWeightTotal);
+          }
+          acctCost += mCost;
+          perModelOut[model] = {
+            tokens: m.tokens,
+            cost: mCost,
+            cacheReadTokens: m.cacheReadTokens,
+            cacheWriteTokens: m.cacheWriteTokens,
+            outputTokens: m.outputTokens,
+            unclassifiedTokens: 0
+          };
+        }
+        rawDayCostSum += acctCost;
+        rawAccountEntries[accountKey] = {
+          tokens: bucket.tokens,
+          cost: acctCost,
+          messages: bucket.messages,
+          cacheReadTokens: bucket.cacheReadTokens,
+          cacheWriteTokens: bucket.cacheWriteTokens,
+          outputTokens: bucket.outputTokens,
+          unclassifiedTokens: 0,
+          perModel: perModelOut
         };
       }
-      rawDayCostSum += acctCost;
-      rawAccountEntries[accountKey] = {
-        tokens: bucket.tokens,
-        cost: acctCost,
-        messages: bucket.messages,
-        cacheReadTokens: bucket.cacheReadTokens,
-        cacheWriteTokens: bucket.cacheWriteTokens,
-        outputTokens: bucket.outputTokens,
-        unclassifiedTokens: 0,
-        perModel: perModelOut
-      };
-    }
 
-    if (agyClient && agyClient.cost > 0 && rawDayCostSum > 0) {
-      const scale = agyClient.cost / rawDayCostSum;
-      for (const entry of Object.values(rawAccountEntries)) {
-        entry.cost = Math.round(entry.cost * scale * 1e8) / 1e8;
-        for (const m of Object.values(entry.perModel)) {
-          m.cost = Math.round(m.cost * scale * 1e8) / 1e8;
+      if (agyClient && agyClient.cost > 0 && rawDayCostSum > 0) {
+        const scale = agyClient.cost / rawDayCostSum;
+        for (const entry of Object.values(rawAccountEntries)) {
+          entry.cost = Math.round(entry.cost * scale * 1e8) / 1e8;
+          for (const m of Object.values(entry.perModel)) {
+            m.cost = Math.round(m.cost * scale * 1e8) / 1e8;
+          }
         }
-      }
-    } else {
-      for (const entry of Object.values(rawAccountEntries)) {
-        entry.cost = Math.round(entry.cost * 1e8) / 1e8;
-        for (const m of Object.values(entry.perModel)) {
-          m.cost = Math.round(m.cost * 1e8) / 1e8;
+      } else {
+        for (const entry of Object.values(rawAccountEntries)) {
+          entry.cost = Math.round(entry.cost * 1e8) / 1e8;
+          for (const m of Object.values(entry.perModel)) {
+            m.cost = Math.round(m.cost * 1e8) / 1e8;
+          }
         }
       }
     }
 
-    for (const key of Object.keys(rawAccountEntries)) {
-      if (ACCOUNT_KEY_RE.test(key)) usedAccounts.add(key);
+    // Merge extra (e.g. Codex) account stats into the same day BEFORE hashing, delta filtering, and budget trimming
+    if (extraDay && typeof extraDay === 'object') {
+      for (const [k, stats] of Object.entries(extraDay)) {
+        if (!MERGED_ACCOUNT_KEY_RE.test(k) || !stats || typeof stats !== 'object') continue;
+        if (Object.hasOwn(rawAccountEntries, k)) continue;
+        const tokens = Math.max(0, Math.round(Number(stats.tokens) || 0));
+        if (tokens <= 0) continue;
+        const perModelClean = {};
+        if (stats.perModel && typeof stats.perModel === 'object') {
+          for (const [mName, mStats] of Object.entries(stats.perModel)) {
+            if (!mName || !mStats || typeof mStats !== 'object') continue;
+            const mTok = Math.max(0, Math.round(Number(mStats.tokens) || 0));
+            if (mTok <= 0) continue;
+            perModelClean[mName] = {
+              tokens: mTok,
+              cost: Math.round((Number(mStats.cost) || 0) * 1e8) / 1e8,
+              cacheReadTokens: Math.max(0, Math.round(Number(mStats.cacheReadTokens) || 0)),
+              cacheWriteTokens: Math.max(0, Math.round(Number(mStats.cacheWriteTokens) || 0)),
+              outputTokens: Math.max(0, Math.round(Number(mStats.outputTokens) || 0)),
+              unclassifiedTokens: Math.max(0, Math.round(Number(mStats.unclassifiedTokens) || 0))
+            };
+          }
+        }
+        rawAccountEntries[k] = {
+          tokens,
+          cost: Math.round((Number(stats.cost) || 0) * 1e8) / 1e8,
+          messages: Math.max(0, Math.round(Number(stats.messages) || 0)),
+          cacheReadTokens: Math.max(0, Math.round(Number(stats.cacheReadTokens) || 0)),
+          cacheWriteTokens: Math.max(0, Math.round(Number(stats.cacheWriteTokens) || 0)),
+          outputTokens: Math.max(0, Math.round(Number(stats.outputTokens) || 0)),
+          unclassifiedTokens: Math.max(0, Math.round(Number(stats.unclassifiedTokens) || 0)),
+          perModel: perModelClean
+        };
+      }
+    }
+
+    const acctKeys = Object.keys(rawAccountEntries);
+    if (acctKeys.length === 0) continue;
+
+    for (const key of acctKeys) {
+      if (MERGED_ACCOUNT_KEY_RE.test(key)) usedAccounts.add(key);
     }
 
     const dayEntry = { date, accounts: rawAccountEntries };
@@ -1820,13 +1931,34 @@ function buildAgyAccountsPayload(ingestPayload, options = {}) {
   }
 
   const accounts = {};
-  for (const key of new Set([...Object.keys(accountsMeta), ...usedAccounts])) {
-    if (!ACCOUNT_KEY_RE.test(key)) continue;
-    const meta = accountsMeta[key] || {};
-    accounts[key] = {
-      hint: meta.hint || '',
-      lastSeen: meta.lastSeenMs ? new Date(meta.lastSeenMs).toISOString() : null
-    };
+  for (const key of new Set([...Object.keys(accountsMeta), ...Object.keys(extraAccounts), ...agyPlanKeys, ...usedAccounts])) {
+    if (!MERGED_ACCOUNT_KEY_RE.test(key)) continue;
+    if (CODEX_KEY_RE.test(key)) {
+      const extra = extraAccounts[key] || {};
+      const rawHint = typeof extra.hint === 'string' ? extra.hint.trim() : '';
+      const safeHint = rawHint && (!rawHint.includes('@') || rawHint.includes('***')) ? rawHint.slice(0, 80) : '';
+      const planUpdatedAt = cleanIsoTimestamp(extra.planUpdatedAt);
+      const entry = {
+        provider: 'codex',
+        hint: safeHint,
+        plan: cleanPlanLabel(extra.plan),
+        firstSeen: typeof extra.firstSeen === 'string' && extra.firstSeen ? extra.firstSeen : null,
+        lastSeen: typeof extra.lastSeen === 'string' && extra.lastSeen ? extra.lastSeen : null
+      };
+      if (planUpdatedAt) entry.planUpdatedAt = planUpdatedAt;
+      accounts[key] = entry;
+    } else {
+      const meta = accountsMeta[key] || {};
+      const { plan, planUpdatedAt } = getAgyPlanInfo(key);
+      const entry = {
+        provider: 'antigravity',
+        hint: meta.hint || '',
+        lastSeen: meta.lastSeenMs ? new Date(meta.lastSeenMs).toISOString() : null
+      };
+      if (plan) entry.plan = plan;
+      if (planUpdatedAt) entry.planUpdatedAt = planUpdatedAt;
+      accounts[key] = entry;
+    }
   }
 
   const accountsKey = hashAccountsMeta(accounts);

@@ -10,9 +10,13 @@ const path = require('node:path');
 const zlib = require('node:zlib');
 const { createApp, computeCanonicalClientVersion } = require('../src/server');
 const {
+  ACCOUNT_KEY_RE,
+  STORED_ACCOUNT_KEY_RE,
+  providerForAccountKey,
   buildMonthlyShareSnapshot,
   buildPublicAccounts,
   buildPublicQuotaWindows,
+  normalizeGroupsConfig,
   sanitizeMaskedEmailHint,
   mergeMaskedEmailHint
 } = require('../src/public-data');
@@ -1468,8 +1472,11 @@ test('quotaWindows ingest/delta merge, jitter clustering, monotonic envelope, mu
   for (const secret of ['al***01@example.com', 'co***01@openai.com', '"hint"']) {
     assert.equal(rawStats.includes(secret), false, `private data leaked: ${secret}`);
   }
-  // snapshot.accounts stays AGY-only (codex_* must not pollute AGY monthly-share accounts)
-  assert.equal(stats.accounts.some((a) => a.id.startsWith('codex_')), false);
+  // snapshot.accounts includes configured AGY + Codex accounts with provider & plan (and omits quota-only unconfigured accounts)
+  assert.deepEqual(stats.accounts, [
+    { id: agyShared, alias: '共享账号 Alpha', provider: 'antigravity', plan: 'Google AI Ultra' },
+    { id: codexNamed, alias: '共享 Codex Pro', provider: 'codex', plan: 'Pro' }
+  ]);
 
   const qw = stats.quotaWindows;
   assert.equal(qw.v, 1);
@@ -1762,8 +1769,8 @@ test('safe masked email public display: sanitization, priority ordering, legacy 
     }
   );
   assert.deepEqual(directAccounts, [
-    { id: 'agy_000000000001', alias: 'AGY 账号 #1' },
-    { id: 'agy_000000000002', alias: 'al***th@example.com' }
+    { id: 'agy_000000000001', alias: 'AGY 账号 #1', provider: 'antigravity', plan: '' },
+    { id: 'agy_000000000002', alias: 'al***th@example.com', provider: 'antigravity', plan: '' }
   ]);
   const directQw = buildPublicQuotaWindows(
     [{
@@ -1893,13 +1900,14 @@ test('safe masked email public display: sanitization, priority ordering, legacy 
     assert.equal(rawStats.includes(forbidden), false, `must not appear in public stats: ${forbidden}`);
   }
 
-  // Deterministic ordering in stats.accounts: configured accounts FIRST (in groups.json order: Z then B), then unconfigured
+  // Deterministic ordering in stats.accounts: configured accounts FIRST (in groups.json order: Z, B, Codex C), then unconfigured
   assert.deepEqual(stats.accounts, [
-    { id: cfgAgyZ, alias: '共享账号 Z' },
-    { id: cfgAgyB, alias: '共享账号 B' },
-    { id: unconfAgyMasked, alias: 'al***th@example.com' },
-    { id: unconfAgyRaw, alias: 'AGY 账号 #1' },
-    { id: unconfAgyLegacy, alias: 'c***7@e***' }
+    { id: cfgAgyZ, alias: '共享账号 Z', provider: 'antigravity', plan: '' },
+    { id: cfgAgyB, alias: '共享账号 B', provider: 'antigravity', plan: '' },
+    { id: cfgCodex, alias: '共享 Codex C', provider: 'codex', plan: 'Pro' },
+    { id: unconfAgyMasked, alias: 'al***th@example.com', provider: 'antigravity', plan: '' },
+    { id: unconfAgyRaw, alias: 'AGY 账号 #1', provider: 'antigravity', plan: '' },
+    { id: unconfAgyLegacy, alias: 'c***7@e***', provider: 'antigravity', plan: '' }
   ]);
 
   // Deterministic ordering in stats.quotaWindows.accounts: configured FIRST (Z, B, Codex C), then unconfigured
@@ -2155,4 +2163,943 @@ test('exact client version tracking persists, validates headers, exposes v1/v2 p
   const noRelFix = await fixture(t);
   const noRelStats = await (await noRelFix.request('/api/public/stats')).json();
   assert.equal(Object.hasOwn(noRelStats, 'latestClientVersion'), false);
+});
+
+test('mixed AGY + Codex account ingestion, plan persistence, v1/v2 public stats, and monthly-share provider isolation', async (t) => {
+  // 1. Unit checks on widened regexes, providerForAccountKey, buildPublicAccounts, buildPublicQuotaWindows & normalizeGroupsConfig
+  assert.equal(ACCOUNT_KEY_RE.test('agy_0123456789ab'), true);
+  assert.equal(ACCOUNT_KEY_RE.test('codex_0123456789ab'), true);
+  assert.equal(ACCOUNT_KEY_RE.test('unattributed'), false);
+  assert.equal(ACCOUNT_KEY_RE.test('openai_0123456789ab'), false);
+  assert.equal(STORED_ACCOUNT_KEY_RE.test('agy_0123456789ab'), true);
+  assert.equal(STORED_ACCOUNT_KEY_RE.test('codex_0123456789ab'), true);
+  assert.equal(STORED_ACCOUNT_KEY_RE.test('unattributed'), true);
+  assert.equal(STORED_ACCOUNT_KEY_RE.test('other_0123456789ab'), false);
+
+  assert.equal(providerForAccountKey('codex_0123456789ab'), 'codex');
+  assert.equal(providerForAccountKey('agy_0123456789ab'), 'antigravity');
+  assert.equal(providerForAccountKey('unattributed'), 'antigravity');
+
+  const unitAccounts = buildPublicAccounts(
+    ['agy_000000000001', 'codex_000000000001', 'codex_000000000002', 'codex_000000000003'],
+    { accounts: { codex_000000000002: { alias: 'Codex 账号 #1' } } },
+    {
+      agy_000000000001: { hint: '', plan: '  Google AI\tUltra  ', firstSeen: '2026-12-01T00:00:00Z' },
+      codex_000000000001: { hint: '', plan: 'Pro', firstSeen: '2026-12-02T00:00:00Z' },
+      codex_000000000002: { hint: 'ab***cd@example.com', plan: 'Pro Lite', firstSeen: '2026-12-03T00:00:00Z' },
+      codex_000000000003: { hint: 'xy***zw@example.com', plan: 'x'.repeat(50), firstSeen: '2026-12-04T00:00:00Z' }
+    }
+  );
+  assert.deepEqual(unitAccounts, [
+    { id: 'codex_000000000002', alias: 'Codex 账号 #1', provider: 'codex', plan: 'Pro Lite' },
+    { id: 'agy_000000000001', alias: 'AGY 账号 #1', provider: 'antigravity', plan: 'Google AI Ultra' },
+    { id: 'codex_000000000001', alias: 'Codex 账号 #2', provider: 'codex', plan: 'Pro' },
+    { id: 'codex_000000000003', alias: 'xy***zw@example.com', provider: 'codex', plan: 'x'.repeat(40) }
+  ]);
+
+  // Quota windows alias/plan stays consistent with publicAccounts and avoids fallback #N collisions
+  const unitQw = buildPublicQuotaWindows(
+    [
+      {
+        provider: 'codex',
+        accountKey: 'codex_000000000001',
+        pool: 'codex',
+        poolLabel: 'Codex',
+        windowKind: '5h',
+        windowMin: 300,
+        startSec: 1765440000,
+        resetSec: 1765458000,
+        maxUsedTenths: 300,
+        lastObservedSec: 1765445000,
+        source: 'codex_jsonl',
+        pts: [[10, 300]],
+        devices: {}
+      },
+      {
+        provider: 'codex',
+        accountKey: 'codex_000000000099',
+        pool: 'codex',
+        poolLabel: 'Codex',
+        windowKind: '5h',
+        windowMin: 300,
+        startSec: 1765440000,
+        resetSec: 1765458000,
+        maxUsedTenths: 100,
+        lastObservedSec: 1765445000,
+        source: 'codex_jsonl',
+        pts: [[10, 100]],
+        devices: {}
+      }
+    ],
+    {},
+    {},
+    null,
+    unitAccounts
+  );
+  assert.deepEqual(unitQw.accounts, [
+    { id: 'codex_000000000001', alias: 'Codex 账号 #2', provider: 'codex', plan: 'Pro' },
+    { id: 'codex_000000000099', alias: 'Codex 账号 #3', provider: 'codex', plan: '' }
+  ]);
+
+  const unitGroups = normalizeGroupsConfig(
+    {
+      groups: [
+        { id: 'agy-only', name: 'AGY Only', mode: 'accounts', accounts: ['agy_000000000001'] },
+        { id: 'codex-only', name: 'Codex Only', mode: 'accounts', accounts: ['codex_000000000001'] },
+        { id: 'mixed-accts', name: 'Mixed', mode: 'accounts', accounts: ['agy_000000000001', 'codex_000000000001'] }
+      ]
+    },
+    users,
+    unitAccounts
+  );
+  assert.deepEqual(unitGroups.map((g) => [g.id, g.clients]), [
+    ['agy-only', ['antigravity']],
+    ['codex-only', ['codex']],
+    ['mixed-accts', ['antigravity', 'codex']]
+  ]);
+
+  // 2. Full server ingest + SQLite + agy-accounts-private.json + non-clobbering plan + v1 & v2 + monthly-share
+  const agyAcct = 'agy_aa11bb22cc33';
+  const codexProAcct = 'codex_112233445566';
+  const codexAnonAcct = 'codex_665544332211';
+  const nowMs = Date.parse('2026-12-14T08:00:00Z');
+
+  const groupsDir = fs.mkdtempSync(path.join(os.tmpdir(), 'token-codex-groups-'));
+  t.after(() => fs.rmSync(groupsDir, { recursive: true, force: true }));
+  const groupsFile = path.join(groupsDir, 'groups.json');
+  fs.writeFileSync(groupsFile, JSON.stringify({
+    accounts: {
+      [agyAcct]: { alias: 'ag***01@example.com' },
+      [codexProAcct]: { alias: 'cx***01@example.com' }
+    },
+    groups: [
+      { id: 'codex-team', name: 'Codex 共享组', mode: 'accounts', accounts: [codexProAcct] },
+      { id: 'mixed-team', name: '混合共享组', mode: 'accounts', accounts: [agyAcct, codexProAcct] },
+      { id: 'users-agy', name: '成员 AGY', mode: 'users', users: ['user-a', 'user-b'], clients: ['antigravity'] },
+      { id: 'users-codex', name: '成员 Codex', mode: 'users', users: ['user-a', 'user-b'], clients: ['codex'] }
+    ]
+  }));
+
+  const makeMixedPayload = (deviceId, displayName, { agyTokens, agyCost, codexTokens, codexCost, accountsMeta, dailyAccounts, includeUnattr = false }) => {
+    const totalTokens = agyTokens + codexTokens;
+    const totalCost = agyCost + codexCost;
+    const perClient = {};
+    if (agyTokens > 0) {
+      perClient.antigravity = { tokens: agyTokens, cost: agyCost, cacheReadTokens: Math.floor(agyTokens * 0.5), cacheWriteTokens: 0, outputTokens: 1000 };
+    }
+    if (codexTokens > 0) {
+      perClient.codex = { tokens: codexTokens, cost: codexCost, cacheReadTokens: Math.floor(codexTokens * 0.6), cacheWriteTokens: 0, outputTokens: 2000 };
+    }
+    const perModel = {};
+    if (agyTokens > 0) perModel['gemini-4-neon'] = { tokens: agyTokens, cost: agyCost };
+    if (codexTokens > 0) perModel['gpt-5.4'] = { tokens: codexTokens, cost: codexCost };
+    if (includeUnattr) perModel['gemini-unattr'] = { tokens: 50_000, cost: 0.05 };
+    return {
+      ...payload(deviceId, totalTokens),
+      displayName,
+      history: {
+        daily: [{
+          date: '2026-12-12',
+          tokens: totalTokens,
+          cost: totalCost,
+          messages: 20,
+          cacheReadTokens: Math.floor(agyTokens * 0.5) + Math.floor(codexTokens * 0.6),
+          cacheWriteTokens: 0,
+          outputTokens: 3000,
+          tokenComponentsAvailable: true,
+          perClient,
+          perModel
+        }],
+        monthly: [{
+          month: '2026-12',
+          tokens: totalTokens,
+          cost: totalCost,
+          messages: 20,
+          cacheReadTokens: Math.floor(agyTokens * 0.5) + Math.floor(codexTokens * 0.6),
+          cacheWriteTokens: 0,
+          outputTokens: 3000,
+          tokenComponentsAvailable: true,
+          perClient,
+          perModel
+        }]
+      },
+      agyAccounts: {
+        version: 1,
+        accounts: accountsMeta,
+        daily: [{ date: '2026-12-12', accounts: dailyAccounts }]
+      }
+    };
+  };
+
+  const userAPayload = makeMixedPayload('pc-a', 'A 工作站', {
+    agyTokens: 450_000,
+    agyCost: 0.9,
+    codexTokens: 600_000,
+    codexCost: 3.0,
+    includeUnattr: true,
+    accountsMeta: {
+      [agyAcct]: { hint: 'ag***01@example.com', provider: 'antigravity', plan: 'Google AI Ultra', lastSeen: '2026-12-12T10:00:00Z' },
+      [codexProAcct]: { hint: 'cx***01@example.com', provider: 'codex', plan: 'Pro', lastSeen: '2026-12-12T11:00:00Z' },
+      [codexAnonAcct]: { hint: 'raw.leak@example.com', provider: 'codex', plan: 'Pro Lite', lastSeen: '2026-12-12T12:00:00Z' }
+    },
+    dailyAccounts: {
+      [agyAcct]: { tokens: 400_000, cost: 0.8, messages: 8, cacheReadTokens: 200_000, cacheWriteTokens: 0, outputTokens: 800, perModel: { 'gemini-4-neon': { tokens: 400_000, cost: 0.8 } } },
+      unattributed: { tokens: 50_000, cost: 0.1, messages: 1, cacheReadTokens: 25_000, cacheWriteTokens: 0, outputTokens: 200, perModel: { 'gemini-unattr': { tokens: 50_000, cost: 0.1 } } },
+      [codexProAcct]: { tokens: 400_000, cost: 2.0, messages: 6, cacheReadTokens: 240_000, cacheWriteTokens: 0, outputTokens: 1200, perModel: { 'gpt-5.4': { tokens: 400_000, cost: 2.0 } } },
+      [codexAnonAcct]: { tokens: 200_000, cost: 1.0, messages: 5, cacheReadTokens: 120_000, cacheWriteTokens: 0, outputTokens: 800, perModel: { 'gpt-5.3-codex': { tokens: 200_000, cost: 1.0 } } }
+    }
+  });
+
+  const userBPayload = makeMixedPayload('pc-b', 'B 笔记本', {
+    agyTokens: 0,
+    agyCost: 0,
+    codexTokens: 100_000,
+    codexCost: 0.5,
+    accountsMeta: {
+      [codexProAcct]: { hint: 'cx***01@example.com', provider: 'codex', plan: '', lastSeen: '2026-12-12T13:00:00Z' }
+    },
+    dailyAccounts: {
+      [codexProAcct]: { tokens: 100_000, cost: 0.5, messages: 2, cacheReadTokens: 60_000, cacheWriteTokens: 0, outputTokens: 400, perModel: { 'gpt-5.4': { tokens: 100_000, cost: 0.5 } } }
+    }
+  });
+
+  // Also test legacy Codex-only device with NO codex_* entries in accountHistory (should fall back to row.perModel cleanly)
+  const legacyCodexOnly = {
+    ...payload('pc-b-legacy', 80_000),
+    displayName: 'B 旧客户端',
+    history: {
+      daily: [{
+        date: '2026-12-12',
+        tokens: 80_000,
+        cost: 0.4,
+        messages: 3,
+        cacheReadTokens: 0,
+        cacheWriteTokens: 0,
+        outputTokens: 500,
+        tokenComponentsAvailable: true,
+        perClient: { codex: { tokens: 80_000, cost: 0.4, cacheReadTokens: 0, cacheWriteTokens: 0, outputTokens: 500 } },
+        perModel: { 'gpt-5-mini': { tokens: 80_000, cost: 0.4 } }
+      }],
+      monthly: [{
+        month: '2026-12',
+        tokens: 80_000,
+        cost: 0.4,
+        messages: 3,
+        cacheReadTokens: 0,
+        cacheWriteTokens: 0,
+        outputTokens: 500,
+        tokenComponentsAvailable: true,
+        perClient: { codex: { tokens: 80_000, cost: 0.4, cacheReadTokens: 0, cacheWriteTokens: 0, outputTokens: 500 } },
+        perModel: { 'gpt-5-mini': { tokens: 80_000, cost: 0.4 } }
+      }]
+    }
+  };
+
+  for (const schemaVersion of [1, 2]) {
+    const { app, request, dir } = await fixture(t, { groupsFile, now: () => nowMs, publicStatsSchema: schemaVersion });
+    assert.equal((await request('/api/ingest', users[0], userAPayload)).status, 200);
+    // user-b sends empty plan for codexProAcct -> MUST NOT clobber 'Pro' persisted by user-a!
+    assert.equal((await request('/api/ingest', users[1], userBPayload)).status, 200);
+    // Re-ingest user-a with omitted plan -> MUST STILL preserve 'Google AI Ultra', 'Pro', 'Pro Lite'!
+    const noPlanRes = await request('/api/ingest', users[0], {
+      ...userAPayload,
+      agyAccounts: {
+        ...userAPayload.agyAccounts,
+        accounts: {
+          [agyAcct]: { hint: 'ag***01@example.com', lastSeen: '2026-12-12T10:00:00Z' },
+          [codexProAcct]: { hint: 'cx***01@example.com', plan: '   ', lastSeen: '2026-12-12T11:00:00Z' },
+          [codexAnonAcct]: { hint: '', lastSeen: '2026-12-12T12:00:00Z' }
+        }
+      }
+    });
+    assert.equal(noPlanRes.status, 200);
+
+    // Check agy-accounts-private.json persistence & mode 0600
+    const privPath = path.join(dir, 'agy-accounts-private.json');
+    assert.equal(fs.statSync(privPath).mode & 0o777, 0o600);
+    const privMeta = JSON.parse(fs.readFileSync(privPath, 'utf8'));
+    assert.equal(privMeta[agyAcct].provider, 'antigravity');
+    assert.equal(privMeta[agyAcct].plan, 'Google AI Ultra');
+    assert.equal(privMeta[codexProAcct].provider, 'codex');
+    assert.equal(privMeta[codexProAcct].plan, 'Pro');
+    assert.equal(privMeta[codexAnonAcct].provider, 'codex');
+    assert.equal(privMeta[codexAnonAcct].plan, 'Pro Lite');
+    assert.equal(privMeta[codexAnonAcct].hint, '');
+
+    // Check SQLite account_history stores both agy_* and codex_* daily & monthly rows
+    const storedKeys = app.archive.listAccountKeys();
+    assert.deepEqual(storedKeys, [agyAcct, codexProAcct, codexAnonAcct].sort());
+    const userADailyAccts = app.archive.readAccounts('user-a', 'daily');
+    assert.equal(userADailyAccts[agyAcct][0].tokens, 400_000);
+    assert.equal(userADailyAccts[codexProAcct][0].tokens, 400_000);
+    assert.equal(userADailyAccts[codexAnonAcct][0].tokens, 200_000);
+    const userAMonthlyAccts = app.archive.readAccounts('user-a', 'monthly', 'pc-a');
+    assert.equal(userAMonthlyAccts[codexProAcct][0].month, '2026-12');
+    assert.equal(userAMonthlyAccts[codexProAcct][0].tokens, 400_000);
+
+    // Non-empty upgraded plan overwrites cleanly
+    assert.equal((await request('/api/ingest', users[0], {
+      ...userAPayload,
+      agyAccounts: {
+        version: 1,
+        accounts: { [codexAnonAcct]: { hint: '', plan: 'Plus', lastSeen: '2026-12-12T12:30:00Z' } },
+        daily: []
+      }
+    })).status, 200);
+    const privAfterUpgrade = JSON.parse(fs.readFileSync(privPath, 'utf8'));
+    assert.equal(privAfterUpgrade[codexAnonAcct].plan, 'Plus');
+
+    // Verify /api/public/stats (both schema v1 & v2)
+    const stats = await (await request('/api/public/stats')).json();
+    const rawStats = JSON.stringify(stats);
+    assert.equal(rawStats.includes('raw.leak@example.com'), false);
+    assert.equal(rawStats.includes('"hint"'), false);
+    assert.equal(schemaVersion === 2 ? stats.schemaVersion : undefined, schemaVersion === 2 ? 2 : undefined);
+    assert.deepEqual(stats.accounts, [
+      { id: agyAcct, alias: 'ag***01@example.com', provider: 'antigravity', plan: 'Google AI Ultra' },
+      { id: codexProAcct, alias: 'cx***01@example.com', provider: 'codex', plan: 'Pro' },
+      { id: codexAnonAcct, alias: 'Codex 账号 #1', provider: 'codex', plan: 'Plus' }
+    ]);
+
+    // dev.accountHistory & history[userId].accounts.daily carry both agy_* and codex_*
+    const devA = stats.users.find((u) => u.id === 'user-a').devices[0];
+    assert.equal(devA.accountHistory[agyAcct][0].tokens, 400_000);
+    assert.equal(devA.accountHistory[codexProAcct][0].tokens, 400_000);
+    assert.equal(devA.accountHistory[codexAnonAcct][0].tokens, 200_000);
+    assert.equal(stats.history['user-a'].accounts.daily[agyAcct][0].tokens, 400_000);
+    assert.equal(stats.history['user-a'].accounts.daily[codexProAcct][0].tokens, 400_000);
+    assert.equal(stats.history['user-a'].accounts.daily[codexAnonAcct][0].tokens, 200_000);
+
+    // Dynamic clients on normalized account groups
+    const codexGroup = stats.groups.find((g) => g.id === 'codex-team');
+    const mixedGroup = stats.groups.find((g) => g.id === 'mixed-team');
+    assert.deepEqual(codexGroup.clients, ['codex']);
+    assert.deepEqual(mixedGroup.clients, ['antigravity', 'codex']);
+
+    // /api/public/monthly-share?account=codex_...
+    const codexShare = await (await request(`/api/public/monthly-share?account=${codexProAcct}&month=2026-12`)).json();
+    assert.deepEqual(codexShare.scope, {
+      kind: 'account',
+      id: codexProAcct,
+      name: 'cx***01@example.com',
+      mode: 'accounts',
+      accounts: [codexProAcct],
+      provider: 'codex',
+      plan: 'Pro',
+      clients: ['codex']
+    });
+    assert.equal(codexShare.totalTokens, 500_000);
+    assert.equal(codexShare.totalCostUsd, 2.5);
+    assert.equal(codexShare.members.length, 2);
+    assert.equal(codexShare.members[0].id, 'user-a');
+    assert.equal(codexShare.members[0].tokens, 400_000);
+    assert.equal(codexShare.members[0].tokenShare, 0.8);
+    assert.deepEqual(codexShare.members[0].clients, { codex: 400_000 });
+    assert.deepEqual(codexShare.members[0].models, { 'gpt-5.4': 400_000 });
+    assert.equal(codexShare.members[1].id, 'user-b');
+    assert.equal(codexShare.members[1].tokens, 100_000);
+    assert.equal(codexShare.members[1].tokenShare, 0.2);
+    assert.deepEqual(codexShare.members[1].clients, { codex: 100_000 });
+
+    // Mixed AGY + Codex account group populates BOTH clients without hardcoding antigravity
+    const mixedShare = await (await request('/api/public/monthly-share?group=mixed-team&month=2026-12')).json();
+    assert.deepEqual(mixedShare.scope.clients, ['antigravity', 'codex']);
+    assert.equal(mixedShare.totalTokens, 900_000);
+    assert.deepEqual(mixedShare.members[0].clients, { antigravity: 400_000, codex: 400_000 });
+    assert.deepEqual(mixedShare.members[1].clients, { codex: 100_000 });
+
+    // Default overview snapshot carries provider/plan/clients for every account and group
+    const overview = await (await request('/api/public/monthly-share')).json();
+    const overviewCodex = overview.accounts.find((a) => a.scope.id === codexProAcct);
+    assert.equal(overviewCodex.scope.provider, 'codex');
+    assert.equal(overviewCodex.scope.plan, 'Pro');
+    assert.deepEqual(overviewCodex.scope.clients, ['codex']);
+
+    // computeShareForUsers MUST NOT cross-bleed AGY & Codex models
+    assert.equal((await request('/api/ingest', users[1], legacyCodexOnly)).status, 200);
+    const agyUserShare = await (await request('/api/public/monthly-share?users=user-a,user-b&clients=antigravity&month=2026-12')).json();
+    const agyUserA = agyUserShare.members.find((m) => m.id === 'user-a');
+    assert.equal(agyUserA.tokens, 450_000);
+    assert.deepEqual(agyUserA.models, { 'gemini-4-neon': 400_000, 'gemini-unattr': 50_000 });
+    assert.equal(Object.hasOwn(agyUserA.models, 'gpt-5.4'), false, 'Codex model must not bleed into antigravity user share');
+    assert.equal(Object.hasOwn(agyUserA.models, 'gpt-5.3-codex'), false);
+
+    const codexUserShare = await (await request('/api/public/monthly-share?users=user-a,user-b&clients=codex&month=2026-12')).json();
+    const codexUserA = codexUserShare.members.find((m) => m.id === 'user-a');
+    const codexUserB = codexUserShare.members.find((m) => m.id === 'user-b');
+    assert.equal(codexUserA.tokens, 600_000);
+    assert.deepEqual(codexUserA.models, { 'gpt-5.4': 400_000, 'gpt-5.3-codex': 200_000 });
+    assert.equal(Object.hasOwn(codexUserA.models, 'gemini-4-neon'), false, 'AGY model must not bleed into codex user share');
+    assert.equal(Object.hasOwn(codexUserA.models, 'gemini-unattr'), false);
+    // user-b has pc-b (accountHistory: gpt-5.4 100k) + pc-b-legacy (fallback row.perModel: gpt-5-mini 80k)
+    assert.equal(codexUserB.tokens, 180_000);
+    assert.deepEqual(codexUserB.models, { 'gpt-5.4': 100_000, 'gpt-5-mini': 80_000 });
+
+    // Direct buildMonthlyShareSnapshot on projected v1/v2 stats matches API
+    const freshStats = await (await request('/api/public/stats')).json();
+    const directCodexShare = buildMonthlyShareSnapshot(freshStats, { account: codexProAcct, month: '2026-12', now: nowMs });
+    assert.deepEqual(directCodexShare.scope, codexShare.scope);
+    assert.equal(directCodexShare.totalTokens, 500_000);
+    const directUsersCodex = buildMonthlyShareSnapshot(freshStats, { users: ['user-a', 'user-b'], clients: ['codex'], month: '2026-12', now: nowMs });
+    assert.deepEqual(directUsersCodex.members.find((m) => m.id === 'user-a').models, { 'gpt-5.4': 400_000, 'gpt-5.3-codex': 200_000 });
+
+    // Delta ingest (/api/ingest/delta) updates codex account rows & non-clobbering plan cleanly
+    const baseUrl = `http://127.0.0.1:${app.server.address().port}`;
+    const baseDeltaClean = structuredClone(userAPayload);
+    delete baseDeltaClean.displayName;
+    delete baseDeltaClean.agyAccounts;
+    const baseDeltaRes = await fetch(baseUrl + '/api/ingest', {
+      method: 'POST',
+      headers: {
+        Authorization: `Bearer ${users[0].token}`,
+        'content-type': 'application/json',
+        'x-token-monitor-upload': '1',
+        'x-token-usage-agy-delta': '1',
+        'x-token-monitor-response': 'minimal'
+      },
+      body: JSON.stringify(baseDeltaClean)
+    });
+    assert.equal(baseDeltaRes.status, 200);
+    const baseRev = (await baseDeltaRes.json()).upload.revision;
+    const nextDeltaPayload = structuredClone(baseDeltaClean);
+    nextDeltaPayload.today.totalTokens = 1_100_000;
+    const deltaRes = await fetch(baseUrl + '/api/ingest/delta', {
+      method: 'POST',
+      headers: {
+        Authorization: `Bearer ${users[0].token}`,
+        'content-type': 'application/json',
+        'x-token-monitor-upload': '1',
+        'x-token-usage-agy-delta': '1',
+        'x-token-monitor-response': 'minimal'
+      },
+      body: JSON.stringify({
+        deviceId: 'pc-a',
+        baseRevision: baseRev,
+        patch: statsPatch(baseDeltaClean, nextDeltaPayload),
+        agyAccounts: {
+          version: 1,
+          accounts: { [codexAnonAcct]: { hint: '', plan: '', lastSeen: '2026-12-13T08:00:00Z' } },
+          daily: [{
+            date: '2026-12-13',
+            accounts: {
+              [codexAnonAcct]: { tokens: 50_000, cost: 0.25, messages: 1, cacheReadTokens: 20_000, cacheWriteTokens: 0, outputTokens: 200, perModel: { 'gpt-5.3-codex': { tokens: 50_000, cost: 0.25 } } }
+            }
+          }]
+        }
+      })
+    });
+    assert.equal(deltaRes.status, 200);
+    const afterDelta = await (await request('/api/public/stats')).json();
+    assert.equal(afterDelta.accounts.find((a) => a.id === codexAnonAcct).plan, 'Plus');
+    assert.equal(afterDelta.history['user-a'].accounts.daily[codexAnonAcct].length, 2);
+    assert.equal(afterDelta.users.find((u) => u.id === 'user-a').devices[0].accountHistory[codexAnonAcct][0].tokens, 250_000);
+  }
+});
+
+test('multi-device account plan freshness guard prevents stale lastSeen from clobbering fresher plan or regressing seenBy', async (t) => {
+  const nowMs = Date.parse('2026-12-14T12:00:00Z');
+  const codexFresh = 'codex_aaa111222333';
+  const codexFirstOld = 'codex_bbb111222333';
+  const codexNoPlanFirst = 'codex_ccc111222333';
+  const codexLegacyDisk = 'codex_ddd111222333';
+
+  const { request, dir } = await fixture(t, { now: () => nowMs });
+  const privPath = path.join(dir, 'agy-accounts-private.json');
+  const dayRow = (tokens) => ({
+    tokens, cost: tokens / 1e6, messages: 1, cacheReadTokens: 0, cacheWriteTokens: 0, outputTokens: 100,
+    perModel: { 'gpt-5.4': { tokens, cost: tokens / 1e6 } }
+  });
+
+  // 1. Fresh device observes codexFresh as 'Pro' on 2026-12-14T08:00:00Z
+  assert.equal((await request('/api/ingest', users[0], {
+    ...payload('dev-fresh', 1000),
+    agyAccounts: {
+      version: 1,
+      accounts: {
+        [codexFresh]: { hint: 'fr***01@example.com', provider: 'codex', plan: 'Pro', lastSeen: '2026-12-14T08:00:00Z' }
+      },
+      daily: [{ date: '2026-12-14', accounts: { [codexFresh]: dayRow(1000) } }]
+    }
+  })).status, 200);
+
+  // Set past mtime to verify stale repeat from same user triggers 0 disk rewrites
+  const past = new Date(Date.now() - 60_000);
+  fs.utimesSync(privPath, past, past);
+  const mtimeBeforeStale = fs.statSync(privPath).mtimeMs;
+
+  // 2. Older device of SAME user uploads historical 2026-11-25 'Free' via agyAccounts AND quotaWindows -> MUST NOT clobber 'Pro' or regress lastSeen/seenBy
+  assert.equal((await request('/api/ingest', users[0], {
+    ...payload('dev-old-same-user', 500),
+    agyAccounts: {
+      version: 1,
+      accounts: {
+        [codexFresh]: { hint: 'fr***01@example.com', provider: 'codex', plan: 'Free', lastSeen: '2026-11-25' }
+      },
+      daily: [{ date: '2026-11-25', accounts: { [codexFresh]: dayRow(500) } }]
+    },
+    quotaWindows: {
+      version: 1,
+      accounts: {
+        [codexFresh]: { provider: 'codex', hint: 'fr***01@example.com', plan: 'Free', lastSeen: '2026-11-25T10:00:00Z' }
+      },
+      windows: []
+    }
+  })).status, 200);
+
+  assert.equal(fs.statSync(privPath).mtimeMs, mtimeBeforeStale, 'stale same-user metadata must not rewrite agy-accounts-private.json');
+  let priv = JSON.parse(fs.readFileSync(privPath, 'utf8'));
+  assert.equal(priv[codexFresh].plan, 'Pro');
+  assert.equal(priv[codexFresh].planUpdatedAt, '2026-12-14T08:00:00Z');
+  assert.equal(priv[codexFresh].lastSeen, '2026-12-14T08:00:00Z');
+  assert.equal(priv[codexFresh].seenBy['user-a'], '2026-12-14T08:00:00Z');
+
+  // 3. Different user with older device (2026-11-25, 'Free') also MUST NOT clobber 'Pro' or global lastSeen, while recording seenBy['user-b']
+  assert.equal((await request('/api/ingest', users[1], {
+    ...payload('dev-old-other-user', 200),
+    agyAccounts: {
+      version: 1,
+      accounts: {
+        [codexFresh]: { hint: 'fr***01@example.com', provider: 'codex', plan: 'Free', lastSeen: '2026-11-25T09:00:00Z' }
+      },
+      daily: [{ date: '2026-11-25', accounts: { [codexFresh]: dayRow(200) } }]
+    }
+  })).status, 200);
+  priv = JSON.parse(fs.readFileSync(privPath, 'utf8'));
+  assert.equal(priv[codexFresh].plan, 'Pro');
+  assert.equal(priv[codexFresh].planUpdatedAt, '2026-12-14T08:00:00Z');
+  assert.equal(priv[codexFresh].lastSeen, '2026-12-14T08:00:00Z');
+  assert.equal(priv[codexFresh].seenBy['user-a'], '2026-12-14T08:00:00Z');
+  assert.equal(priv[codexFresh].seenBy['user-b'], '2026-11-25T09:00:00Z');
+
+  // 4. First-ever ingest from an older historical device (2026-11-25, 'Free') must NOT stamp nowIso as planUpdatedAt,
+  //    so a 2026-12-13 device reporting 'Pro' upgrades it cleanly!
+  assert.equal((await request('/api/ingest', users[0], {
+    ...payload('dev-hist-first', 300),
+    agyAccounts: {
+      version: 1,
+      accounts: {
+        [codexFirstOld]: { hint: 'hi***02@example.com', provider: 'codex', plan: 'Free', lastSeen: '2026-11-25T10:00:00Z' }
+      },
+      daily: [{ date: '2026-11-25', accounts: { [codexFirstOld]: dayRow(300) } }]
+    }
+  })).status, 200);
+  priv = JSON.parse(fs.readFileSync(privPath, 'utf8'));
+  assert.equal(priv[codexFirstOld].plan, 'Free');
+  assert.equal(priv[codexFirstOld].planUpdatedAt, '2026-11-25T10:00:00Z');
+  assert.equal(priv[codexFirstOld].lastSeen, '2026-11-25T10:00:00Z');
+
+  assert.equal((await request('/api/ingest', users[1], {
+    ...payload('dev-newer-upgrade', 400),
+    agyAccounts: {
+      version: 1,
+      accounts: {
+        [codexFirstOld]: { hint: 'hi***02@example.com', provider: 'codex', plan: 'Pro', lastSeen: '2026-12-13T12:00:00Z' }
+      },
+      daily: [{ date: '2026-12-13', accounts: { [codexFirstOld]: dayRow(400) } }]
+    }
+  })).status, 200);
+  priv = JSON.parse(fs.readFileSync(privPath, 'utf8'));
+  assert.equal(priv[codexFirstOld].plan, 'Pro');
+  assert.equal(priv[codexFirstOld].planUpdatedAt, '2026-12-13T12:00:00Z');
+  assert.equal(priv[codexFirstOld].lastSeen, '2026-12-13T12:00:00Z');
+
+  // 5. Account initially ingested WITHOUT plan on 2026-12-14 -> older 2026-11-25 upload populates 'Free' (!prev.plan),
+  //    then 2026-12-13 upload upgrades it to 'Plus' without regressing lastSeen!
+  assert.equal((await request('/api/ingest', users[0], {
+    ...payload('dev-no-plan', 100),
+    agyAccounts: {
+      version: 1,
+      accounts: {
+        [codexNoPlanFirst]: { hint: 'np***03@example.com', provider: 'codex', plan: '', lastSeen: '2026-12-14T08:00:00Z' }
+      },
+      daily: [{ date: '2026-12-14', accounts: { [codexNoPlanFirst]: dayRow(100) } }]
+    }
+  })).status, 200);
+  assert.equal((await request('/api/ingest', users[0], {
+    ...payload('dev-old-fills-plan', 100),
+    agyAccounts: {
+      version: 1,
+      accounts: {
+        [codexNoPlanFirst]: { hint: 'np***03@example.com', provider: 'codex', plan: 'Free', lastSeen: '2026-11-25T10:00:00Z' }
+      },
+      daily: [{ date: '2026-11-25', accounts: { [codexNoPlanFirst]: dayRow(100) } }]
+    }
+  })).status, 200);
+  priv = JSON.parse(fs.readFileSync(privPath, 'utf8'));
+  assert.equal(priv[codexNoPlanFirst].plan, 'Free');
+  assert.equal(priv[codexNoPlanFirst].planUpdatedAt, '2026-11-25T10:00:00Z');
+  assert.equal(priv[codexNoPlanFirst].lastSeen, '2026-12-14T08:00:00Z');
+  assert.equal(priv[codexNoPlanFirst].seenBy['user-a'], '2026-12-14T08:00:00Z');
+
+  assert.equal((await request('/api/ingest', users[0], {
+    ...payload('dev-mid-upgrades-plan', 100),
+    agyAccounts: {
+      version: 1,
+      accounts: {
+        [codexNoPlanFirst]: { hint: 'np***03@example.com', provider: 'codex', plan: 'Plus', lastSeen: '2026-12-13T08:00:00Z' }
+      },
+      daily: [{ date: '2026-12-13', accounts: { [codexNoPlanFirst]: dayRow(100) } }]
+    }
+  })).status, 200);
+  priv = JSON.parse(fs.readFileSync(privPath, 'utf8'));
+  assert.equal(priv[codexNoPlanFirst].plan, 'Plus');
+  assert.equal(priv[codexNoPlanFirst].planUpdatedAt, '2026-12-13T08:00:00Z');
+  assert.equal(priv[codexNoPlanFirst].lastSeen, '2026-12-14T08:00:00Z');
+
+  // 6. Legacy agy-accounts-private.json entry lacking planUpdatedAt falls back to prev.lastSeen
+  const legacyDir = fs.mkdtempSync(path.join(os.tmpdir(), 'token-legacy-freshness-'));
+  t.after(() => fs.rmSync(legacyDir, { recursive: true, force: true }));
+  fs.writeFileSync(path.join(legacyDir, 'agy-accounts-private.json'), JSON.stringify({
+    [codexLegacyDisk]: {
+      provider: 'codex',
+      hint: 'lg***04@example.com',
+      plan: 'Pro',
+      firstSeen: '2026-12-01T00:00:00Z',
+      lastSeen: '2026-12-14T08:00:00Z',
+      seenBy: { 'user-a': '2026-12-14T08:00:00Z' }
+    }
+  }));
+  const legacyApp = await createApp({ users, dataDir: legacyDir, clientReleaseDir: path.join(legacyDir, 'client-release'), now: () => nowMs });
+  await legacyApp.start(0);
+  t.after(() => legacyApp.stop());
+  const legacyUrl = `http://127.0.0.1:${legacyApp.server.address().port}`;
+  assert.equal((await fetch(legacyUrl + '/api/ingest', {
+    method: 'POST',
+    headers: { Authorization: `Bearer ${users[0].token}`, 'content-type': 'application/json' },
+    body: JSON.stringify({
+      ...payload('dev-legacy-stale', 100),
+      agyAccounts: {
+        version: 1,
+        accounts: {
+          [codexLegacyDisk]: { hint: 'lg***04@example.com', provider: 'codex', plan: 'Free', lastSeen: '2026-11-25' }
+        },
+        daily: [{ date: '2026-11-25', accounts: { [codexLegacyDisk]: dayRow(100) } }]
+      }
+    })
+  })).status, 200);
+  const legacyPrivAfter = JSON.parse(fs.readFileSync(path.join(legacyDir, 'agy-accounts-private.json'), 'utf8'));
+  assert.equal(legacyPrivAfter[codexLegacyDisk].plan, 'Pro');
+  assert.equal(legacyPrivAfter[codexLegacyDisk].lastSeen, '2026-12-14T08:00:00Z');
+  assert.equal(legacyPrivAfter[codexLegacyDisk].seenBy['user-a'], '2026-12-14T08:00:00Z');
+
+  // 7. planUpdatedAt stays strictly private and never appears in /api/public/stats
+  const pubStats = await (await request('/api/public/stats')).json();
+  assert.equal(JSON.stringify(pubStats).includes('planUpdatedAt'), false);
+  assert.equal(pubStats.accounts.find((a) => a.id === codexFresh).plan, 'Pro');
+  assert.equal(pubStats.accounts.find((a) => a.id === codexFirstOld).plan, 'Pro');
+  assert.equal(pubStats.accounts.find((a) => a.id === codexNoPlanFirst).plan, 'Plus');
+});
+
+test('planUpdatedAt precedence across auth-only sync, historical quota_windows, stale replays, and newer quota observations', async (t) => {
+  const dec01Sec = Math.floor(Date.parse('2026-12-01T10:00:00Z') / 1000);
+  const dec09Iso = '2026-12-09T01:20:27Z';
+  const dec09Sec = Math.floor(Date.parse(dec09Iso) / 1000);
+  const dec15Sec = Math.floor(Date.parse('2026-12-15T10:00:00Z') / 1000);
+
+  // 1. Direct unit checks on buildPublicQuotaWindows plan freshness precedence
+  const makeRow = (accountKey, overrides = {}) => ({
+    provider: 'codex',
+    accountKey,
+    pool: 'codex',
+    poolLabel: 'Codex',
+    windowKind: '7d',
+    windowMin: 10080,
+    startSec: dec01Sec - 7 * 86400,
+    resetSec: dec01Sec + 86400,
+    plan: 'Plus',
+    maxUsedTenths: 400,
+    lastObservedSec: dec01Sec,
+    source: 'codex_jsonl',
+    pts: [[60, 400]],
+    devices: {},
+    ...overrides
+  });
+
+  // 1a. Fresher privateMeta planUpdatedAt (Dec 9, Free) beats older historical quota_windows row (Dec 1, Plus)
+  //     even when a plan-less 5h window was observed later (Dec 15)
+  const unitFreshPrivate = buildPublicQuotaWindows(
+    [
+      makeRow('codex_aa0000000001', { windowKind: '7d', plan: 'Plus', lastObservedSec: dec01Sec }),
+      makeRow('codex_aa0000000001', { windowKind: '5h', windowMin: 300, startSec: dec15Sec - 18000, resetSec: dec15Sec, plan: '', lastObservedSec: dec15Sec }),
+      makeRow('codex_aa0000000002', { plan: 'Plus', lastObservedSec: dec09Sec })
+    ],
+    {},
+    {
+      codex_aa0000000001: { hint: 'ex***01@example.com', plan: 'Free', planUpdatedAt: '2026-12-09T01:20:27.000Z' },
+      codex_aa0000000002: { hint: 'ti***02@example.com', plan: 'Free', planUpdatedAt: dec09Iso }
+    }
+  );
+  assert.equal(unitFreshPrivate.accounts.find((a) => a.id === 'codex_aa0000000001').plan, 'Free');
+  assert.equal(unitFreshPrivate.accounts.find((a) => a.id === 'codex_aa0000000002').plan, 'Free');
+  for (const s of unitFreshPrivate.series) {
+    assert.equal(s.plan, 'Free');
+  }
+
+  // 1b. Newer real quota_windows observation (Dec 15, Pro) beats older privateMeta (Dec 9, Free);
+  //     invalid/missing planUpdatedAt does NOT override historical window plan
+  const unitFreshWindow = buildPublicQuotaWindows(
+    [
+      makeRow('codex_aa0000000001', { plan: 'Plus', lastObservedSec: dec01Sec }),
+      makeRow('codex_aa0000000001', { startSec: dec15Sec - 7 * 86400, resetSec: dec15Sec + 86400, plan: 'Pro', lastObservedSec: dec15Sec }),
+      makeRow('codex_aa0000000003', { plan: 'Plus', lastObservedSec: dec01Sec })
+    ],
+    {},
+    {
+      codex_aa0000000001: { hint: 'ex***01@example.com', plan: 'Free', planUpdatedAt: '2026-12-09T01:20:27.000Z' },
+      codex_aa0000000003: { hint: 'in***03@example.com', plan: 'Free', planUpdatedAt: 'not-a-date' }
+    }
+  );
+  assert.equal(unitFreshWindow.accounts.find((a) => a.id === 'codex_aa0000000001').plan, 'Pro');
+  assert.equal(unitFreshWindow.series.find((s) => s.a === 'codex_aa0000000001').plan, 'Pro');
+  assert.equal(unitFreshWindow.accounts.find((a) => a.id === 'codex_aa0000000003').plan, 'Plus');
+
+  // 2. Full server integration test across /api/ingest, SQLite quota_windows, agy-accounts-private.json,
+  //    /api/public/stats (v1 & v2), and /api/public/monthly-share
+  let nowMs = Date.parse('2026-12-14T12:00:00Z');
+  const codexExpired = 'codex_eee111222333';
+  const codexAuthOnly = 'codex_fff111222333';
+  const codexFallback = 'codex_f00111222333';
+  const codexSkew = 'codex_f01111222333';
+
+  const { request, dir } = await fixture(t, { now: () => nowMs });
+  const privPath = path.join(dir, 'agy-accounts-private.json');
+  const dayRow = (tokens) => ({
+    tokens, cost: tokens / 1e6, messages: 2, cacheReadTokens: 0, cacheWriteTokens: 0, outputTokens: 100,
+    perModel: { 'gpt-5.4': { tokens, cost: tokens / 1e6 } }
+  });
+
+  // 2a. user-a uploads historical Nov 25 usage (Pro) + historical Dec 1 quota_windows row (Plus)
+  assert.equal((await request('/api/ingest', users[0], {
+    ...payload('dev-a-hist', 2000),
+    agyAccounts: {
+      version: 1,
+      accounts: {
+        [codexExpired]: { hint: 'ex***51@example.com', provider: 'codex', plan: 'Pro', lastSeen: '2026-11-25T10:00:00Z' }
+      },
+      daily: [{ date: '2026-11-25', accounts: { [codexExpired]: dayRow(2000) } }]
+    },
+    quotaWindows: {
+      version: 1,
+      accounts: {
+        [codexExpired]: { provider: 'codex', hint: 'ex***51@example.com', plan: 'Plus' }
+      },
+      windows: [{
+        provider: 'codex',
+        accountKey: codexExpired,
+        pool: 'codex',
+        poolLabel: 'Codex',
+        kind: '7d',
+        windowMin: 10080,
+        startSec: dec01Sec - 7 * 86400,
+        resetSec: dec01Sec + 86400,
+        plan: 'Plus',
+        source: 'codex_jsonl',
+        observedAtSec: dec01Sec,
+        pts: [[120, 350]],
+        tokens: 1500,
+        cost: 0.015,
+        messages: 2
+      }]
+    }
+  })).status, 200);
+
+  let priv = JSON.parse(fs.readFileSync(privPath, 'utf8'));
+  assert.equal(priv[codexExpired].plan, 'Plus');
+  assert.equal(priv[codexExpired].lastSeen, '2026-12-01T10:00:00.000Z');
+  assert.equal(priv[codexExpired].seenBy['user-a'], '2026-12-01T10:00:00.000Z');
+
+  // 2b. user-b sends auth.json-only plan sync (Dec 9, Free, empty lastSeen, 0 sessions):
+  //     - plan becomes 'Free' with planUpdatedAt='2026-12-09T01:20:27Z'
+  //     - lastSeen & seenBy are NOT falsely bumped to nowIso (and user-b is NOT falsely added to seenBy!)
+  //     - BOTH stats.accounts AND stats.quotaWindows.accounts (and series + monthly-share) report 'Free'
+  assert.equal((await request('/api/ingest', users[1], {
+    ...payload('dev-b-auth-only', 0),
+    agyAccounts: {
+      version: 1,
+      accounts: {
+        [codexExpired]: { hint: 'ex***51@example.com', provider: 'codex', plan: 'Free', planUpdatedAt: dec09Iso, lastSeen: '' }
+      },
+      daily: []
+    }
+  })).status, 200);
+
+  priv = JSON.parse(fs.readFileSync(privPath, 'utf8'));
+  assert.equal(priv[codexExpired].plan, 'Free');
+  assert.equal(priv[codexExpired].planUpdatedAt, dec09Iso);
+  assert.equal(priv[codexExpired].lastSeen, '2026-12-01T10:00:00.000Z');
+  assert.deepEqual(priv[codexExpired].seenBy, { 'user-a': '2026-12-01T10:00:00.000Z' });
+
+  let stats = await (await request('/api/public/stats')).json();
+  assert.equal(JSON.stringify(stats).includes('planUpdatedAt'), false);
+  assert.equal(stats.accounts.find((a) => a.id === codexExpired).plan, 'Free');
+  assert.equal(stats.quotaWindows.accounts.find((a) => a.id === codexExpired).plan, 'Free');
+  assert.equal(stats.quotaWindows.series.find((s) => s.a === codexExpired).plan, 'Free');
+  const shareExpired = await (await request(`/api/public/monthly-share?account=${codexExpired}&month=2026-11`)).json();
+  assert.equal(shareExpired.scope.plan, 'Free');
+
+  // 2c. Repeat auth-only sync from user-a with same instant (.000Z) via BOTH agyAccounts & quotaWindows (empty windows):
+  //     0 disk rewrites, seenBy['user-a'] & lastSeen remain untouched (NOT bumped to nowIso)
+  const past = new Date(Date.now() - 60_000);
+  fs.utimesSync(privPath, past, past);
+  const mtimeBeforeRepeat = fs.statSync(privPath).mtimeMs;
+  assert.equal((await request('/api/ingest', users[0], {
+    ...payload('dev-a-auth-only', 0),
+    agyAccounts: {
+      version: 1,
+      accounts: {
+        [codexExpired]: { hint: 'ex***51@example.com', provider: 'codex', plan: 'Free', planUpdatedAt: '2026-12-09T01:20:27.000Z', lastSeen: '' }
+      },
+      daily: []
+    },
+    quotaWindows: {
+      version: 1,
+      accounts: {
+        [codexExpired]: { provider: 'codex', hint: 'ex***51@example.com', plan: 'Free', planUpdatedAt: '2026-12-09T01:20:27.000Z', lastSeen: '' }
+      },
+      windows: []
+    }
+  })).status, 200);
+  assert.equal(fs.statSync(privPath).mtimeMs, mtimeBeforeRepeat, 'same-instant auth-only repeat must not rewrite agy-accounts-private.json');
+  priv = JSON.parse(fs.readFileSync(privPath, 'utf8'));
+  assert.equal(priv[codexExpired].lastSeen, '2026-12-01T10:00:00.000Z');
+  assert.deepEqual(priv[codexExpired].seenBy, { 'user-a': '2026-12-01T10:00:00.000Z' });
+
+  // 2d. Brand-new account via auth-only sync (empty lastSeen) leaves lastSeen='' and seenBy={}
+  assert.equal((await request('/api/ingest', users[0], {
+    ...payload('dev-a-auth-new', 0),
+    agyAccounts: {
+      version: 1,
+      accounts: {
+        [codexAuthOnly]: { hint: 'au***99@example.com', provider: 'codex', plan: 'Free', planUpdatedAt: dec09Iso, lastSeen: '' }
+      },
+      daily: []
+    }
+  })).status, 200);
+  priv = JSON.parse(fs.readFileSync(privPath, 'utf8'));
+  assert.equal(priv[codexAuthOnly].plan, 'Free');
+  assert.equal(priv[codexAuthOnly].planUpdatedAt, dec09Iso);
+  assert.equal(priv[codexAuthOnly].lastSeen, '');
+  assert.deepEqual(priv[codexAuthOnly].seenBy, {});
+
+  // 2e. Stale planUpdatedAt (2026-11-25, Pro) MUST NOT overwrite fresher 2026-12-09 Free
+  //     (even if lastSeen is newer or sent via quotaWindows!)
+  assert.equal((await request('/api/ingest', users[0], {
+    ...payload('dev-a-stale-plan', 100),
+    agyAccounts: {
+      version: 1,
+      accounts: {
+        [codexExpired]: { hint: 'ex***51@example.com', provider: 'codex', plan: 'Pro', planUpdatedAt: '2026-11-25', lastSeen: '2026-12-10T08:00:00Z' }
+      },
+      daily: []
+    },
+    quotaWindows: {
+      version: 1,
+      accounts: {
+        [codexExpired]: { provider: 'codex', hint: 'ex***51@example.com', plan: 'Pro', planUpdatedAt: '2026-11-25T10:00:00Z', lastSeen: '2026-11-25T10:00:00Z' }
+      },
+      windows: []
+    }
+  })).status, 200);
+  priv = JSON.parse(fs.readFileSync(privPath, 'utf8'));
+  assert.equal(priv[codexExpired].plan, 'Free');
+  assert.equal(priv[codexExpired].planUpdatedAt, dec09Iso);
+  assert.equal(priv[codexExpired].lastSeen, '2026-12-10T08:00:00Z');
+  stats = await (await request('/api/public/stats')).json();
+  assert.equal(stats.accounts.find((a) => a.id === codexExpired).plan, 'Free');
+  assert.equal(stats.quotaWindows.accounts.find((a) => a.id === codexExpired).plan, 'Free');
+
+  // 2f. Invalid planUpdatedAt falls back to lastSeen; future skewed planUpdatedAt clamps to nowIso;
+  //     invalid quotaWindows.accounts[k].planUpdatedAt type/length returns 400
+  assert.equal((await request('/api/ingest', users[0], {
+    ...payload('dev-a-invalid-ts', 100),
+    agyAccounts: {
+      version: 1,
+      accounts: {
+        [codexFallback]: { hint: 'fb***01@example.com', provider: 'codex', plan: 'Plus', planUpdatedAt: 'not-a-date', lastSeen: '2026-12-11T00:00:00Z' },
+        [codexSkew]: { hint: 'sk***02@example.com', provider: 'codex', plan: 'Free', planUpdatedAt: '2099-01-01T00:00:00Z', lastSeen: '' }
+      },
+      daily: []
+    }
+  })).status, 200);
+  priv = JSON.parse(fs.readFileSync(privPath, 'utf8'));
+  assert.equal(priv[codexFallback].plan, 'Plus');
+  assert.equal(priv[codexFallback].planUpdatedAt, '2026-12-11T00:00:00Z');
+  assert.equal(priv[codexSkew].plan, 'Free');
+  assert.equal(priv[codexSkew].planUpdatedAt, '2026-12-14T12:00:00.000Z');
+
+  for (const badTs of [12345, 'x'.repeat(65)]) {
+    const badRes = await request('/api/ingest', users[0], {
+      ...payload('dev-bad-qw-ts', 10),
+      quotaWindows: {
+        version: 1,
+        accounts: { [codexExpired]: { provider: 'codex', plan: 'Free', planUpdatedAt: badTs } },
+        windows: []
+      }
+    });
+    assert.equal(badRes.status, 400);
+  }
+
+  // 2g. Newer real quota_windows observation (2026-12-15, Pro) DOES beat older 2026-12-09 Free
+  //     across BOTH stats.accounts AND stats.quotaWindows.accounts (even on windows-only upload!)
+  nowMs = Date.parse('2026-12-15T12:00:00Z');
+  assert.equal((await request('/api/ingest', users[0], {
+    ...payload('dev-a-new-pro', 500),
+    quotaWindows: {
+      version: 1,
+      windows: [{
+        provider: 'codex',
+        accountKey: codexExpired,
+        pool: 'codex',
+        poolLabel: 'Codex',
+        kind: '7d',
+        windowMin: 10080,
+        startSec: dec15Sec - 7 * 86400,
+        resetSec: dec15Sec + 86400,
+        plan: 'Pro',
+        source: 'codex_jsonl',
+        observedAtSec: dec15Sec,
+        pts: [[60, 120]],
+        tokens: 500,
+        cost: 0.005,
+        messages: 1
+      }]
+    }
+  })).status, 200);
+
+  // Also verify clamped codexSkew can now be upgraded on 2026-12-15
+  assert.equal((await request('/api/ingest', users[0], {
+    ...payload('dev-a-skew-upgrade', 100),
+    agyAccounts: {
+      version: 1,
+      accounts: {
+        [codexSkew]: { hint: 'sk***02@example.com', provider: 'codex', plan: 'Pro', planUpdatedAt: '2026-12-15T10:00:00Z', lastSeen: '' }
+      },
+      daily: []
+    }
+  })).status, 200);
+
+  priv = JSON.parse(fs.readFileSync(privPath, 'utf8'));
+  assert.equal(priv[codexExpired].plan, 'Pro');
+  assert.equal(priv[codexExpired].planUpdatedAt, '2026-12-15T10:00:00.000Z');
+  assert.equal(priv[codexExpired].lastSeen, '2026-12-15T10:00:00.000Z');
+  assert.equal(priv[codexSkew].plan, 'Pro');
+  assert.equal(priv[codexSkew].planUpdatedAt, '2026-12-15T10:00:00Z');
+
+  stats = await (await request('/api/public/stats')).json();
+  assert.equal(stats.accounts.find((a) => a.id === codexExpired).plan, 'Pro');
+  assert.equal(stats.quotaWindows.accounts.find((a) => a.id === codexExpired).plan, 'Pro');
+  assert.equal(stats.quotaWindows.series.find((s) => s.a === codexExpired).plan, 'Pro');
+  const shareUpgraded = await (await request(`/api/public/monthly-share?account=${codexExpired}&month=2026-11`)).json();
+  assert.equal(shareUpgraded.scope.plan, 'Pro');
+
+  // 2h. Verify Schema v2 parity on fresh restart from the persisted dataDir
+  const v2App = await createApp({ users, dataDir: dir, clientReleaseDir: path.join(dir, 'client-release'), now: () => nowMs, publicStatsSchema: 2 });
+  await v2App.start(0);
+  t.after(() => v2App.stop());
+  const v2Stats = await (await fetch(`http://127.0.0.1:${v2App.server.address().port}/api/public/stats`)).json();
+  assert.equal(v2Stats.schemaVersion, 2);
+  assert.equal(v2Stats.accounts.find((a) => a.id === codexExpired).plan, 'Pro');
+  assert.equal(v2Stats.quotaWindows.accounts.find((a) => a.id === codexExpired).plan, 'Pro');
+  assert.equal(v2Stats.quotaWindows.series.find((s) => s.a === codexExpired).plan, 'Pro');
+  assert.equal(JSON.stringify(v2Stats).includes('planUpdatedAt'), false);
 });

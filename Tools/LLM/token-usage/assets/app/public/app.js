@@ -127,10 +127,12 @@ const ZH = {
   "Tool activity for the selected range.": "按工具查看所选范围内的使用趋势。",
   "Account": "账号",
   "Account activity for the selected range.": "按账号查看所选范围内的使用趋势。",
+  "No account breakdown for this tool.": "该工具暂无账号维度明细。",
   "AGY account": "AGY 账号",
+  "Codex account": "Codex 账号",
   "AGY account activity for the selected range.": "按脱敏 AGY 账号查看所选范围内的使用趋势。",
   "Monthly share": "月度占比",
-  "Compare monthly usage and cost share across family groups, shared AGY accounts, or selected users.": "按家庭组、共享 AGY 账号（脱敏）或指定成员对比月度用量与费用占比。",
+  "Compare monthly usage and cost share across family groups, shared accounts (AGY / Codex), or selected users.": "按家庭组、共享账号（AGY / Codex）或指定成员对比月度用量与费用占比。",
   "Scope": "统计范围",
   "Month": "月份",
   "Copy summary": "复制账单",
@@ -143,6 +145,10 @@ const ZH = {
   "Share (tokens)": "Token 占比",
   "Top model": "主力模型",
   "Family / preset groups": "家庭 / 预设分组",
+  "Antigravity accounts": "AGY 账号",
+  "Codex accounts": "Codex 账号",
+  "Other scopes": "其他范围",
+  "Other": "其他",
   "AGY accounts (masked)": "AGY 账号（脱敏）",
   "Custom selection": "自定义选择成员",
   "All members": "全部成员",
@@ -150,6 +156,8 @@ const ZH = {
   "AGY + Gemini only": "仅 AGY + Gemini",
   "AGY only": "仅 Antigravity",
   "Shared AGY": "共享 AGY",
+  "Shared Codex": "共享 Codex",
+  "Shared accounts": "共享账号",
   "Preset group": "预设分组",
   "No usage recorded for this selection and month.": "所选范围在该月份暂无用量记录。",
   "Daily trend": "每日趋势",
@@ -164,6 +172,8 @@ const ZH = {
   "No daily data for this month.": "该月份暂无每日明细数据。",
   "Monthly tokens": "月度 Token",
   "Shared AGY monthly stats": "共享 AGY 账号月度统计",
+  "Shared Codex monthly stats": "共享 Codex 账号月度统计",
+  "Shared account monthly stats": "共享账号月度统计",
   "Preset group monthly stats": "预设分组月度统计",
   "Custom members monthly stats": "自定义成员月度统计",
   "All members monthly stats": "全部成员月度统计",
@@ -543,17 +553,18 @@ const rawQueryQAcct = (query.get('qacct') || '').trim();
 let hasStaleQuotaQueryParams = isStaleQuotaQuery
   || query.has('qprov') || query.has('qkind') || query.has('qacct') || query.has('qpool');
 
+const isStaleQuotaAcctKey = /^(?:agy|codex)_/.test(rawQueryQAcct);
 let initialUser = hasQueryUser
   ? rawQueryUser
-  : ((hasQueryTab && rawQueryTab === 'share') || (isStaleQuotaQuery && rawQueryQAcct.startsWith('agy_')))
+  : ((hasQueryTab && rawQueryTab === 'share') || (isStaleQuotaQuery && isStaleQuotaAcctKey))
     ? 'all'
     : (typeof prefs?.user === 'string' && prefs.user ? prefs.user : 'all');
-const isStaleQuotaAgyFallback = (isStaleQuotaQuery || (!hasQueryTab && prefs?.tab === 'quota'))
+const isStaleQuotaAcctFallback = (isStaleQuotaQuery || (!hasQueryTab && prefs?.tab === 'quota'))
   && initialUser === 'all'
-  && rawQueryQAcct.startsWith('agy_');
+  && isStaleQuotaAcctKey;
 let initialTab = hasQueryTab
   ? rawQueryTab
-  : isStaleQuotaAgyFallback
+  : isStaleQuotaAcctFallback
     ? 'share'
     : isStaleQuotaQuery
       ? 'usage'
@@ -582,7 +593,7 @@ const initialShareScope = hasQueryShareScope
   ? rawQueryShareScope
   : hasQueryUsers
     ? 'custom'
-    : isStaleQuotaAgyFallback
+    : isStaleQuotaAcctFallback
       ? 'account:' + rawQueryQAcct
       : (typeof prefs?.shareScope === 'string' ? prefs.shareScope : '');
 const initialShareMonth = hasQueryMonth
@@ -664,10 +675,11 @@ lastUserForControls = state.user;
 
 function legendContextKey() {
   if (state.user === 'all') {
-    return state.overviewChartGroup === 'account' ? 'overview:account' : `overview:${state.provider}`;
+    return state.overviewChartGroup === 'account'
+      ? `overview:account:${state.provider}`
+      : `overview:${state.provider}`;
   }
-  const prov = state.chartGroup === 'account' ? 'all' : state.provider;
-  return `user:${state.user}:${state.chartGroup}:${prov}`;
+  return `user:${state.user}:${state.chartGroup}:${state.provider}`;
 }
 
 function restoreHiddenSeriesForContext() {
@@ -800,6 +812,7 @@ let deviceIndexByScope = new Map();
 let accountById = new Map();
 let accountIndexById = new Map();
 let quotaAccountById = new Map();
+let duplicateAccountAliases = new Set();
 const quotaFmtCache = new Map();
 const dayStartSecCache = new Map();
 const tzPartsFmtCache = new Map();
@@ -1067,6 +1080,23 @@ function setStatsData(raw) {
   for (let i = 0; i < qAccounts.length; i++) {
     if (qAccounts[i]?.id) quotaAccountById.set(qAccounts[i].id, qAccounts[i]);
   }
+  const aliasProviders = new Map();
+  const registerAliasProvider = (acct) => {
+    if (!acct?.id || !acct?.alias) return;
+    const prov = acct.provider === 'codex' || String(acct.id).startsWith('codex_') ? 'codex' : 'antigravity';
+    let provSet = aliasProviders.get(acct.alias);
+    if (!provSet) {
+      provSet = new Set();
+      aliasProviders.set(acct.alias, provSet);
+    }
+    provSet.add(prov);
+  };
+  for (const a of allAccounts) registerAliasProvider(a);
+  for (const a of qAccounts) registerAliasProvider(a);
+  duplicateAccountAliases = new Set();
+  for (const [alias, provSet] of aliasProviders.entries()) {
+    if (provSet.size > 1) duplicateAccountAliases.add(alias);
+  }
 }
 
 const availableUsers = () => {
@@ -1112,28 +1142,127 @@ const deviceColor = (id) => {
   const index = deviceIndexByScope.get(state.user)?.get(id) ?? 0;
   return USER_COLORS[index % USER_COLORS.length];
 };
+function accountProvider(acctOrId) {
+  if (!acctOrId) return 'antigravity';
+  if (typeof acctOrId === 'object') {
+    if (acctOrId.provider === 'codex') return 'codex';
+    if (acctOrId.provider === 'antigravity') return 'antigravity';
+    return accountProvider(acctOrId.id || '');
+  }
+  const id = String(acctOrId);
+  const acct = accountById.get(id);
+  if (acct?.provider === 'codex') return 'codex';
+  if (acct?.provider === 'antigravity') return 'antigravity';
+  const qMeta = quotaAccountById.get(id);
+  if (qMeta?.provider === 'codex') return 'codex';
+  if (qMeta?.provider === 'antigravity') return 'antigravity';
+  return id.startsWith('codex_') ? 'codex' : 'antigravity';
+}
+
+function normalizePlanTag(plan) {
+  const raw = String(plan || '').trim();
+  if (!raw) return '';
+  const cleaned = raw
+    .replace(/^Google\s+AI\s+/i, '')
+    .replace(/^ChatGPT\s+/i, '')
+    .replace(/^OpenAI\s+/i, '')
+    .replace(/[_-]+/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+  if (!cleaned) return '';
+  const lower = cleaned.toLowerCase();
+  if (lower === 'ultra') return 'Ultra';
+  if (lower === 'pro lite' || lower === 'prolite') return 'Pro Lite';
+  if (lower === 'pro') return 'Pro';
+  if (lower === 'plus') return 'Plus';
+  if (lower === 'team') return 'Team';
+  if (lower === 'free') return 'Free';
+  if (lower === 'enterprise') return 'Enterprise';
+  if (lower === 'edu') return 'Edu';
+  if (lower === 'go') return 'Go';
+  return cleaned;
+}
+
+function accountPlanTag(acctOrId) {
+  if (!acctOrId || acctOrId === 'unattributed') return '';
+  let id = '';
+  let raw = '';
+  if (typeof acctOrId === 'object') {
+    id = acctOrId.id || '';
+    raw = acctOrId.plan || '';
+  } else {
+    id = String(acctOrId);
+  }
+  if (!raw && id) {
+    raw = accountById.get(id)?.plan || quotaAccountMeta(id)?.plan || '';
+  }
+  if (!raw && id) {
+    const matchedSeries = (state.data?.quotaWindows?.series || []).find((s) => s?.a === id && s.plan);
+    if (matchedSeries) raw = matchedSeries.plan;
+  }
+  return normalizePlanTag(raw);
+}
+
+function planTierClass(planTag) {
+  const lower = String(planTag || '').trim().toLowerCase();
+  if (!lower) return 'tier-default';
+  if (lower.includes('ultra')) return 'tier-ultra';
+  if (lower === 'pro' || lower === 'pro lite' || lower.startsWith('pro ')) return 'tier-pro';
+  if (lower === 'plus' || lower === 'team' || lower === 'enterprise' || lower === 'edu') return 'tier-plus';
+  if (lower === 'free') return 'tier-free';
+  return 'tier-default';
+}
+
+function setPlanBadgeEl(el, planTag) {
+  if (!el) return;
+  const tag = String(planTag || '').trim();
+  el.hidden = !tag;
+  el.textContent = tag;
+  el.className = tag ? `plan-tag ${planTierClass(tag)}` : 'plan-tag';
+}
+
+function accountMatchesProvider(acctId, providerFilter = state.provider) {
+  if (!providerFilter || providerFilter === 'all') return true;
+  if (acctId === 'unattributed') return providerFilter === 'antigravity';
+  return accountProvider(acctId) === providerFilter;
+}
+
 const accountAlias = (id) => {
   if (id === 'unattributed') return t('Unattributed');
   return accountById.get(id)?.alias || quotaAccountById.get(id)?.alias || id;
 };
+const accountDisplayLabel = (id) => {
+  if (id === 'unattributed') return t('Unattributed');
+  const alias = accountAlias(id);
+  if (!duplicateAccountAliases.has(alias)) return alias;
+  const provTag = quotaProviderBadge(accountProvider(id));
+  return provTag ? `${alias} · ${provTag}` : alias;
+};
+const accountTooltipTitle = (id) => {
+  if (id === 'unattributed') return t('Unattributed');
+  const alias = accountAlias(id);
+  const provTag = quotaProviderBadge(accountProvider(id));
+  const planTag = accountPlanTag(id);
+  return [alias, provTag, planTag].filter(Boolean).join(' · ');
+};
 const accountColor = (id) => {
   if (id === 'unattributed') return '#737e90';
-  const index = accountIndexById.get(id) ?? 0;
-  return USER_COLORS[index % USER_COLORS.length];
+  if (accountIndexById.has(id)) return USER_COLORS[accountIndexById.get(id) % USER_COLORS.length];
+  return color(id);
 };
-const userHasAgyAccounts = (userId) => {
+const userHasAccounts = (userId) => {
   if (!userId || userId === 'all') return false;
   const daily = state.data?.history?.[userId]?.accounts?.daily;
   return Boolean(daily && Object.keys(daily).length > 0);
 };
-const anyUserHasAccounts = () => (state.data?.users || []).some((u) => userHasAgyAccounts(u.id));
+const anyUserHasAccounts = () => (state.data?.users || []).some((u) => userHasAccounts(u.id));
 const isOverviewAccountMode = () => state.user === 'all' && state.overviewChartGroup === 'account' && anyUserHasAccounts();
 function syncChartGroupControl() {
   const wrap = $('chart-group-wrap');
   const select = $('chart-group');
   if (!wrap || !select) return;
   const isOverview = state.user === 'all';
-  const hasAccounts = isOverview ? anyUserHasAccounts() : userHasAgyAccounts(state.user);
+  const hasAccounts = isOverview ? anyUserHasAccounts() : userHasAccounts(state.user);
   const optUser = $('chart-group-user');
   const optModel = $('chart-group-model');
   const optDevice = $('chart-group-device');
@@ -1143,7 +1272,10 @@ function syncChartGroupControl() {
   if (optModel) optModel.hidden = isOverview;
   if (optDevice) optDevice.hidden = isOverview;
   if (optClient) optClient.hidden = isOverview;
-  if (optAccount) optAccount.hidden = !hasAccounts;
+  if (optAccount) {
+    optAccount.hidden = !hasAccounts;
+    optAccount.textContent = t('Account');
+  }
   wrap.hidden = isOverview && !hasAccounts;
   const effectiveVal = isOverview
     ? (hasAccounts && VALID_OVERVIEW_CHART_GROUPS.includes(state.overviewChartGroup) ? state.overviewChartGroup : 'user')
@@ -1153,9 +1285,9 @@ function syncChartGroupControl() {
   syncCustomSelect(select);
 }
 const chartLabel = (label) => {
-  if (state.user === 'all') return isOverviewAccountMode() ? accountAlias(label) : (userById.get(label)?.name || label);
+  if (state.user === 'all') return isOverviewAccountMode() ? accountDisplayLabel(label) : (userById.get(label)?.name || label);
   if (state.chartGroup === 'device') return deviceById.get(label)?.name || label;
-  if (state.chartGroup === 'account') return accountAlias(label);
+  if (state.chartGroup === 'account') return accountDisplayLabel(label);
   return LABELS[label] || t(label);
 };
 const chartColor = (label) => {
@@ -1323,6 +1455,7 @@ function renderProfile({ syncNav = true, skipStats = false } = {}) {
   $('profile-name').textContent = people ? 'Token Usage' : selected[0].name;
   $('profile-avatar').textContent = people ? 'T' : Array.from(selected[0].name)[0].toUpperCase();
   if ($('profile-badge')) $('profile-badge').textContent = t('MULTI-DEVICE');
+  setPlanBadgeEl($('profile-plan-badge'), '');
   $('profile-handle').textContent = people ? t('All users · AI usage tracker') : '@' + selected[0].name;
   $('profile-meta').textContent = `${selected.length} ${t(selected.length === 1 ? 'user' : 'users')} · ${devices.length} ${t(devices.length === 1 ? 'device' : 'devices')}`;
   if ($('profile-stats')) $('profile-stats').classList.remove('is-share-mode');
@@ -1349,8 +1482,13 @@ function applyShareProfile(report) {
   $('profile-name').textContent = report.scopeLabel;
   $('profile-avatar').textContent = Array.from(String(report.scopeLabel || 'S').trim())[0]?.toUpperCase() || 'S';
   if ($('profile-badge')) $('profile-badge').textContent = report.badge || t('Monthly share');
+  setPlanBadgeEl($('profile-plan-badge'), report.planTag);
   const baseSubtitle = report.mode === 'accounts'
-    ? t('Shared AGY monthly stats')
+    ? t(report.provider === 'codex'
+      ? 'Shared Codex monthly stats'
+      : report.provider === 'antigravity'
+        ? 'Shared AGY monthly stats'
+        : 'Shared account monthly stats')
     : state.shareScope.startsWith('group:')
       ? t('Preset group monthly stats')
       : state.shareScope === 'custom'
@@ -1884,7 +2022,7 @@ function chartData() {
   const overviewAccountMode = isOverviewAccountMode();
   const deviceMode = state.user !== 'all' && state.chartGroup === 'device';
   const clientMode = state.user !== 'all' && state.chartGroup === 'client';
-  const accountMode = state.user !== 'all' && state.chartGroup === 'account' && userHasAgyAccounts(state.user);
+  const accountMode = state.user !== 'all' && state.chartGroup === 'account' && userHasAccounts(state.user);
   const selectedUsers = users();
   const selectedDevices = deviceMode ? selectedUsers.flatMap((user) => user.devices) : [];
   const deviceMaps = deviceMode ? new Map(selectedDevices.map((device) => [device.id, new Map((device.history?.daily || []).map((entry) => [entry.date, entry]))])) : null;
@@ -1895,6 +2033,7 @@ function chartData() {
       const uAcctDaily = state.data.history[user.id]?.accounts?.daily;
       if (!uAcctDaily) continue;
       for (const [acctId, list] of Object.entries(uAcctDaily)) {
+        if (!accountMatchesProvider(acctId, state.provider)) continue;
         let dateMap = overviewAccountMaps.get(acctId);
         if (!dateMap) {
           dateMap = new Map();
@@ -1914,7 +2053,11 @@ function chartData() {
     }
   }
   const accountDaily = accountMode ? (state.data.history[state.user]?.accounts?.daily || {}) : null;
-  const accountMaps = accountMode ? new Map(Object.entries(accountDaily).map(([acctId, list]) => [acctId, new Map((list || []).map((entry) => [entry.date, entry]))])) : null;
+  const accountMaps = accountMode
+    ? new Map(Object.entries(accountDaily)
+      .filter(([acctId]) => accountMatchesProvider(acctId, state.provider))
+      .map(([acctId, list]) => [acctId, new Map((list || []).map((entry) => [entry.date, entry]))]))
+    : null;
   const metricKey = state.metric;
   const rows = dates.map((date) => {
     const row = history.get(date);
@@ -2025,7 +2168,7 @@ function measureChartRect() {
 function renderChart({ animate = true } = {}) {
   if ($('usage-view').hidden) return;
   const isOverview = state.user === 'all';
-  const hasAccounts = isOverview ? anyUserHasAccounts() : userHasAgyAccounts(state.user);
+  const hasAccounts = isOverview ? anyUserHasAccounts() : userHasAccounts(state.user);
   if (!isOverview && state.chartGroup === 'account' && !hasAccounts) {
     state.chartGroup = 'model';
     restoreHiddenSeriesForContext();
@@ -2057,7 +2200,7 @@ function renderChart({ animate = true } = {}) {
   syncChartGroupControl();
   const overviewAccountMode = isOverview && state.overviewChartGroup === 'account' && hasAccounts;
   const anyAccountMode = overviewAccountMode || (!isOverview && state.chartGroup === 'account' && hasAccounts);
-  $('chart-provider').closest('.provider-label').hidden = anyAccountMode;
+  $('chart-provider').closest('.provider-label').hidden = false;
   syncUsageQuotaOverlayControl();
   const { rows, order, rawTotal } = chartData();
   state.chartRows = rows;
@@ -2129,16 +2272,23 @@ function renderChart({ animate = true } = {}) {
     seriesColorFn: chartColor
   });
   const allHidden = order.length > 0 && visibleOrder.length === 0;
-  $('chart-empty').textContent = allHidden ? t('All series hidden') : rawTotal > 0 && visibleTotal === 0 ? t('No data yet') : t('Waiting for device usage');
-  $('chart-empty').hidden = !allHidden && visibleTotal > 0;
+  const unsupportedAccountProvider = anyAccountMode && state.provider !== 'all' && order.length === 0;
+  $('chart-empty').textContent = allHidden
+    ? t('All series hidden')
+    : unsupportedAccountProvider
+      ? t('No account breakdown for this tool.')
+      : rawTotal > 0 && visibleTotal === 0
+        ? t('No data yet')
+        : t('Waiting for device usage');
+  $('chart-empty').hidden = !allHidden && !unsupportedAccountProvider && visibleTotal > 0;
   $('range-total-label').textContent = t(state.metric === 'tokens' ? 'Range total tokens' : 'Range total cost');
   animateNumber('range-total', visibleTotal, (v) => state.metric === 'tokens' ? compact(v) : money(v), { key: state.metric, duration: animate ? 380 : 0 });
   $('range-total').title = state.metric === 'tokens' ? exact(visibleTotal) : money(visibleTotal);
   $('chart-start').textContent = dateLabel(rows[0].date); $('chart-end').textContent = dateLabel(rows.at(-1).date);
   const providerPrefix = state.provider === 'all' ? '' : (LABELS[state.provider] || state.provider) + ' · ';
   $('chart-description').textContent = state.user === 'all'
-    ? (overviewAccountMode ? t('Account activity for the selected range.') : providerPrefix + t('User activity for the selected range.'))
-    : state.chartGroup === 'account' ? t('Account activity for the selected range.')
+    ? (overviewAccountMode ? providerPrefix + t('Account activity for the selected range.') : providerPrefix + t('User activity for the selected range.'))
+    : state.chartGroup === 'account' ? providerPrefix + t('Account activity for the selected range.')
     : state.chartGroup === 'device' ? providerPrefix + t('Device activity for the selected range.')
     : state.chartGroup === 'client' ? (state.provider === 'all' ? t('Tool activity for the selected range.') : (LABELS[state.provider] || state.provider) + ' ' + t('activity for the selected range.'))
     : state.provider === 'all' ? t('Model activity for the selected range, grouped by provider.') : (LABELS[state.provider] || state.provider) + ' ' + t('activity for the selected range.');
@@ -2148,7 +2298,8 @@ function renderChart({ animate = true } = {}) {
   const hasHidden = order.some((label) => state.hiddenSeries.has(label));
   $('chart-legend').innerHTML = shown.map((label) => {
     const hidden = state.hiddenSeries.has(label);
-    return `<button type="button" class="legend-item${hidden ? ' is-hidden' : ''}" data-series="${esc(label)}" aria-pressed="${!hidden}"><i class="color-dot" style="background:${chartColor(label)}"></i><span>${esc(chartLabel(label))}</span></button>`;
+    const titleAttr = anyAccountMode ? ` title="${esc(accountTooltipTitle(label))}"` : '';
+    return `<button type="button" class="legend-item${hidden ? ' is-hidden' : ''}" data-series="${esc(label)}" aria-pressed="${!hidden}"${titleAttr}><i class="color-dot" style="background:${chartColor(label)}"></i><span>${esc(chartLabel(label))}</span></button>`;
   }).join('')
     + (order.length > legendLimit ? `<button type="button" class="legend-more" id="legend-more">${state.showAllLegend ? t('Show less') : '+ ' + (order.length - legendLimit) + ' ' + t('more')}</button>` : '')
     + (order.length > 0 && hasVisible ? `<button type="button" class="legend-action" id="legend-hide-all">${esc(t('Deselect all'))}</button>` : '')
@@ -2175,14 +2326,19 @@ function inspectChart(index) {
   const format = (value) => state.metric === 'tokens' ? compact(value) + ' Tokens' : money(value);
   const tooltip = $('chart-tooltip');
   const wasHidden = tooltip.hidden;
-  const showAll = state.user === 'all' || isOverviewAccountMode() || state.chartGroup === 'device' || state.chartGroup === 'account';
+  const isAcctChart = isOverviewAccountMode() || (state.user !== 'all' && state.chartGroup === 'account');
+  const showAll = state.user === 'all' || isAcctChart || state.chartGroup === 'device';
   const visibleSet = state.chartVisibleSet;
   const entries = Object.entries(row.values).filter(([label, value]) => visibleSet.has(label) && (showAll || value > 0)).sort((a, b) => b[1] - a[1]);
   let visibleTotal = 0;
   for (const [label, value] of Object.entries(row.values)) if (visibleSet.has(label)) visibleTotal += value;
   const cycleRow = tooltipCycleRowHtml(state.usageActiveBands, row.date);
-  tooltip.innerHTML = `<strong>${dateLabel(row.date)}</strong>${cycleRow}<div class="chart-tooltip-total"><span>${t('Total')}</span><b>${format(visibleTotal)}</b></div><dl>${entries.map(([label, value]) => `<div><dt><i class="color-dot" style="background:${chartColor(label)}"></i><span>${esc(chartLabel(label))}</span></dt><dd>${format(value)}</dd></div>`).join('')}</dl>`;
-  const tipWidth = Math.min(288, Math.max(0, rect.containerWidth - 16));
+  tooltip.innerHTML = `<strong>${dateLabel(row.date)}</strong>${cycleRow}<div class="chart-tooltip-total"><span>${t('Total')}</span><b>${format(visibleTotal)}</b></div><dl>${entries.map(([label, value]) => {
+    const planTag = isAcctChart ? accountPlanTag(label) : '';
+    const planHtml = planTag ? `<span class="share-plan-tag chart-tooltip-plan ${planTierClass(planTag)}">${esc(planTag)}</span>` : '';
+    return `<div><dt><i class="color-dot" style="background:${chartColor(label)}"></i><span class="chart-tooltip-name">${esc(chartLabel(label))}</span>${planHtml}</dt><dd>${format(value)}</dd></div>`;
+  }).join('')}</dl>`;
+  const tipWidth = Math.min(320, Math.max(0, rect.containerWidth - 16));
   const preferRight = position + 16;
   const preferLeft = position - tipWidth - 16;
   const leftPos = preferRight + tipWidth <= width + 12 ? preferRight : Math.max(8, preferLeft);
@@ -2324,31 +2480,124 @@ function availableShareMonths() {
         }
       }
     }
+    const uAcctDaily = state.data?.history?.[user.id]?.accounts?.daily;
+    if (uAcctDaily && typeof uAcctDaily === 'object') {
+      for (const rows of Object.values(uAcctDaily)) {
+        for (const row of rows || []) {
+          const m = typeof row?.date === 'string' ? row.date.slice(0, 7) : '';
+          if (/^\d{4}-\d{2}$/.test(m) && (row.tokens || 0) > 0) months.add(m);
+        }
+      }
+    }
   }
   return [...months].sort().reverse();
 }
 
-function shareScopeOptions() {
+function activeAccountIdsForMonth(month) {
+  const active = new Set();
+  if (!month) return active;
+  const monthPrefix = month + '-';
+  for (const user of state.data?.users || []) {
+    for (const dev of user.devices || []) {
+      for (const [acctId, rows] of Object.entries(dev.accountHistory || {})) {
+        if (acctId === 'unattributed') continue;
+        if ((rows || []).some((r) => r.month === month && (r.tokens || 0) > 0)) {
+          active.add(acctId);
+        }
+      }
+    }
+    const uAcctDaily = state.data?.history?.[user.id]?.accounts?.daily;
+    if (uAcctDaily && typeof uAcctDaily === 'object') {
+      for (const [acctId, rows] of Object.entries(uAcctDaily)) {
+        if (acctId === 'unattributed' || active.has(acctId)) continue;
+        if ((rows || []).some((r) => typeof r?.date === 'string' && r.date.startsWith(monthPrefix) && (r.tokens || 0) > 0)) {
+          active.add(acctId);
+        }
+      }
+    }
+  }
+  return active;
+}
+
+function latestActiveMonthForAccount(accountId) {
+  if (!accountId || accountId === 'unattributed') return '';
+  let latest = '';
+  for (const user of state.data?.users || []) {
+    for (const dev of user.devices || []) {
+      for (const row of dev.accountHistory?.[accountId] || []) {
+        if (/^\d{4}-\d{2}$/.test(row?.month) && (row.tokens || 0) > 0 && row.month > latest) {
+          latest = row.month;
+        }
+      }
+    }
+    for (const row of state.data?.history?.[user.id]?.accounts?.daily?.[accountId] || []) {
+      const m = typeof row?.date === 'string' ? row.date.slice(0, 7) : '';
+      if (/^\d{4}-\d{2}$/.test(m) && (row.tokens || 0) > 0 && m > latest) {
+        latest = m;
+      }
+    }
+  }
+  return latest;
+}
+
+function shareScopeOptions(month) {
   const groups = state.data?.groups || [];
-  const accounts = state.data?.accounts || [];
+  const allAccounts = (state.data?.accounts || []).filter((a) => a && a.id && a.id !== 'unattributed');
+  const activeIds = month ? activeAccountIdsForMonth(month) : null;
+  const accounts = activeIds ? allAccounts.filter((a) => activeIds.has(a.id)) : allAccounts;
   const validValues = new Set(['all', 'custom']);
   for (const g of groups) validValues.add('group:' + g.id);
   for (const a of accounts) validValues.add('account:' + a.id);
   return { groups, accounts, validValues };
 }
 
-function resolveDefaultShareScope() {
-  const { groups, accounts, validValues } = shareScopeOptions();
+function resolveDefaultShareScope(month, { firstInit = false } = {}) {
+  const { groups, accounts, validValues } = shareScopeOptions(month);
   if (state.shareScope && validValues.has(state.shareScope)) return state.shareScope;
-  if (groups.length > 0) return 'group:' + groups[0].id;
-  // Prefer a shared AGY account used by more than 1 user if present
+  if (firstInit && hasQueryShareScope && state.shareScope === rawQueryShareScope && state.shareScope.startsWith('account:')) {
+    const reqAcctId = state.shareScope.slice(8);
+    if (reqAcctId && reqAcctId !== 'unattributed' && (state.data?.accounts || []).some((a) => a?.id === reqAcctId)) {
+      return state.shareScope;
+    }
+  }
+  const wasInactiveAccount = Boolean(state.shareScope && state.shareScope.startsWith('account:'));
+  if (!wasInactiveAccount && groups.length > 0) return 'group:' + groups[0].id;
+  // Prefer a shared account used by more than 1 user in the selected month (or all-time if month not given)
   const acctUsers = new Map();
+  const monthPrefix = month ? month + '-' : '';
+  const markAcctUser = (acctId, userId) => {
+    if (!acctId || acctId === 'unattributed') return;
+    let users = acctUsers.get(acctId);
+    if (!users) {
+      users = new Set();
+      acctUsers.set(acctId, users);
+    }
+    users.add(userId);
+  };
   for (const user of state.data?.users || []) {
     for (const dev of user.devices || []) {
-      for (const acctId of Object.keys(dev.accountHistory || {})) {
+      for (const [acctId, rows] of Object.entries(dev.accountHistory || {})) {
         if (acctId === 'unattributed') continue;
-        if (!acctUsers.has(acctId)) acctUsers.set(acctId, new Set());
-        acctUsers.get(acctId).add(user.id);
+        if (month) {
+          if ((rows || []).some((r) => r.month === month && (r.tokens || 0) > 0)) {
+            markAcctUser(acctId, user.id);
+          }
+        } else if ((rows || []).some((r) => (r.tokens || 0) > 0)) {
+          markAcctUser(acctId, user.id);
+        }
+      }
+    }
+    const uAcctDaily = state.data?.history?.[user.id]?.accounts?.daily;
+    if (uAcctDaily && typeof uAcctDaily === 'object') {
+      for (const [acctId, rows] of Object.entries(uAcctDaily)) {
+        if (acctId === 'unattributed' || acctUsers.get(acctId)?.has(user.id)) continue;
+        if (month) {
+          if ((rows || []).some((r) => typeof r?.date === 'string' && r.date.startsWith(monthPrefix) && (r.tokens || 0) > 0)) {
+            markAcctUser(acctId, user.id);
+          }
+        } else if ((rows || []).some((r) => (r.tokens || 0) > 0)) {
+          markAcctUser(acctId, user.id);
+        }
       }
     }
   }
@@ -2384,6 +2633,8 @@ function computeMonthlyShareReport(scope, month, clientFilter) {
   let mode = 'users';
   let scopeLabel = t('All members');
   let badge = '';
+  let accountProviderVal = '';
+  let planTag = '';
   let accountIds = [];
   let userIds = null;
   let clients = clientFilterList(clientFilter);
@@ -2395,7 +2646,14 @@ function computeMonthlyShareReport(scope, month, clientFilter) {
       if (group.mode === 'accounts') {
         mode = 'accounts';
         accountIds = group.accounts || [];
-        badge = t('Shared AGY');
+        const provSet = new Set(accountIds.map((id) => accountProvider(id)));
+        accountProviderVal = provSet.size === 1 ? [...provSet][0] : 'mixed';
+        planTag = accountIds.length === 1 ? accountPlanTag(accountIds[0]) : '';
+        badge = accountProviderVal === 'codex'
+          ? t('Shared Codex')
+          : accountProviderVal === 'antigravity'
+            ? t('Shared AGY')
+            : t('Shared accounts');
       } else {
         mode = 'users';
         userIds = group.users || [];
@@ -2404,10 +2662,13 @@ function computeMonthlyShareReport(scope, month, clientFilter) {
     }
   } else if (scope.startsWith('account:')) {
     const acctId = scope.slice(8);
+    const acct = accountById.get(acctId);
     mode = 'accounts';
     accountIds = [acctId];
-    scopeLabel = accountById.get(acctId)?.alias || acctId;
-    badge = t('AGY account');
+    scopeLabel = acct?.alias || quotaAccountById.get(acctId)?.alias || acctId;
+    accountProviderVal = accountProvider(acct || acctId);
+    planTag = accountPlanTag(acct || acctId);
+    badge = t(accountProviderVal === 'codex' ? 'Codex account' : 'AGY account');
   } else if (scope === 'custom') {
     mode = 'users';
     userIds = [...state.shareSelectedUsers];
@@ -2519,15 +2780,20 @@ function computeMonthlyShareReport(scope, month, clientFilter) {
               dOut += stats?.outputTokens || 0;
               dUncl += stats?.unclassifiedTokens ?? 0;
             }
-            if (matchedClientKeys.length === 1 && matchedClientKeys[0] === 'antigravity' && dev.accountHistory) {
-              for (const rows of Object.values(dev.accountHistory)) {
+            let populatedModelsFromAcct = false;
+            if (matchedClientKeys.length === 1 && (matchedClientKeys[0] === 'antigravity' || matchedClientKeys[0] === 'codex') && dev.accountHistory) {
+              const wantProv = matchedClientKeys[0];
+              for (const [acctId, rows] of Object.entries(dev.accountHistory)) {
+                if (accountProvider(acctId) !== wantProv) continue;
                 const aRow = (rows || []).find((r) => r.month === month);
                 if (!aRow) continue;
                 for (const [m, stats] of Object.entries(aRow.perModel || {})) {
                   entry.models[m] = (entry.models[m] || 0) + (stats?.tokens || 0);
+                  populatedModelsFromAcct = true;
                 }
               }
-            } else if (dTokens > 0 && row.tokens > 0 && dTokens >= row.tokens * 0.99) {
+            }
+            if (!populatedModelsFromAcct && dTokens > 0 && row.tokens > 0 && dTokens >= row.tokens * 0.99) {
               for (const [m, stats] of Object.entries(row.perModel || {})) {
                 entry.models[m] = (entry.models[m] || 0) + (stats?.tokens || 0);
               }
@@ -2594,7 +2860,7 @@ function computeMonthlyShareReport(scope, month, clientFilter) {
   const dailyAvgCost = elapsedDays > 0 ? totalCostUsd / elapsedDays : 0;
 
   return {
-    mode, scopeLabel, badge, month, clientFilter,
+    mode, scopeLabel, badge, provider: accountProviderVal, planTag, month, clientFilter,
     totalTokens, totalCostUsd, memberCount: members.length, deviceCount, members,
     dailyRows, elapsedDays, activeDays, dailyAvgTokens, dailyAvgCost, peakTokenDay, peakCostDay
   };
@@ -2628,22 +2894,62 @@ function syncShareSegmentedIndicators(immediate = false) {
 function renderShareScopePills(groups, accounts) {
   const pillsEl = $('share-scope-pills');
   if (!pillsEl) return;
-  const pills = [];
+  const agyAccounts = [];
+  const codexAccounts = [];
+  for (const a of accounts) {
+    if (accountProvider(a) === 'codex') codexAccounts.push(a);
+    else agyAccounts.push(a);
+  }
+  const renderAccountPill = (a) => {
+    const val = 'account:' + a.id;
+    const active = state.shareScope === val;
+    const planTag = accountPlanTag(a);
+    const planHtml = planTag
+      ? `<span class="share-plan-tag ${planTierClass(planTag)}">${esc(planTag)}</span>`
+      : '';
+    const provTag = quotaProviderBadge(accountProvider(a));
+    const titleText = [a.alias, provTag, planTag].filter(Boolean).join(' · ');
+    return `<button type="button" class="share-scope-pill${active ? ' active' : ''}" data-share-scope="${esc(val)}" aria-pressed="${active}" title="${esc(titleText)}"><span class="share-scope-pill-name">${esc(a.alias)}</span>${planHtml}</button>`;
+  };
+
+  const rows = [];
+  if (agyAccounts.length > 0) {
+    rows.push(`<div class="share-scope-group" data-scope-group="antigravity">`
+      + `<span class="share-scope-group-label"><span class="share-scope-group-name">AGY</span><span class="share-scope-group-count">${agyAccounts.length}</span></span>`
+      + `<div class="share-scope-group-pills">${agyAccounts.map(renderAccountPill).join('')}</div>`
+      + `</div>`);
+  }
+  if (codexAccounts.length > 0) {
+    rows.push(`<div class="share-scope-group" data-scope-group="codex">`
+      + `<span class="share-scope-group-label"><span class="share-scope-group-name">Codex</span><span class="share-scope-group-count">${codexAccounts.length}</span></span>`
+      + `<div class="share-scope-group-pills">${codexAccounts.map(renderAccountPill).join('')}</div>`
+      + `</div>`);
+  }
+
+  const otherPills = [];
   for (const g of groups) {
     const val = 'group:' + g.id;
     const active = state.shareScope === val;
-    pills.push(`<button type="button" class="share-scope-pill${active ? ' active' : ''}" data-share-scope="${esc(val)}" aria-pressed="${active}"><span class="share-scope-tag">${esc(t('Group'))}</span><span>${esc(g.name)}</span></button>`);
-  }
-  for (const a of accounts) {
-    const val = 'account:' + a.id;
-    const active = state.shareScope === val;
-    pills.push(`<button type="button" class="share-scope-pill${active ? ' active' : ''}" data-share-scope="${esc(val)}" aria-pressed="${active}"><span class="share-scope-tag">AGY</span><span>${esc(a.alias)}</span></button>`);
+    otherPills.push(`<button type="button" class="share-scope-pill${active ? ' active' : ''}" data-share-scope="${esc(val)}" aria-pressed="${active}"><span class="share-scope-tag">${esc(t('Group'))}</span><span class="share-scope-pill-name">${esc(g.name)}</span></button>`);
   }
   const customActive = state.shareScope === 'custom';
-  pills.push(`<button type="button" class="share-scope-pill${customActive ? ' active' : ''}" data-share-scope="custom" aria-pressed="${customActive}"><span>${esc(t('Custom selection'))}</span></button>`);
+  otherPills.push(`<button type="button" class="share-scope-pill${customActive ? ' active' : ''}" data-share-scope="custom" aria-pressed="${customActive}"><span class="share-scope-pill-name">${esc(t('Custom selection'))}</span></button>`);
   const allActive = state.shareScope === 'all';
-  pills.push(`<button type="button" class="share-scope-pill${allActive ? ' active' : ''}" data-share-scope="all" aria-pressed="${allActive}"><span>${esc(t('All members'))}</span></button>`);
-  pillsEl.innerHTML = pills.join('');
+  otherPills.push(`<button type="button" class="share-scope-pill${allActive ? ' active' : ''}" data-share-scope="all" aria-pressed="${allActive}"><span class="share-scope-pill-name">${esc(t('All members'))}</span></button>`);
+
+  const hasAccountRows = agyAccounts.length > 0 || codexAccounts.length > 0;
+  if (hasAccountRows) {
+    rows.push(`<div class="share-scope-group" data-scope-group="other">`
+      + `<span class="share-scope-group-label"><span class="share-scope-group-name">${esc(t('Other'))}</span></span>`
+      + `<div class="share-scope-group-pills">${otherPills.join('')}</div>`
+      + `</div>`);
+  } else {
+    rows.push(`<div class="share-scope-group is-flat" data-scope-group="other">`
+      + `<div class="share-scope-group-pills">${otherPills.join('')}</div>`
+      + `</div>`);
+  }
+
+  pillsEl.innerHTML = rows.join('');
 }
 
 function renderShareKpisAndBar(report) {
@@ -3052,29 +3358,42 @@ function renderMonthlyShare() {
       for (const u of state.data.users || []) state.shareSelectedUsers.add(u.id);
     }
   }
-  const { groups, accounts } = shareScopeOptions();
-  state.shareScope = resolveDefaultShareScope();
-  if (firstInit && !hasQueryClients && !hasSavedShareClient) syncClientForGroup(state.shareScope);
-
-  let scopeHtml = '';
-  if (groups.length > 0) {
-    scopeHtml += `<optgroup label="${esc(t('Family / preset groups'))}">${groups.map((g) => `<option value="group:${esc(g.id)}">${esc(g.name)}</option>`).join('')}</optgroup>`;
-  }
-  if (accounts.length > 0) {
-    scopeHtml += `<optgroup label="${esc(t('AGY accounts (masked)'))}">${accounts.map((a) => `<option value="account:${esc(a.id)}">${esc(a.alias)}</option>`).join('')}</optgroup>`;
-  }
-  scopeHtml += `<option value="custom">${esc(t('Custom selection'))}</option>`;
-  scopeHtml += `<option value="all">${esc(t('All members'))}</option>`;
-  $('share-scope').innerHTML = scopeHtml;
-  $('share-scope').value = state.shareScope;
-  syncCustomSelect($('share-scope'));
-  renderShareScopePills(groups, accounts);
-
   const months = availableShareMonths();
   if (!state.shareMonth || !months.includes(state.shareMonth)) state.shareMonth = months[0];
   $('share-month').innerHTML = months.map((m) => `<option value="${esc(m)}">${esc(m)}</option>`).join('');
   $('share-month').value = state.shareMonth;
   syncCustomSelect($('share-month'));
+
+  const { groups, accounts } = shareScopeOptions(state.shareMonth);
+  state.shareScope = resolveDefaultShareScope(state.shareMonth, { firstInit });
+  if (firstInit && !hasQueryClients && !hasSavedShareClient) syncClientForGroup(state.shareScope);
+
+  const agyAccounts = [];
+  const codexAccounts = [];
+  for (const a of accounts) {
+    if (accountProvider(a) === 'codex') codexAccounts.push(a);
+    else agyAccounts.push(a);
+  }
+  const formatAccountOpt = (a) => {
+    const planTag = accountPlanTag(a);
+    const label = planTag ? `${a.alias} · ${planTag}` : a.alias;
+    return `<option value="account:${esc(a.id)}">${esc(label)}</option>`;
+  };
+  let scopeHtml = '';
+  if (groups.length > 0) {
+    scopeHtml += `<optgroup label="${esc(t('Family / preset groups'))}">${groups.map((g) => `<option value="group:${esc(g.id)}">${esc(g.name)}</option>`).join('')}</optgroup>`;
+  }
+  if (agyAccounts.length > 0) {
+    scopeHtml += `<optgroup label="${esc(t('Antigravity accounts'))}">${agyAccounts.map(formatAccountOpt).join('')}</optgroup>`;
+  }
+  if (codexAccounts.length > 0) {
+    scopeHtml += `<optgroup label="${esc(t('Codex accounts'))}">${codexAccounts.map(formatAccountOpt).join('')}</optgroup>`;
+  }
+  scopeHtml += `<optgroup label="${esc(t('Other scopes'))}"><option value="custom">${esc(t('Custom selection'))}</option><option value="all">${esc(t('All members'))}</option></optgroup>`;
+  $('share-scope').innerHTML = scopeHtml;
+  $('share-scope').value = state.shareScope;
+  syncCustomSelect($('share-scope'));
+  renderShareScopePills(groups, accounts);
 
   const allClients = Object.keys(state.data?.periods?.allTime?.clients || {}).sort();
   const clientOpts = [
@@ -3096,6 +3415,7 @@ function renderMonthlyShare() {
 
   $('share-badge').hidden = !report.badge;
   if (report.badge) $('share-badge').textContent = report.badge;
+  setPlanBadgeEl($('share-plan-badge'), report.planTag);
   $('share-client-wrap').hidden = report.mode === 'accounts';
 
   const isCustom = state.shareScope === 'custom';
@@ -3210,9 +3530,7 @@ function formatCompactQuotaAlias(alias) {
 }
 
 function formatCompactQuotaPlan(plan) {
-  const raw = String(plan || '').trim();
-  if (!raw) return '';
-  return raw.replace(/^Google\s+AI\s+/i, '');
+  return normalizePlanTag(plan);
 }
 
 function quotaProviderBadge(provider) {
@@ -3221,9 +3539,9 @@ function quotaProviderBadge(provider) {
   return LABELS[provider] || provider || '';
 }
 
-function isProfileQuotaEntryActive({ accountId, meta }) {
-  const isAgyShare = meta.provider === 'antigravity' && accountById.has(accountId);
-  return !isAgyShare && state.tab === 'usage' && state.chartQuotaOverlay === accountId;
+function isProfileQuotaEntryActive({ accountId }) {
+  const isShareAccount = accountById.has(accountId);
+  return !isShareAccount && state.tab === 'usage' && state.chartQuotaOverlay === accountId;
 }
 
 function paletteSwatchColor(name) {
@@ -3534,12 +3852,14 @@ function buildQuotaMoreMenuHtml(overflowEntries) {
   const rows = overflowEntries.map(({ accountId, meta, badges }) => {
     const primary = badges.find((b) => b.kind === '7d') || badges[0];
     const secondary = badges.find((b) => b.kind !== primary.kind) || null;
-    const isAgyShare = meta.provider === 'antigravity' && accountById.has(accountId);
+    const isShareAccount = accountById.has(accountId);
     const isActive = isProfileQuotaEntryActive({ accountId, meta });
-    const tip = buildCompactQuotaChipTooltip(meta, badges, isAgyShare);
+    const tip = buildCompactQuotaChipTooltip(meta, badges, isShareAccount);
     const provTag = quotaProviderBadge(meta.provider);
-    const planTag = formatCompactQuotaPlan(meta.plan || primary.plan || '');
-    const tagText = [provTag, planTag].filter(Boolean).join(' · ');
+    const planTag = formatCompactQuotaPlan(meta.plan || primary.plan || accountPlanTag(accountId));
+    const planHtml = planTag
+      ? `<span class="share-plan-tag quota-more-plan-tag ${planTierClass(planTag)}">${esc(planTag)}</span>`
+      : '';
     const secondaryHtml = secondary
       ? `<span class="quota-more-item-sep">·</span><span class="quota-more-item-secondary">${esc(secondary.valPart)} · ${esc(secondary.countdownStr)}</span>`
       : '';
@@ -3553,7 +3873,8 @@ function buildQuotaMoreMenuHtml(overflowEntries) {
       + `<span class="quota-more-item-name">${esc(meta.alias)}</span>`
       + `</span>`
       + `<span class="quota-more-item-sub">`
-      + `<span class="quota-more-item-tag">${esc(tagText)}</span>`
+      + `<span class="quota-more-item-tag">${esc(provTag)}</span>`
+      + planHtml
       + secondaryHtml
       + `</span>`
       + `</span>`
@@ -3597,9 +3918,15 @@ function openQuotaMoreMenu(focusTarget = 'none') {
   }
 }
 
-function activateProfileQuotaAccount(accountId, provider) {
-  const isAgyShare = provider === 'antigravity' && accountById.has(accountId);
-  if (isAgyShare) {
+function activateProfileQuotaAccount(accountId) {
+  const isShareAccount = accountById.has(accountId);
+  if (isShareAccount) {
+    const months = availableShareMonths();
+    const targetMonth = (state.shareMonth && months.includes(state.shareMonth)) ? state.shareMonth : months[0];
+    if (!activeAccountIdsForMonth(targetMonth).has(accountId)) {
+      const latestMonth = latestActiveMonthForAccount(accountId);
+      if (latestMonth) state.shareMonth = latestMonth;
+    }
     state.user = 'all';
     state.device = 'all';
     state.tab = 'share';
@@ -3796,7 +4123,9 @@ function syncUsageQuotaOverlayControl() {
     }
     const opts = [`<option value="auto">${esc(t('Auto'))}</option>`];
     for (const acct of avail) {
-      const provTag = (aliasCounts.get(acct.alias) || 0) > 1 ? quotaProviderBadge(acct.provider) : '';
+      const provTag = ((aliasCounts.get(acct.alias) || 0) > 1 || duplicateAccountAliases.has(acct.alias))
+        ? quotaProviderBadge(acct.provider)
+        : '';
       let label;
       if (/\(7d\)\s*$/i.test(acct.alias)) {
         label = provTag ? acct.alias.replace(/\s*\(7d\)\s*$/i, ` · ${provTag} (7d)`) : acct.alias;
@@ -3843,9 +4172,9 @@ function resolveUsageQuotaSeries(visibleOrder = []) {
     if (explicit) return explicit;
   }
   if (isOverviewAccountMode() || (state.user !== 'all' && state.chartGroup === 'account')) {
-    const visibleAgy = (visibleOrder || []).filter((id) => id && id !== 'unattributed');
-    if (visibleAgy.length === 1) return pick7dSeriesForAccount(visibleAgy[0], all7d);
-    for (const acctId of visibleAgy) {
+    const visibleAccts = (visibleOrder || []).filter((id) => id && id !== 'unattributed');
+    if (visibleAccts.length === 1) return pick7dSeriesForAccount(visibleAccts[0], all7d);
+    for (const acctId of visibleAccts) {
       const matched = pick7dSeriesForAccount(acctId, all7d);
       if (matched) return matched;
     }
@@ -4382,10 +4711,10 @@ function getProfileLiveQuotaEntries(userId = state.user, nowSec = Math.floor(Dat
   return entries;
 }
 
-function buildCompactQuotaChipTooltip(meta, badges, isAgyShare) {
+function buildCompactQuotaChipTooltip(meta, badges, isShareAccount) {
   const lines = [];
   const provTag = quotaProviderBadge(meta.provider);
-  const plan = meta.plan || badges.find((b) => b.plan)?.plan || '';
+  const plan = normalizePlanTag(meta.plan || badges.find((b) => b.plan)?.plan || accountPlanTag(meta.id));
   lines.push([meta.alias, provTag, plan].filter(Boolean).join(' · '));
   for (const b of badges) {
     const dt = formatQuotaIsoDateTime(b.resetSec);
@@ -4395,7 +4724,7 @@ function buildCompactQuotaChipTooltip(meta, badges, isAgyShare) {
       lines.push(`${b.kind} ${t('Used')} ${b.pct.toFixed(1)}% / ${b.remPct.toFixed(1)}% ${t('Remaining').toLowerCase()} · resets in ${b.countdownStr} (${dt})`);
     }
   }
-  lines.push(t(isAgyShare ? 'Click to view Monthly Share' : 'Click to overlay 7d reset cycles on Usage chart'));
+  lines.push(t(isShareAccount ? 'Click to view Monthly Share' : 'Click to overlay 7d reset cycles on Usage chart'));
   return lines.join('\n');
 }
 
@@ -4458,10 +4787,12 @@ function renderProfileQuotaRow(nowSec = Math.floor(Date.now() / 1000)) {
       const inlineHtml = inlineEntries.map(({ accountId, meta, badges }) => {
         const primary = badges.find((b) => b.kind === '7d') || badges[0];
         const shortAlias = formatCompactQuotaAlias(meta.alias);
-        const provTag = (inlineAliasProviders.get(shortAlias)?.size || 0) > 1 ? quotaProviderBadge(meta.provider) : '';
-        const isAgyShare = meta.provider === 'antigravity' && accountById.has(accountId);
+        const provTag = (duplicateAccountAliases.has(meta.alias) || (inlineAliasProviders.get(shortAlias)?.size || 0) > 1)
+          ? quotaProviderBadge(meta.provider)
+          : '';
+        const isShareAccount = accountById.has(accountId);
         const isActive = isProfileQuotaEntryActive({ accountId, meta });
-        const tip = buildCompactQuotaChipTooltip(meta, badges, isAgyShare);
+        const tip = buildCompactQuotaChipTooltip(meta, badges, isShareAccount);
         const acctHtml = provTag
           ? `${esc(shortAlias)}<span class="quota-live-pill-provider-sep" aria-hidden="true"> · </span><span class="quota-live-pill-provider">${esc(provTag)}</span>:`
           : `${esc(shortAlias)}:`;
@@ -4572,12 +4903,7 @@ function renderQuotaCyclesStrip({ containerEl, kind, series, bands, selectedKey,
     return;
   }
   const formatCycleStripAlias = (meta) => {
-    const provs = new Set(
-      (state.data?.quotaWindows?.accounts || [])
-        .filter((a) => a && a.alias === meta.alias)
-        .map((a) => a.provider || '')
-    );
-    const provTag = provs.size > 1 ? quotaProviderBadge(meta.provider) : '';
+    const provTag = duplicateAccountAliases.has(meta.alias) ? quotaProviderBadge(meta.provider) : '';
     return provTag ? `${meta.alias} · ${provTag}` : meta.alias;
   };
   if (!hasBands) {
@@ -4719,8 +5045,8 @@ function quotaAccountMeta(accountId, fallbackSeries = null) {
   return {
     id: accountId,
     alias: qMeta?.alias || aMeta?.alias || accountId,
-    provider: qMeta?.provider || fallbackSeries?.pr || (String(accountId).startsWith('codex_') ? 'codex' : 'antigravity'),
-    plan: qMeta?.plan || fallbackSeries?.plan || ''
+    provider: qMeta?.provider || aMeta?.provider || fallbackSeries?.pr || (String(accountId).startsWith('codex_') ? 'codex' : 'antigravity'),
+    plan: qMeta?.plan || aMeta?.plan || fallbackSeries?.plan || ''
   };
 }
 
@@ -4930,7 +5256,7 @@ function validateStateForData() {
     state.overviewChartGroup = 'user';
     contextChanged = true;
   }
-  if (state.user !== 'all' && state.chartGroup === 'account' && !userHasAgyAccounts(state.user)) {
+  if (state.user !== 'all' && state.chartGroup === 'account' && !userHasAccounts(state.user)) {
     state.chartGroup = 'model';
     contextChanged = true;
   }
@@ -5292,7 +5618,7 @@ document.addEventListener('click', (event) => {
     state.device = 'all';
     state.provider = 'all';
     state.showAllLegend = false;
-    if (state.user !== 'all' && state.chartGroup === 'account' && !userHasAgyAccounts(state.user)) state.chartGroup = 'model';
+    if (state.user !== 'all' && state.chartGroup === 'account' && !userHasAccounts(state.user)) state.chartGroup = 'model';
     if (state.user === 'all' && state.overviewChartGroup === 'account' && !anyUserHasAccounts()) state.overviewChartGroup = 'user';
     restoreHiddenSeriesForContext();
     state.day = heatDays().end;
@@ -5475,6 +5801,7 @@ $('chart-group').addEventListener('change', (event) => {
 });
 $('chart-provider').addEventListener('change', (event) => {
   state.provider = event.target.value;
+  state.usageSelectedCycleKey = '';
   restoreHiddenSeriesForContext();
   savePrefs();
   renderChart();
@@ -5734,7 +6061,12 @@ $('share-scope').addEventListener('change', (event) => {
   savePrefs();
   renderMonthlyShare();
 });
-$('share-month').addEventListener('change', (event) => { state.shareMonth = event.target.value; state.shareSelectedCycleKey = ''; savePrefs(); renderMonthlyShare(); });
+$('share-month').addEventListener('change', (event) => {
+  state.shareMonth = event.target.value;
+  state.shareSelectedCycleKey = '';
+  renderMonthlyShare();
+  savePrefs();
+});
 $('share-client').addEventListener('change', (event) => { state.shareClient = event.target.value; state.shareSelectedCycleKey = ''; savePrefs(); renderMonthlyShare(); });
 $('share-show-cycles').addEventListener('change', (event) => {
   state.shareShowCycles = event.target.checked;
@@ -5746,13 +6078,30 @@ let shareCopyTimer = 0;
 $('share-copy').addEventListener('click', async () => {
   if (!latestMonthlyShare) return;
   const r = latestMonthlyShare;
-  const toolNote = r.mode === 'accounts' ? 'AGY'
-    : r.clientFilter === 'all' ? t('All tools')
-      : r.clientFilter === 'agy_gemini' ? 'AGY + Gemini'
+  const isAcctMode = r.mode === 'accounts';
+  const provLabel = r.provider === 'codex'
+    ? 'Codex'
+    : r.provider === 'antigravity'
+      ? 'AGY'
+      : t('Shared accounts');
+  const acctMeta = [provLabel, r.planTag].filter(Boolean).join(' · ');
+  const toolNote = isAcctMode
+    ? acctMeta
+    : r.clientFilter === 'all'
+      ? t('All tools')
+      : r.clientFilter === 'agy_gemini'
+        ? 'AGY + Gemini'
         : (LABELS[r.clientFilter] || r.clientFilter);
-  const header = state.lang === 'zh'
-    ? `【${r.scopeLabel} · ${r.month} 月度用量占比（${toolNote}）】\n总计：${exact(r.totalTokens)} tokens（估算 ${money(r.totalCostUsd)}）`
-    : `[${r.scopeLabel} · ${r.month} Monthly Usage Share (${toolNote})]\nTotal: ${exact(r.totalTokens)} tokens (${money(r.totalCostUsd)})`;
+  const scopeTitle = isAcctMode && acctMeta
+    ? `${r.scopeLabel} (${acctMeta})`
+    : r.scopeLabel;
+  const header = isAcctMode
+    ? (state.lang === 'zh'
+      ? `【${scopeTitle} · ${r.month} 月度用量占比】\n总计：${exact(r.totalTokens)} tokens（估算 ${money(r.totalCostUsd)}）`
+      : `[${scopeTitle} · ${r.month} Monthly Usage Share]\nTotal: ${exact(r.totalTokens)} tokens (${money(r.totalCostUsd)})`)
+    : (state.lang === 'zh'
+      ? `【${r.scopeLabel} · ${r.month} 月度用量占比（${toolNote}）】\n总计：${exact(r.totalTokens)} tokens（估算 ${money(r.totalCostUsd)}）`
+      : `[${r.scopeLabel} · ${r.month} Monthly Usage Share (${toolNote})]\nTotal: ${exact(r.totalTokens)} tokens (${money(r.totalCostUsd)})`);
   const lines = r.members.map((m) => `- ${m.name}: ${compact(m.tokens)} tokens (${(m.tokenShare * 100).toFixed(1)}%) | ${money(m.costUsd)} (${r.totalCostUsd > 0 ? (m.costShare * 100).toFixed(1) + '%' : '—'})`);
   try {
     await copyTextSafe([header, ...lines].join('\n'));

@@ -22,6 +22,7 @@ const {
   QUOTA_WINDOW_KINDS,
   QUOTA_SOURCES,
   QUOTA_POOL_RE,
+  providerForAccountKey,
   cleanLabel,
   mergeMaskedEmailHint,
   publicUser,
@@ -120,6 +121,33 @@ function computeContentEtag(rawStr, generatedAt) {
 
 function isPlainObject(value) {
   return Boolean(value) && typeof value === 'object' && !Array.isArray(value);
+}
+
+const ISO_TS_RE = /^\d{4}-\d{2}-\d{2}(?:[T ]\d{2}:\d{2}(?::\d{2}(?:\.\d{1,9})?)?(?:Z|[+-]\d{2}:?\d{2})?)?$/i;
+const PLAN_TS_FUTURE_SKEW_MS = 5 * 60 * 1000;
+
+function parseOptionalIsoTs(raw, clampNowMs = null) {
+  if (typeof raw !== 'string') return '';
+  const trimmed = raw.trim();
+  if (!trimmed || trimmed.length > 64 || !ISO_TS_RE.test(trimmed)) return '';
+  const ms = Date.parse(trimmed);
+  if (!Number.isFinite(ms) || ms <= 0) return '';
+  if (typeof clampNowMs === 'number' && Number.isFinite(clampNowMs) && ms > clampNowMs + PLAN_TS_FUTURE_SKEW_MS) {
+    return new Date(clampNowMs).toISOString();
+  }
+  return trimmed;
+}
+
+function compareIsoTs(a, b) {
+  if (a === b) return 0;
+  if (!a) return -1;
+  if (!b) return 1;
+  const am = Date.parse(a);
+  const bm = Date.parse(b);
+  if (Number.isFinite(am) && Number.isFinite(bm)) {
+    return am < bm ? -1 : am > bm ? 1 : 0;
+  }
+  return a < b ? -1 : a > b ? 1 : 0;
 }
 
 function computeCanonicalClientVersion(fileHashes) {
@@ -569,9 +597,15 @@ async function createApp(options = {}) {
     const bulk = archive.readAllSnapshotData();
     const quotaRows = archive.readQuotaWindows(now);
     const accounts = buildPublicAccounts(bulk.accountKeys, groupsConfig, privateAccounts);
-    const groups = normalizeGroupsConfig(groupsConfig, users, accounts);
     const validUserIds = new Set(users.map((u) => u.id));
     const quotaWindows = buildPublicQuotaWindows(quotaRows, groupsConfig, privateAccounts, validUserIds, accounts);
+    if (quotaWindows && Array.isArray(quotaWindows.accounts)) {
+      const qwPlanById = new Map(quotaWindows.accounts.filter((a) => a.plan).map((a) => [a.id, cleanLabel(a.plan, 40)]));
+      for (const acct of accounts) {
+        if (!acct.plan && qwPlanById.has(acct.id)) acct.plan = qwPlanById.get(acct.id);
+      }
+    }
+    const groups = normalizeGroupsConfig(groupsConfig, users, accounts);
     let nextExpiryAt = Infinity;
     const trackExpiry = (ts) => {
       if (ts < nextExpiryAt) nextExpiryAt = ts;
@@ -725,60 +759,134 @@ async function createApp(options = {}) {
         changed = true;
       }
     }
+    function mergePrivateAccountMeta(acctKey, meta, { nextProvider, planMaxLen, fallbackLastSeen = '' }) {
+      const existing = privateAccounts[acctKey];
+      const prev = existing || { hint: '', firstSeen: nowIso, lastSeen: '', seenBy: {} };
+      const nextHint = mergeMaskedEmailHint(meta?.hint, prev.hint);
+      const explicitLast = parseOptionalIsoTs(meta?.lastSeen);
+      const nextLast = explicitLast || parseOptionalIsoTs(fallbackLastSeen);
+      const prevLastSeen = prev.lastSeen || '';
+      const mergedLastSeen = nextLast
+        ? (compareIsoTs(nextLast, prevLastSeen) > 0 ? nextLast : prevLastSeen)
+        : prevLastSeen;
+      const prevSeenByMap = isPlainObject(prev.seenBy) ? prev.seenBy : {};
+      const prevSeenBy = prevSeenByMap[user.id] || '';
+      const mergedSeenBy = nextLast
+        ? (compareIsoTs(nextLast, prevSeenBy) > 0 ? nextLast : prevSeenBy)
+        : prevSeenBy;
+      const prevPlan = prev.plan || '';
+      const prevPlanUpdatedAt = prev.planUpdatedAt || (prevPlan ? prevLastSeen : '');
+      const incomingPlan = cleanLabel(meta?.plan, planMaxLen);
+      const validPlanUpdatedAt = parseOptionalIsoTs(meta?.planUpdatedAt, now);
+      const incomingPlanTs = validPlanUpdatedAt || nextLast;
+      let nextPlan = prevPlan;
+      let nextPlanUpdatedAt = prev.planUpdatedAt || '';
+      if (incomingPlan) {
+        const cmp = compareIsoTs(incomingPlanTs, prevPlanUpdatedAt);
+        if (!prevPlan || cmp > 0 || (cmp === 0 && incomingPlan !== prevPlan)) {
+          nextPlan = incomingPlan;
+          nextPlanUpdatedAt = incomingPlanTs;
+        } else if (cmp === 0 && !prev.planUpdatedAt && incomingPlanTs) {
+          nextPlanUpdatedAt = incomingPlanTs;
+        }
+      }
+      const seenByChanged = Boolean(nextLast && mergedSeenBy !== prevSeenBy);
+      if (!existing
+        || nextHint !== prev.hint
+        || nextProvider !== (prev.provider || '')
+        || nextPlan !== prevPlan
+        || nextPlanUpdatedAt !== (prev.planUpdatedAt || '')
+        || mergedLastSeen !== prevLastSeen
+        || seenByChanged) {
+        const nextSeenBy = seenByChanged
+          ? { ...prevSeenByMap, [user.id]: mergedSeenBy }
+          : { ...prevSeenByMap };
+        privateAccounts[acctKey] = {
+          ...prev,
+          provider: nextProvider,
+          hint: nextHint,
+          ...(nextPlan ? { plan: nextPlan } : {}),
+          ...(nextPlanUpdatedAt ? { planUpdatedAt: nextPlanUpdatedAt } : {}),
+          firstSeen: prev.firstSeen || nowIso,
+          lastSeen: mergedLastSeen,
+          seenBy: nextSeenBy
+        };
+        metaChanged = true;
+      }
+    }
     const agyAccounts = incoming.agyAccounts || null;
     if (agyAccounts) {
       if (archive.captureAccounts(user.id, targetDeviceId, agyAccounts)) changed = true;
       for (const [rawKey, meta] of Object.entries(agyAccounts.accounts || {})) {
         const acctKey = String(rawKey || '').trim().toLowerCase();
         if (!ACCOUNT_KEY_RE.test(acctKey)) continue;
-        const prev = privateAccounts[acctKey] || { hint: '', firstSeen: nowIso, lastSeen: nowIso, seenBy: {} };
-        const nextHint = mergeMaskedEmailHint(meta?.hint, prev.hint);
-        const nextLast = (typeof meta?.lastSeen === 'string' && meta.lastSeen) || nowIso;
-        const prevSeenBy = prev.seenBy?.[user.id];
-        if (nextHint !== prev.hint || nextLast !== prev.lastSeen || prevSeenBy !== nextLast || !privateAccounts[acctKey]) {
-          privateAccounts[acctKey] = {
-            ...prev,
-            hint: nextHint,
-            firstSeen: prev.firstSeen || nowIso,
-            lastSeen: nextLast > (prev.lastSeen || '') ? nextLast : (prev.lastSeen || nextLast),
-            seenBy: { ...(prev.seenBy || {}), [user.id]: nextLast }
-          };
-          metaChanged = true;
-        }
+        mergePrivateAccountMeta(acctKey, meta, {
+          nextProvider: providerForAccountKey(acctKey),
+          planMaxLen: 40
+        });
       }
     }
     const quotaWindows = incoming.quotaWindows || null;
     if (quotaWindows) {
       const captureRes = archive.captureQuotaWindows(user.id, targetDeviceId, quotaWindows, now);
       if (captureRes.changed) changed = true;
+      const qwWindowMetaByAcct = new Map();
+      const nowSec = Math.floor(now / 1000);
+      for (const win of (Array.isArray(quotaWindows.windows) ? quotaWindows.windows : [])) {
+        const k = String(win?.accountKey || '').trim().toLowerCase();
+        if (!QUOTA_ACCOUNT_KEY_RE.test(k)) continue;
+        const obsSec = (typeof win.observedAtSec === 'number' && Number.isSafeInteger(win.observedAtSec) && win.observedAtSec > 0)
+          ? win.observedAtSec
+          : Math.min(nowSec, win.resetSec);
+        const winPlan = cleanLabel(win.plan, 48);
+        let entry = qwWindowMetaByAcct.get(k);
+        if (!entry) {
+          entry = {
+            provider: QUOTA_PROVIDERS.has(win.provider) ? win.provider : providerForAccountKey(k),
+            maxObsSec: obsSec,
+            plan: winPlan,
+            planObsSec: winPlan ? obsSec : 0
+          };
+          qwWindowMetaByAcct.set(k, entry);
+        } else {
+          if (obsSec > entry.maxObsSec) entry.maxObsSec = obsSec;
+          if (winPlan && (!entry.plan || obsSec >= entry.planObsSec)) {
+            entry.plan = winPlan;
+            entry.planObsSec = obsSec;
+          }
+        }
+      }
       for (const [rawKey, meta] of Object.entries(quotaWindows.accounts || {})) {
         const acctKey = String(rawKey || '').trim().toLowerCase();
         if (!QUOTA_ACCOUNT_KEY_RE.test(acctKey)) continue;
-        const prev = privateAccounts[acctKey] || { hint: '', firstSeen: nowIso, lastSeen: nowIso, seenBy: {} };
-        const nextHint = mergeMaskedEmailHint(meta?.hint, prev.hint);
-        const nextPlan = cleanLabel(meta?.plan || '', 48) || prev.plan || '';
+        const prev = privateAccounts[acctKey];
         const nextProvider = QUOTA_PROVIDERS.has(meta?.provider)
           ? meta.provider
-          : (prev.provider || (acctKey.startsWith('codex_') ? 'codex' : 'antigravity'));
-        const nextLast = (typeof meta?.lastSeen === 'string' && meta.lastSeen) || nowIso;
-        const prevSeenBy = prev.seenBy?.[user.id];
-        if (nextHint !== prev.hint
-          || nextPlan !== (prev.plan || '')
-          || nextProvider !== (prev.provider || '')
-          || nextLast !== prev.lastSeen
-          || prevSeenBy !== nextLast
-          || !privateAccounts[acctKey]) {
-          privateAccounts[acctKey] = {
-            ...prev,
-            provider: nextProvider,
-            hint: nextHint,
-            ...(nextPlan ? { plan: nextPlan } : {}),
-            firstSeen: prev.firstSeen || nowIso,
-            lastSeen: nextLast > (prev.lastSeen || '') ? nextLast : (prev.lastSeen || nextLast),
-            seenBy: { ...(prev.seenBy || {}), [user.id]: nextLast }
-          };
-          metaChanged = true;
-        }
+          : (prev?.provider || providerForAccountKey(acctKey));
+        const winMeta = qwWindowMetaByAcct.get(acctKey);
+        const fallbackLastSeen = winMeta && winMeta.maxObsSec > 0
+          ? new Date(winMeta.maxObsSec * 1000).toISOString()
+          : '';
+        mergePrivateAccountMeta(acctKey, meta, {
+          nextProvider,
+          planMaxLen: 48,
+          fallbackLastSeen
+        });
+      }
+      for (const [acctKey, winMeta] of qwWindowMetaByAcct) {
+        if (!winMeta.plan || !(winMeta.planObsSec > 0)) continue;
+        const prev = privateAccounts[acctKey];
+        const nextProvider = prev?.provider || winMeta.provider;
+        const planIso = new Date(winMeta.planObsSec * 1000).toISOString();
+        const obsIso = winMeta.maxObsSec > 0 ? new Date(winMeta.maxObsSec * 1000).toISOString() : planIso;
+        mergePrivateAccountMeta(acctKey, {
+          plan: winMeta.plan,
+          planUpdatedAt: planIso,
+          lastSeen: obsIso
+        }, {
+          nextProvider,
+          planMaxLen: 48
+        });
       }
     }
     if (metaChanged) {
@@ -823,6 +931,9 @@ async function createApp(options = {}) {
         }
         if (meta.lastSeen !== undefined && (typeof meta.lastSeen !== 'string' || meta.lastSeen.length > 64)) {
           throw new Error('Invalid quotaWindows account lastSeen');
+        }
+        if (meta.planUpdatedAt !== undefined && (typeof meta.planUpdatedAt !== 'string' || meta.planUpdatedAt.length > 64)) {
+          throw new Error('Invalid quotaWindows account planUpdatedAt');
         }
       }
     }

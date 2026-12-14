@@ -7,9 +7,9 @@ const { staleAfterMsForSyncUpload } = require('../vendor/token-monitor/src/share
 const PERIODS = ['today', 'month', 'allTime'];
 const COUNTERS = ['totalTokens', 'costUsd', 'cacheReadTokens', 'cacheWriteTokens', 'outputTokens', 'unclassifiedTokens', 'unpricedTokens'];
 const MAPS = ['clients', 'clientCosts', 'models', 'modelCosts', 'modelCacheReads', 'modelCacheWrites', 'modelOutputs', 'modelUnclassifiedTokens'];
-const ACCOUNT_KEY_RE = /^agy_[0-9a-f]{12}$/;
+const ACCOUNT_KEY_RE = /^(?:agy|codex)_[0-9a-f]{12}$/;
 const QUOTA_ACCOUNT_KEY_RE = /^(?:agy|codex)_[0-9a-f]{12}$/;
-const STORED_ACCOUNT_KEY_RE = /^(?:agy_[0-9a-f]{12}|unattributed)$/;
+const STORED_ACCOUNT_KEY_RE = /^(?:(?:agy|codex)_[0-9a-f]{12}|unattributed)$/;
 const QUOTA_PROVIDERS = new Set(['antigravity', 'codex']);
 const QUOTA_WINDOW_KINDS = new Set(['5h', '7d']);
 const QUOTA_SOURCES = new Set(['oauth', 'rpc', 'cli', 'log429', 'codex_jsonl']);
@@ -18,6 +18,7 @@ const GROUP_ID_RE = /^[a-z0-9-]{1,40}$/;
 const CLIENT_VERSION_RE = /^[0-9a-f]{16,64}$/;
 const DATE_RE = /^\d{4}-\d{2}-\d{2}$/;
 const MONTH_RE = /^\d{4}-\d{2}$/;
+const ISO_TS_RE = /^\d{4}-\d{2}-\d{2}(?:[T ]\d{2}:\d{2}(?::\d{2}(?:\.\d{1,9})?)?(?:Z|[+-]\d{2}:?\d{2})?)?$/i;
 const MASKED_EMAIL_FULL_RE = /^[a-z0-9._%+-]{0,2}\*{3}[a-z0-9._%+-]{0,2}@[a-z0-9.-]+\.[a-z]{2,}$/;
 const MASKED_EMAIL_LEGACY_RE = /^[a-z0-9._%+-]{1,2}\*{3}[a-z0-9._%+-]{0,2}@[a-z0-9.-]*\*{3}$/;
 const EXPIRED_PERIOD_INPUT = Object.freeze({ capabilities: { tokenComponents: true } });
@@ -33,8 +34,20 @@ function roundCost(value) {
   return n === 0 ? 0 : Math.round(n * 10000) / 10000;
 }
 
+function providerForAccountKey(id) {
+  return typeof id === 'string' && id.startsWith('codex_') ? 'codex' : 'antigravity';
+}
+
 function cleanLabel(value, maxLen = 80) {
   return Array.from(String(value || '').replace(/[\x00-\x1f\x7f]/g, ' ').trim()).slice(0, maxLen).join('');
+}
+
+function parseEpochSec(value) {
+  if (typeof value !== 'string') return NaN;
+  const trimmed = value.trim();
+  if (!trimmed || trimmed.length > 64 || !ISO_TS_RE.test(trimmed)) return NaN;
+  const ms = Date.parse(trimmed);
+  return Number.isFinite(ms) && ms > 0 ? Math.floor(ms / 1000) : NaN;
 }
 
 function isFullDomainMaskedHint(value) {
@@ -546,6 +559,11 @@ function buildPublicQuotaWindows(rows, groupsConfig = {}, privateMeta = {}, vali
       .filter((a) => a && typeof a.id === 'string' && typeof a.alias === 'string' && a.alias)
       .map((a) => [a.id, a.alias])
   );
+  const existingPlanMap = new Map(
+    (Array.isArray(publicAccounts) ? publicAccounts : [])
+      .filter((a) => a && typeof a.id === 'string' && typeof a.plan === 'string' && a.plan)
+      .map((a) => [a.id, cleanLabel(a.plan, 40)])
+  );
 
   const seriesMap = new Map();
   for (const row of rows) {
@@ -581,13 +599,18 @@ function buildPublicQuotaWindows(rows, groupsConfig = {}, privateMeta = {}, vali
     const maxPts = bucket.windowKind === '5h' ? 16 : 32;
     let latestLabel = '';
     let latestPlan = '';
+    let latestPlanObs = 0;
     let latestWm = bucket.windowKind === '5h' ? 300 : 10080;
 
     const windows = retained.map((row) => {
       const lb = cleanLabel(row.poolLabel, 48);
       if (lb) latestLabel = lb;
       const pl = cleanLabel(row.plan, 48);
-      if (pl) latestPlan = pl;
+      const obs = row.lastObservedSec || 0;
+      if (pl && (!latestPlan || obs >= latestPlanObs)) {
+        latestPlan = pl;
+        latestPlanObs = obs;
+      }
       if (typeof row.windowMin === 'number' && Number.isInteger(row.windowMin) && row.windowMin > 0) {
         latestWm = row.windowMin;
       }
@@ -643,8 +666,6 @@ function buildPublicQuotaWindows(rows, groupsConfig = {}, privateMeta = {}, vali
       };
     });
 
-    const resolvedPlan = latestPlan || cleanLabel(privateMeta?.[bucket.accountKey]?.plan, 48);
-    const latestObs = windows.reduce((best, item) => Math.max(best, item.o || 0), 0);
     series.push({
       pr: bucket.provider,
       a: bucket.accountKey,
@@ -652,7 +673,7 @@ function buildPublicQuotaWindows(rows, groupsConfig = {}, privateMeta = {}, vali
       lb: latestLabel || bucket.pool,
       k: bucket.windowKind,
       wm: latestWm,
-      plan: resolvedPlan,
+      plan: latestPlan,
       w: windows
     });
 
@@ -661,12 +682,12 @@ function buildPublicQuotaWindows(rows, groupsConfig = {}, privateMeta = {}, vali
       accountInfo.set(bucket.accountKey, {
         id: bucket.accountKey,
         provider: bucket.provider,
-        plan: resolvedPlan,
-        obs: latestObs
+        plan: latestPlan,
+        obs: latestPlan ? latestPlanObs : 0
       });
-    } else if (resolvedPlan && (!prevAcct.plan || latestObs >= prevAcct.obs)) {
-      prevAcct.plan = resolvedPlan;
-      prevAcct.obs = latestObs;
+    } else if (latestPlan && (!prevAcct.plan || latestPlanObs >= prevAcct.obs)) {
+      prevAcct.plan = latestPlan;
+      prevAcct.obs = latestPlanObs;
     }
   }
 
@@ -674,7 +695,7 @@ function buildPublicQuotaWindows(rows, groupsConfig = {}, privateMeta = {}, vali
 
   const sortedAccountIds = sortAccountIdsByPriority(accountInfo.keys(), configured, privateMeta);
 
-  const usedAliases = new Set();
+  const usedAliases = new Set(existingAliasMap.values());
   for (const id of sortedAccountIds) {
     const rawAlias = typeof configured[id] === 'string' ? configured[id] : configured[id]?.alias;
     const configuredAlias = cleanLabel(rawAlias, 60);
@@ -685,6 +706,7 @@ function buildPublicQuotaWindows(rows, groupsConfig = {}, privateMeta = {}, vali
 
   let agyAutoIndex = 1;
   let codexAutoIndex = 1;
+  const resolvedPlanById = new Map();
   const accounts = sortedAccountIds.map((id) => {
     const info = accountInfo.get(id);
     const rawAlias = typeof configured[id] === 'string' ? configured[id] : configured[id]?.alias;
@@ -703,13 +725,22 @@ function buildPublicQuotaWindows(rows, groupsConfig = {}, privateMeta = {}, vali
       }
       usedAliases.add(alias);
     }
+    const privatePlan = cleanLabel(privateMeta?.[id]?.plan, 40);
+    const privatePlanSec = parseEpochSec(privateMeta?.[id]?.planUpdatedAt);
+    const plan = (privatePlan && Number.isFinite(privatePlanSec) && privatePlanSec >= (info.obs || 0))
+      ? privatePlan
+      : (info.plan || privatePlan || existingPlanMap.get(id) || '');
+    resolvedPlanById.set(id, plan);
     return {
       id,
       alias,
       provider: info.provider,
-      plan: info.plan || ''
+      plan
     };
   });
+  for (const item of series) {
+    item.plan = resolvedPlanById.get(item.a) || '';
+  }
 
   return {
     v: 1,
@@ -735,19 +766,28 @@ function buildPublicAccounts(observedKeys, groupsConfig = {}, privateMeta = {}) 
     if (known) usedAliases.add(known);
   }
 
-  let autoIndex = 1;
+  let agyAutoIndex = 1;
+  let codexAutoIndex = 1;
   return sorted.map((id) => {
+    const provider = providerForAccountKey(id);
+    const plan = cleanLabel(privateMeta?.[id]?.plan, 40);
     const rawAlias = typeof configured[id] === 'string' ? configured[id] : configured[id]?.alias;
     const configuredAlias = cleanLabel(rawAlias, 60);
     const maskedHint = sanitizeMaskedEmailHint(privateMeta?.[id]?.hint);
     let alias = configuredAlias || maskedHint || '';
     if (!alias) {
-      do {
-        alias = `AGY 账号 #${autoIndex++}`;
-      } while (usedAliases.has(alias));
+      if (provider === 'codex') {
+        do {
+          alias = `Codex 账号 #${codexAutoIndex++}`;
+        } while (usedAliases.has(alias));
+      } else {
+        do {
+          alias = `AGY 账号 #${agyAutoIndex++}`;
+        } while (usedAliases.has(alias));
+      }
       usedAliases.add(alias);
     }
-    return { id, alias };
+    return { id, alias, provider, plan };
   });
 }
 
@@ -769,8 +809,9 @@ function normalizeGroupsConfig(rawConfig, users = [], publicAccounts = []) {
         .map((a) => String(a || '').trim().toLowerCase())
         .filter((a) => ACCOUNT_KEY_RE.test(a) && (validAccountIds.size === 0 || validAccountIds.has(a) || true)))];
       if (accounts.length === 0) continue;
+      const clients = [...new Set(accounts.map(providerForAccountKey))];
       seenIds.add(id);
-      result.push({ id, name, mode: 'accounts', accounts, clients: ['antigravity'] });
+      result.push({ id, name, mode: 'accounts', accounts, clients });
     } else {
       const groupUsers = [...new Set((Array.isArray(raw.users) ? raw.users : [])
         .map((u) => String(u || '').trim().toLowerCase())
@@ -929,7 +970,8 @@ function computeShareForAccounts(snapshot, accountIds, month, scopeInfo) {
         entry.cacheWriteTokens += number(row.cacheWriteTokens);
         entry.outputTokens += number(row.outputTokens);
         entry.unclassifiedTokens += number(row.unclassifiedTokens);
-        entry.clients.antigravity = (entry.clients.antigravity || 0) + number(row.tokens);
+        const clientKey = providerForAccountKey(acctId);
+        entry.clients[clientKey] = (entry.clients[clientKey] || 0) + number(row.tokens);
         for (const [model, stats] of Object.entries(row.perModel || {})) {
           entry.models[model] = (entry.models[model] || 0) + number(stats?.tokens);
         }
@@ -993,16 +1035,24 @@ function computeShareForUsers(snapshot, userIds, clients, month, scopeInfo) {
             dUncl += number(stats?.unclassifiedTokens);
             entry.clients[c] = (entry.clients[c] || 0) + number(stats?.tokens);
           }
-          // When all matched tokens come from antigravity, use exact per-model from accountHistory if present
-          if (matchedClientKeys.length === 1 && matchedClientKeys[0] === 'antigravity' && dev.accountHistory) {
-            for (const rows of Object.values(dev.accountHistory)) {
+          // When all matched tokens come from antigravity or codex, use exact per-model from matching accountHistory rows if present
+          let usedAccountHistoryModels = false;
+          if (matchedClientKeys.length === 1 && (matchedClientKeys[0] === 'antigravity' || matchedClientKeys[0] === 'codex') && dev.accountHistory) {
+            const targetProvider = matchedClientKeys[0];
+            for (const [acctKey, rows] of Object.entries(dev.accountHistory)) {
+              const matchesProvider = targetProvider === 'codex'
+                ? acctKey.startsWith('codex_')
+                : (acctKey === 'unattributed' || acctKey.startsWith('agy_'));
+              if (!matchesProvider) continue;
               const aRow = (rows || []).find((r) => r.month === month);
-              if (!aRow) continue;
+              if (!aRow || number(aRow.tokens) <= 0) continue;
+              usedAccountHistoryModels = true;
               for (const [m, stats] of Object.entries(aRow.perModel || {})) {
                 entry.models[m] = (entry.models[m] || 0) + number(stats?.tokens);
               }
             }
-          } else if (dTokens > 0 && row.tokens > 0 && dTokens >= row.tokens * 0.99) {
+          }
+          if (!usedAccountHistoryModels && dTokens > 0 && row.tokens > 0 && dTokens >= row.tokens * 0.99) {
             for (const [m, stats] of Object.entries(row.perModel || {})) {
               entry.models[m] = (entry.models[m] || 0) + number(stats?.tokens);
             }
@@ -1022,6 +1072,26 @@ function computeShareForUsers(snapshot, userIds, clients, month, scopeInfo) {
   return { scope: scopeInfo, month, ...finalizeMembers(members, deviceCount) };
 }
 
+function accountScopeInfo(acct) {
+  const provider = acct.provider === 'codex' || acct.provider === 'antigravity'
+    ? acct.provider
+    : providerForAccountKey(acct.id);
+  return {
+    kind: 'account',
+    id: acct.id,
+    name: acct.alias,
+    mode: 'accounts',
+    accounts: [acct.id],
+    provider,
+    plan: acct.plan || '',
+    clients: [provider === 'codex' ? 'codex' : 'antigravity']
+  };
+}
+
+function accountsGroupClients(group) {
+  return [...new Set((group.accounts || []).map(providerForAccountKey))];
+}
+
 function buildMonthlyShareSnapshot(snapshot, options = {}) {
   const timeZone = snapshot.timeZone || options.timeZone || 'Asia/Shanghai';
   const now = options.now ?? Date.now();
@@ -1038,7 +1108,7 @@ function buildMonthlyShareSnapshot(snapshot, options = {}) {
     const group = groups.find((g) => g.id === options.group);
     if (!group) return null;
     const report = group.mode === 'accounts'
-      ? computeShareForAccounts(snapshot, group.accounts, month, { kind: 'group', id: group.id, name: group.name, mode: 'accounts', accounts: group.accounts, clients: ['antigravity'] })
+      ? computeShareForAccounts(snapshot, group.accounts, month, { kind: 'group', id: group.id, name: group.name, mode: 'accounts', accounts: group.accounts, clients: accountsGroupClients(group) })
       : computeShareForUsers(snapshot, group.users, clientsParam.length ? clientsParam : group.clients, month, { kind: 'group', id: group.id, name: group.name, mode: 'users', users: group.users, clients: clientsParam.length ? clientsParam : group.clients });
     return { generatedAt: new Date(now).toISOString(), timeZone, currentMonth, availableMonths, ...report };
   }
@@ -1046,7 +1116,7 @@ function buildMonthlyShareSnapshot(snapshot, options = {}) {
   if (options.account) {
     const acct = accounts.find((a) => a.id === options.account);
     if (!acct) return null;
-    const report = computeShareForAccounts(snapshot, [acct.id], month, { kind: 'account', id: acct.id, name: acct.alias, mode: 'accounts', accounts: [acct.id], clients: ['antigravity'] });
+    const report = computeShareForAccounts(snapshot, [acct.id], month, accountScopeInfo(acct));
     return { generatedAt: new Date(now).toISOString(), timeZone, currentMonth, availableMonths, ...report };
   }
 
@@ -1065,9 +1135,9 @@ function buildMonthlyShareSnapshot(snapshot, options = {}) {
     currentMonth,
     availableMonths,
     groups: groups.map((g) => g.mode === 'accounts'
-      ? computeShareForAccounts(snapshot, g.accounts, month, { kind: 'group', id: g.id, name: g.name, mode: 'accounts', accounts: g.accounts, clients: ['antigravity'] })
+      ? computeShareForAccounts(snapshot, g.accounts, month, { kind: 'group', id: g.id, name: g.name, mode: 'accounts', accounts: g.accounts, clients: accountsGroupClients(g) })
       : computeShareForUsers(snapshot, g.users, g.clients, month, { kind: 'group', id: g.id, name: g.name, mode: 'users', users: g.users, clients: g.clients })),
-    accounts: accounts.map((a) => computeShareForAccounts(snapshot, [a.id], month, { kind: 'account', id: a.id, name: a.alias, mode: 'accounts', accounts: [a.id], clients: ['antigravity'] })),
+    accounts: accounts.map((a) => computeShareForAccounts(snapshot, [a.id], month, accountScopeInfo(a))),
     allUsers: computeShareForUsers(snapshot, [], clientsParam, month, { kind: 'users', id: 'all', name: '全部成员', mode: 'users', users: (snapshot.users || []).map((u) => u.id), clients: clientsParam })
   };
 }
@@ -1083,6 +1153,7 @@ module.exports = {
   CLIENT_VERSION_RE,
   number,
   roundCost,
+  providerForAccountKey,
   cleanLabel,
   isFullDomainMaskedHint,
   sanitizeMaskedEmailHint,

@@ -1039,3 +1039,777 @@ test('AGY IDE fallback prefers freshest app_storage.json over stale state.vscdb 
   });
   assert.equal(fs.statSync(timelineFile).mtimeMs, tlMtimeBefore, 'repeat RPC snapshot with same email must not rewrite agy-auth-timeline.json');
 });
+
+test('collectCodexAccountDaily handles multi-account attribution, thread_settings_applied fallback, no-rate_limits turns, 90d backfill, knownAccounts switch preservation, weighted cost scaling, and incremental appends', (t) => {
+  const home = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'qw-codex-daily-')));
+  const stateDir = path.join(home, 'state');
+  const codexHome = path.join(home, '.codex');
+  const sessDir = path.join(codexHome, 'sessions', '2026', '12');
+  const oldSessDir = path.join(codexHome, 'sessions', '2026', '09');
+  fs.mkdirSync(sessDir, { recursive: true });
+  fs.mkdirSync(oldSessDir, { recursive: true });
+  t.after(() => {
+    qw.resetMemoryCaches(stateDir);
+    fs.rmSync(home, { recursive: true, force: true });
+  });
+
+  const uuidA = 'aaaaaaaa-1111-4111-8111-111111111111';
+  const uuidB = 'bbbbbbbb-2222-4222-8222-222222222222';
+  const emailA = 'codex.alpha@example.com';
+  const emailB = 'codex.beta@example.org';
+  const keyA = qw.codexAccountKey(uuidA);
+  const keyB = qw.codexAccountKey(uuidB);
+  const authPath = path.join(codexHome, 'auth.json');
+
+  const writeAuth = (uuid, email, planType) => {
+    fs.writeFileSync(authPath, JSON.stringify({
+      auth_mode: 'chatgpt',
+      tokens: {
+        account_id: uuid,
+        id_token: makeJwt({
+          email,
+          'https://api.openai.com/auth': { chatgpt_account_id: uuid, chatgpt_plan_type: planType }
+        })
+      }
+    }));
+  };
+  writeAuth(uuidA, emailA, 'pro');
+
+  // Seed legacy v1 cache to verify bump to CODEX_CACHE_VERSION=3 forces clean one-time backfill
+  fs.mkdirSync(stateDir, { recursive: true });
+  const cachePath = path.join(stateDir, 'quota-codex-cache.json');
+  fs.writeFileSync(cachePath, JSON.stringify({ version: 1, files: { '/stale/v1.jsonl': { mtimeMs: 1, size: 1 } } }));
+
+  const nowSec = Math.floor(Date.UTC(2026, 11, 14, 4, 0, 0) / 1000); // 2026-12-14 12:00 CST
+  const nowMs = nowSec * 1000;
+  const reset5h = nowSec + 3 * 3600;
+  const t1Sec = nowSec - 3600;
+  const t2Sec = nowSec - 1800;
+  const tOldSec = nowSec - 90 * 86400; // 90d ago: > 60d window retention, < 365d daily retention
+
+  // File A1: explicit creator_account_id=uuidA, thread_settings_applied fallback model, turn_context override, and token_count WITHOUT rate_limits
+  const fA1 = path.join(sessDir, 'rollout-a1.jsonl');
+  fs.writeFileSync(fA1, [
+    JSON.stringify({ type: 'session_meta', timestamp: new Date(t1Sec * 1000).toISOString(), payload: { creator_account_id: uuidA } }),
+    JSON.stringify({ type: 'event_msg', timestamp: new Date(t1Sec * 1000).toISOString(), payload: { type: 'thread_settings_applied', thread_settings: { model: 'gpt-6.2-sol' } } }),
+    // Token count WITHOUT rate_limits -> must still count in daily under gpt-6.2-sol!
+    JSON.stringify({
+      type: 'event_msg',
+      timestamp: new Date(t1Sec * 1000).toISOString(),
+      payload: {
+        type: 'token_count',
+        info: {
+          total_token_usage: { input_tokens: 20000, cached_input_tokens: 10000, cache_write_input_tokens: 0, output_tokens: 1000, total_tokens: 21000 },
+          last_token_usage: { input_tokens: 20000, cached_input_tokens: 10000, cache_write_input_tokens: 0, output_tokens: 1000, total_tokens: 21000 }
+        },
+        rate_limits: null
+      }
+    }),
+    // turn_context overrides model, and subsequent thread_settings_applied must NOT clobber turn_context
+    JSON.stringify({ type: 'turn_context', timestamp: new Date((t1Sec + 60) * 1000).toISOString(), payload: { model: 'gpt-6-astra' } }),
+    JSON.stringify({ type: 'event_msg', timestamp: new Date((t1Sec + 61) * 1000).toISOString(), payload: { type: 'thread_settings_applied', thread_settings: { model: 'should-not-override' } } }),
+    JSON.stringify({
+      type: 'event_msg',
+      timestamp: new Date(t2Sec * 1000).toISOString(),
+      payload: {
+        type: 'token_count',
+        info: {
+          total_token_usage: { input_tokens: 30000, cached_input_tokens: 10000, cache_write_input_tokens: 0, output_tokens: 3000, total_tokens: 33000 },
+          last_token_usage: { input_tokens: 10000, cached_input_tokens: 0, cache_write_input_tokens: 0, output_tokens: 2000, total_tokens: 12000 }
+        },
+        rate_limits: {
+          limit_id: 'codex',
+          primary: { used_percent: 20, window_minutes: 300, resets_at: reset5h },
+          plan_type: 'pro'
+        }
+      }
+    })
+  ].join('\n') + '\n');
+
+  // File B1: creator_account_id=uuidB, same day, higher output weight on gpt-6.2-sol, plan_type='plus'
+  const fB1 = path.join(sessDir, 'rollout-b1.jsonl');
+  fs.writeFileSync(fB1, [
+    JSON.stringify({ type: 'session_meta', timestamp: new Date(t1Sec * 1000).toISOString(), payload: { creator_account_id: uuidB } }),
+    JSON.stringify({ type: 'turn_context', timestamp: new Date(t1Sec * 1000).toISOString(), payload: { model: 'gpt-6.2-sol' } }),
+    JSON.stringify({
+      type: 'event_msg',
+      timestamp: new Date(t1Sec * 1000).toISOString(),
+      payload: {
+        type: 'token_count',
+        info: {
+          total_token_usage: { input_tokens: 20000, cached_input_tokens: 0, cache_write_input_tokens: 0, output_tokens: 6000, total_tokens: 26000 },
+          last_token_usage: { input_tokens: 20000, cached_input_tokens: 0, cache_write_input_tokens: 0, output_tokens: 6000, total_tokens: 26000 }
+        },
+        rate_limits: {
+          limit_id: 'codex',
+          primary: { used_percent: 35, window_minutes: 300, resets_at: reset5h },
+          plan_type: 'plus'
+        }
+      }
+    })
+  ].join('\n') + '\n');
+
+  // File Old: 90 days ago, no model set -> codex-unknown in daily, pruned from 60d quotaWindows!
+  const fOld = path.join(oldSessDir, 'rollout-old-90d.jsonl');
+  fs.writeFileSync(fOld, [
+    JSON.stringify({ type: 'session_meta', timestamp: new Date(tOldSec * 1000).toISOString(), payload: { creator_account_id: uuidA } }),
+    JSON.stringify({
+      type: 'event_msg',
+      timestamp: new Date(tOldSec * 1000).toISOString(),
+      payload: {
+        type: 'token_count',
+        info: {
+          total_token_usage: { input_tokens: 4000, cached_input_tokens: 0, output_tokens: 1000, total_tokens: 5000 },
+          last_token_usage: { input_tokens: 4000, cached_input_tokens: 0, output_tokens: 1000, total_tokens: 5000 }
+        },
+        rate_limits: {
+          limit_id: 'codex',
+          primary: { used_percent: 50, window_minutes: 300, resets_at: tOldSec + 3600 },
+          plan_type: 'pro'
+        }
+      }
+    })
+  ].join('\n') + '\n');
+  fs.utimesSync(fOld, tOldSec, tOldSec);
+
+  const oldDate = agy.localDateKey(tOldSec * 1000, 'Asia/Shanghai');
+  const historyDaily = [
+    {
+      date: '2026-12-14',
+      tokens: 59000,
+      cost: 12.0,
+      perClient: { codex: { tokens: 59000, cost: 12.0 } },
+      perModel: {
+        'gpt-6.2-sol': { tokens: 47000, cost: 6.6 },
+        'gpt-6-astra': { tokens: 12000, cost: 5.4 }
+      }
+    },
+    {
+      date: oldDate,
+      tokens: 5000,
+      cost: 1.25,
+      perClient: { codex: { tokens: 5000, cost: 1.25 } }
+    }
+  ];
+
+  const env = makeIsolatedEnv(home);
+  const res1 = qw.collectCodexAccountDaily({ homeDir: home, codexHome, stateDir, env, nowMs, timeZone: 'Asia/Shanghai', historyDaily });
+  const serialized1 = JSON.stringify({ accounts: res1.accounts, days: [...res1.dailyByDate.entries()] });
+  assert.equal(serialized1.includes(emailA), false);
+  assert.equal(serialized1.includes(emailB), false);
+  assert.equal(serialized1.includes(uuidA), false);
+  assert.equal(serialized1.includes(uuidB), false);
+
+  assert.equal(res1.accounts[keyA].provider, 'codex');
+  assert.equal(res1.accounts[keyA].hint, 'co***ha@example.com');
+  assert.equal(res1.accounts[keyA].plan, 'Pro');
+  assert.equal(res1.accounts[keyA].firstSeen, new Date(tOldSec * 1000).toISOString());
+  assert.equal(res1.accounts[keyA].lastSeen, new Date(t2Sec * 1000).toISOString());
+  assert.equal(res1.accounts[keyB].plan, 'Plus');
+  assert.equal(res1.accounts[keyB].hint, '');
+
+  const dec14 = res1.dailyByDate.get('2026-12-14');
+  assert.ok(dec14);
+  assert.equal(dec14[keyA].tokens, 33000);
+  assert.equal(dec14[keyA].messages, 2);
+  assert.equal(dec14[keyA].cacheReadTokens, 10000);
+  assert.equal(dec14[keyA].outputTokens, 3000);
+  assert.equal(dec14[keyA].unclassifiedTokens, 0);
+  assert.equal(dec14[keyA].perModel['gpt-6.2-sol'].tokens, 21000);
+  assert.equal(dec14[keyA].perModel['gpt-6-astra'].tokens, 12000);
+  assert.equal(Object.hasOwn(dec14[keyA].perModel, 'should-not-override'), false);
+
+  // Weighted cost split on gpt-6.2-sol: A weight = 10000*1 + 10000*0.1 + 1000*5 = 16000; B weight = 20000*1 + 6000*5 = 50000 (total 66000)
+  // So A gets 6.6*(16/66) = 1.6 on gpt-6.2-sol + 5.4 on gpt-6-astra = 7.0; B gets 6.6*(50/66) = 5.0! Total = 12.0 exact!
+  assert.equal(Math.round(dec14[keyA].cost * 1e6) / 1e6, 7.0);
+  assert.equal(Math.round(dec14[keyB].cost * 1e6) / 1e6, 5.0);
+  assert.equal(Math.round((dec14[keyA].cost + dec14[keyB].cost) * 1e6) / 1e6, 12.0);
+
+  // 90-day-old file appears in daily (under codex-unknown) with scaled cost, but NOT in 60d quotaWindows!
+  const oldRow = res1.dailyByDate.get(oldDate);
+  assert.equal(oldRow[keyA].tokens, 5000);
+  assert.equal(oldRow[keyA].cost, 1.25);
+  assert.equal(oldRow[keyA].perModel['codex-unknown'].tokens, 5000);
+
+  // Verify shared mem.codexCache: scanCodexQuotaWindows reuses cache with ZERO openSync calls on unchanged files
+  const origOpenSync = fs.openSync;
+  let openCalls = 0;
+  fs.openSync = (...args) => { openCalls += 1; return origOpenSync.apply(fs, args); };
+  let qwRes;
+  try {
+    qwRes = qw.scanCodexQuotaWindows({ homeDir: home, codexHome, stateDir, env, nowMs, timeZone: 'Asia/Shanghai', historyDaily });
+  } finally {
+    fs.openSync = origOpenSync;
+  }
+  assert.equal(openCalls, 0, 'scanCodexQuotaWindows must reuse mem.codexCache with 0 file opens');
+  assert.equal(qwRes.windows.every((w) => w.resetSec >= nowSec - 60 * 86400), true, '90d-old window must be pruned from quotaWindows');
+
+  // Verify persisted v3 cache & knownAccounts preservation across auth.json switch from A -> B!
+  const diskCache1 = JSON.parse(fs.readFileSync(cachePath, 'utf8'));
+  assert.equal(diskCache1.version, 3);
+  assert.equal(diskCache1.knownAccounts[keyA].hint, 'co***ha@example.com');
+  assert.equal(diskCache1.knownAccounts[keyA].plan, 'Pro');
+  assert.ok(diskCache1.knownAccounts[keyA].planSec > 0);
+  assert.equal(diskCache1.knownAccounts[keyB].plan, 'Plus');
+  assert.ok(diskCache1.knownAccounts[keyB].planSec > 0);
+
+  writeAuth(uuidB, emailB, 'team');
+  const resSwitched = qw.collectCodexAccountDaily({ homeDir: home, codexHome, stateDir, env, nowMs: nowMs + 10_000, timeZone: 'Asia/Shanghai', historyDaily });
+  assert.equal(resSwitched.accounts[keyA].hint, 'co***ha@example.com', 'switching to B must preserve A masked hint');
+  assert.equal(resSwitched.accounts[keyA].plan, 'Pro', 'switching to B must preserve A plan');
+  assert.equal(resSwitched.accounts[keyB].hint, 'co***ta@example.org');
+  assert.equal(resSwitched.accounts[keyB].plan, 'Team');
+
+  // Cold reload from disk preserves both knownAccounts AND incremental append does NOT double-count
+  qw.resetMemoryCaches(stateDir);
+  fs.appendFileSync(fA1, JSON.stringify({
+    type: 'event_msg',
+    timestamp: new Date((t2Sec + 120) * 1000).toISOString(),
+    payload: {
+      type: 'token_count',
+      info: {
+        total_token_usage: { input_tokens: 35000, cached_input_tokens: 12000, cache_write_input_tokens: 0, output_tokens: 4000, total_tokens: 39000 },
+        last_token_usage: { input_tokens: 5000, cached_input_tokens: 2000, cache_write_input_tokens: 0, output_tokens: 1000, total_tokens: 6000 }
+      },
+      rate_limits: null
+    }
+  }) + '\n');
+  const bumped = (Date.now() + 5000) / 1000;
+  fs.utimesSync(fA1, bumped, bumped);
+
+  const resIncr = qw.collectCodexAccountDaily({ homeDir: home, codexHome, stateDir, env, nowMs: nowMs + 120_000, timeZone: 'Asia/Shanghai', historyDaily });
+  assert.equal(resIncr.accounts[keyA].hint, 'co***ha@example.com');
+  assert.equal(resIncr.accounts[keyB].hint, 'co***ta@example.org');
+  assert.equal(resIncr.dailyByDate.get('2026-12-14')[keyA].tokens, 39000, '33000 + 6000 incremental only, no double-counting');
+  assert.equal(resIncr.dailyByDate.get('2026-12-14')[keyA].messages, 3);
+  assert.equal(resIncr.dailyByDate.get('2026-12-14')[keyA].perModel['gpt-6-astra'].tokens, 18000);
+
+  // getKnownAgyPlans reads quota-windows-state.json read-only (and returns {} on empty dir without writing)
+  const emptyPlansDir = path.join(home, 'no-state');
+  assert.deepEqual(qw.getKnownAgyPlans(emptyPlansDir), {});
+  assert.equal(fs.existsSync(emptyPlansDir), false);
+
+  const agyKey = qw.agyAccountKey('ultra.plan@gmail.com');
+  fs.writeFileSync(path.join(stateDir, 'quota-windows-state.json'), JSON.stringify({
+    version: 1,
+    accounts: { [agyKey]: { provider: 'antigravity', hint: 'ul***an@gmail.com', plan: 'Google AI Ultra', lastSeenSec: nowSec } },
+    windows: [],
+    log429Cache: {}
+  }));
+  assert.deepEqual(qw.getKnownAgyPlans(stateDir), {
+    [agyKey]: { plan: 'Google AI Ultra', planUpdatedAt: new Date(nowSec * 1000).toISOString() }
+  });
+});
+
+test('Bug 1: Codex auth.json fresher plan (Pro -> Free) syncs with planUpdatedAt even with 0 new sessions or 0 total sessions', async (t) => {
+  const home = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'qw-bug1-plan-')));
+  const stateDir = path.join(home, 'state');
+  const codexHome = path.join(home, '.codex');
+  const sessDir = path.join(codexHome, 'sessions', '2026', '11');
+  fs.mkdirSync(sessDir, { recursive: true });
+  t.after(() => {
+    qw.resetMemoryCaches(stateDir);
+    agy.resetMemoryCaches(stateDir);
+    fs.rmSync(home, { recursive: true, force: true });
+  });
+
+  const uuidA = '11111111-aaaa-4111-8111-aaaaaaaaaaaa';
+  const uuidB = '22222222-bbbb-4222-8222-bbbbbbbbbbbb';
+  const keyA = qw.codexAccountKey(uuidA);
+  const keyB = qw.codexAccountKey(uuidB);
+  const authPath = path.join(codexHome, 'auth.json');
+
+  const nov25Sec = Math.floor(Date.UTC(2026, 10, 25, 3, 25, 56) / 1000);
+  const nov30ResetSec = Math.floor(Date.UTC(2026, 10, 30, 3, 25, 56) / 1000);
+  const dec09Sec = Math.floor(Date.UTC(2026, 11, 9, 1, 20, 27) / 1000);
+  const dec14Sec = Math.floor(Date.UTC(2026, 11, 14, 12, 0, 0) / 1000);
+  const dec09Iso = new Date(dec09Sec * 1000).toISOString();
+
+  const writeAuthAt = (uuid, email, planType, tsSec) => {
+    fs.writeFileSync(authPath, JSON.stringify({
+      auth_mode: 'chatgpt',
+      tokens: {
+        account_id: uuid,
+        id_token: makeJwt({
+          email,
+          iat: tsSec,
+          'https://api.openai.com/auth': { chatgpt_account_id: uuid, chatgpt_plan_type: planType }
+        })
+      }
+    }));
+    fs.utimesSync(authPath, tsSec, tsSec);
+  };
+
+  // Account A ran a Pro session on Nov 25, then auth.json stayed Pro initially
+  writeAuthAt(uuidA, 'owner.alpha@example.com', 'pro', nov25Sec);
+  const f1 = path.join(sessDir, 'rollout-nov25.jsonl');
+  fs.writeFileSync(f1, [
+    JSON.stringify({ type: 'session_meta', timestamp: new Date(nov25Sec * 1000).toISOString(), payload: { creator_account_id: uuidA } }),
+    JSON.stringify({ type: 'turn_context', timestamp: new Date(nov25Sec * 1000).toISOString(), payload: { model: 'gpt-6-astra' } }),
+    JSON.stringify({
+      type: 'event_msg',
+      timestamp: new Date(nov25Sec * 1000).toISOString(),
+      payload: {
+        type: 'token_count',
+        info: {
+          total_token_usage: { input_tokens: 10000, cached_input_tokens: 0, output_tokens: 1000, total_tokens: 11000 },
+          last_token_usage: { input_tokens: 10000, cached_input_tokens: 0, output_tokens: 1000, total_tokens: 11000 }
+        },
+        rate_limits: {
+          limit_id: 'codex',
+          primary: { used_percent: 40, window_minutes: 10080, resets_at: nov30ResetSec },
+          plan_type: 'pro'
+        }
+      }
+    })
+  ].join('\n') + '\n');
+  fs.utimesSync(f1, nov25Sec, nov25Sec);
+
+  const env = makeIsolatedEnv(home);
+  const dailyBefore = qw.collectCodexAccountDaily({ homeDir: home, codexHome, stateDir, env, nowMs: dec14Sec * 1000, timeZone: 'Asia/Shanghai' });
+  assert.equal(dailyBefore.accounts[keyA].plan, 'Pro');
+  assert.equal(dailyBefore.accounts[keyA].planUpdatedAt, new Date(nov25Sec * 1000).toISOString());
+
+  const ackedDayHashes = new Map();
+  let ackedAccountsKey = '';
+  agy.enrichIngestPayload({ deviceId: 'alpha-dev', history: { daily: [] } }, {
+    homeDir: home,
+    stateDir,
+    env,
+    platform: 'linux',
+    timeZone: 'Asia/Shanghai',
+    extraAccounts: dailyBefore.accounts,
+    extraDailyByDate: dailyBefore.dailyByDate,
+    collectDayHashes: ackedDayHashes,
+    onAccountsKey: (k) => { ackedAccountsKey = k; }
+  });
+
+  const ackedWinHashes = new Map();
+  const qwBefore = await qw.collectQuotaWindowsPayload({
+    homeDir: home,
+    codexHome,
+    stateDir,
+    env,
+    nowMs: dec14Sec * 1000,
+    timeZone: 'Asia/Shanghai',
+    skipLiveProbes: true,
+    collectWindowHashes: ackedWinHashes
+  });
+  assert.equal(qwBefore.accounts[keyA].plan, 'Pro');
+
+  // Now auth.json refreshes on Dec 9 to Free with ZERO new Codex sessions!
+  writeAuthAt(uuidA, 'owner.alpha@example.com', 'free', dec09Sec);
+  const authRead = qw.readCodexAuth(codexHome, dec14Sec);
+  assert.equal(authRead.plan, 'Free');
+  assert.equal(authRead.planSec, dec09Sec);
+
+  const dailyAfter = qw.collectCodexAccountDaily({ homeDir: home, codexHome, stateDir, env, nowMs: dec14Sec * 1000, timeZone: 'Asia/Shanghai' });
+  assert.equal(dailyAfter.accounts[keyA].plan, 'Free');
+  assert.equal(dailyAfter.accounts[keyA].planUpdatedAt, dec09Iso);
+  assert.equal(dailyAfter.accounts[keyA].lastSeen, new Date(nov25Sec * 1000).toISOString(), 'lastSeen must stay Nov 25');
+
+  const scanAfter = qw.scanCodexQuotaWindows({ homeDir: home, codexHome, stateDir, env, nowMs: dec14Sec * 1000, timeZone: 'Asia/Shanghai' });
+  assert.equal(scanAfter.accounts[keyA].plan, 'Free');
+  assert.equal(scanAfter.accounts[keyA].planUpdatedAt, dec09Iso);
+  assert.equal(scanAfter.windows[0].plan, 'Pro', 'historical Nov 25 window keeps its original plan');
+
+  // Delta agyAccounts MUST fire because plan + planUpdatedAt changed (with 0 daily rows resent!)
+  const deltaAgy = agy.enrichIngestPayload({ deviceId: 'alpha-dev', history: { daily: [] } }, {
+    homeDir: home,
+    stateDir,
+    env,
+    platform: 'linux',
+    timeZone: 'Asia/Shanghai',
+    extraAccounts: dailyAfter.accounts,
+    extraDailyByDate: dailyAfter.dailyByDate,
+    ackedDayHashes,
+    ackedAccountsKey
+  });
+  assert.ok(deltaAgy.agyAccounts, 'Pro -> Free plan transition must trigger delta agyAccounts upload');
+  assert.equal(deltaAgy.agyAccounts.daily.length, 0);
+  assert.equal(deltaAgy.agyAccounts.accounts[keyA].plan, 'Free');
+  assert.equal(deltaAgy.agyAccounts.accounts[keyA].planUpdatedAt, dec09Iso);
+
+  // Delta quotaWindows ALSO emits updated accounts[keyA] with planUpdatedAt preserved through budget trimmer
+  const qwAfter = await qw.collectQuotaWindowsPayload({
+    homeDir: home,
+    codexHome,
+    stateDir,
+    env,
+    nowMs: dec14Sec * 1000,
+    timeZone: 'Asia/Shanghai',
+    skipLiveProbes: true,
+    ackedWindowHashes: ackedWinHashes
+  });
+  assert.ok(qwAfter);
+  assert.equal(qwAfter.accounts[keyA].plan, 'Free');
+  assert.equal(qwAfter.accounts[keyA].planUpdatedAt, dec09Iso);
+
+  // Stale auth.json (Nov 20 Pro) must NOT overwrite fresher Nov 25 session or Dec 9 Free
+  const nov20Sec = Math.floor(Date.UTC(2026, 10, 20, 0, 0, 0) / 1000);
+  writeAuthAt(uuidA, 'owner.alpha@example.com', 'pro', nov20Sec);
+  const dailyStale = qw.collectCodexAccountDaily({ homeDir: home, codexHome, stateDir, env, nowMs: dec14Sec * 1000, timeZone: 'Asia/Shanghai' });
+  assert.equal(dailyStale.accounts[keyA].plan, 'Free');
+  assert.equal(dailyStale.accounts[keyA].planUpdatedAt, dec09Iso);
+
+  // Switching auth.json to account B (0 sessions on this device!) preserves A's Dec 9 Free AND emits auth-only B!
+  const dec12Sec = Math.floor(Date.UTC(2026, 11, 12, 8, 0, 0) / 1000);
+  writeAuthAt(uuidB, 'zero.sessions@example.com', 'free', dec12Sec);
+  const dailySwitch = qw.collectCodexAccountDaily({ homeDir: home, codexHome, stateDir, env, nowMs: dec14Sec * 1000, timeZone: 'Asia/Shanghai' });
+  assert.equal(dailySwitch.accounts[keyA].plan, 'Free', 'knownAccounts must preserve A Dec 9 Free after switching to B');
+  assert.equal(dailySwitch.accounts[keyA].planUpdatedAt, dec09Iso);
+  assert.deepEqual(dailySwitch.accounts[keyB], {
+    hint: 'ze***ns@example.com',
+    provider: 'codex',
+    plan: 'Free',
+    planUpdatedAt: new Date(dec12Sec * 1000).toISOString(),
+    firstSeen: '',
+    lastSeen: ''
+  });
+
+  // Device with 0 Codex session files at all still emits auth-only account
+  const emptyHome = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'qw-bug1-empty-')));
+  const emptyCodex = path.join(emptyHome, '.codex');
+  const emptyState = path.join(emptyHome, 'state');
+  fs.mkdirSync(emptyCodex, { recursive: true });
+  t.after(() => {
+    qw.resetMemoryCaches(emptyState);
+    fs.rmSync(emptyHome, { recursive: true, force: true });
+  });
+  const emptyAuth = path.join(emptyCodex, 'auth.json');
+  fs.writeFileSync(emptyAuth, JSON.stringify({
+    auth_mode: 'chatgpt',
+    tokens: {
+      account_id: uuidA,
+      id_token: makeJwt({
+        email: 'owner.alpha@example.com',
+        iat: dec09Sec,
+        'https://api.openai.com/auth': { chatgpt_account_id: uuidA, chatgpt_plan_type: 'free' }
+      })
+    }
+  }));
+  fs.utimesSync(emptyAuth, dec09Sec, dec09Sec);
+  const zeroSessDaily = qw.collectCodexAccountDaily({
+    homeDir: emptyHome,
+    codexHome: emptyCodex,
+    stateDir: emptyState,
+    env: makeIsolatedEnv(emptyHome),
+    nowMs: dec14Sec * 1000,
+    timeZone: 'Asia/Shanghai'
+  });
+  assert.equal(zeroSessDaily.dailyByDate.size, 0);
+  assert.deepEqual(zeroSessDaily.accounts[keyA], {
+    hint: 'ow***ha@example.com',
+    provider: 'codex',
+    plan: 'Free',
+    planUpdatedAt: dec09Iso,
+    firstSeen: '',
+    lastSeen: ''
+  });
+});
+
+test('Bug 2: cross-account resumed Codex thread reattributes Nov 28-30 (7d owner) and Dec 1 (plan+switch timeline) to B without touching A', (t) => {
+  const home = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'qw-bug2-resume-')));
+  const stateDir = path.join(home, 'state');
+  const codexHome = path.join(home, '.codex');
+  const sessDir = path.join(codexHome, 'sessions', '2026', '11');
+  fs.mkdirSync(sessDir, { recursive: true });
+  t.after(() => {
+    qw.resetMemoryCaches(stateDir);
+    fs.rmSync(home, { recursive: true, force: true });
+  });
+
+  const uuidA = '11111111-2222-4111-8111-111111111111';
+  const uuidB = '33333333-4444-4222-8222-222222222222';
+  const uuidC = 'cccccccc-3333-4333-8333-333333333333';
+  const keyA = qw.codexAccountKey(uuidA);
+  const keyB = qw.codexAccountKey(uuidB);
+  const keyC = qw.codexAccountKey(uuidC);
+
+  const ts = (iso) => Math.floor(Date.parse(iso) / 1000);
+  const nowSec = ts('2026-12-10T12:00:00Z');
+  const resetA = ts('2026-11-27T08:00:00Z');
+  const resetB1 = ts('2026-11-30T11:56:00Z');
+  const resetB2 = ts('2026-12-07T12:47:00Z');
+
+  const mkTurn = (iso, tot, last, r5h, r7d, planType) => JSON.stringify({
+    type: 'event_msg',
+    timestamp: iso,
+    payload: {
+      type: 'token_count',
+      info: {
+        total_token_usage: { input_tokens: tot, cached_input_tokens: 0, output_tokens: 0, total_tokens: tot },
+        last_token_usage: { input_tokens: last, cached_input_tokens: 0, output_tokens: 0, total_tokens: last }
+      },
+      rate_limits: {
+        limit_id: 'codex',
+        primary: r5h ? { used_percent: 25, window_minutes: 300, resets_at: r5h } : null,
+        secondary: r7d ? { used_percent: 55, window_minutes: 10080, resets_at: r7d } : null,
+        plan_type: planType
+      }
+    }
+  });
+
+  // T0: Normal non-resumed session on Account A (Nov 25, Pro) -> must remain untouched on A
+  fs.writeFileSync(path.join(sessDir, 'rollout-a-normal.jsonl'), [
+    JSON.stringify({ type: 'session_meta', timestamp: '2026-11-25T02:00:00Z', payload: { creator_account_id: uuidA } }),
+    JSON.stringify({ type: 'turn_context', timestamp: '2026-11-25T02:00:01Z', payload: { model: 'gpt-6-astra' } }),
+    mkTurn('2026-11-25T02:10:00Z', 4000, 4000, ts('2026-11-25T07:00:00Z'), resetA, 'pro')
+  ].join('\n') + '\n');
+
+  // T2: New thread created by Account B on Nov 26 (Plus, authoritative owner of 7d reset Nov 30 11:56!)
+  fs.writeFileSync(path.join(sessDir, 'rollout-b-new.jsonl'), [
+    JSON.stringify({ type: 'session_meta', timestamp: '2026-11-26T04:00:00Z', payload: { creator_account_id: uuidB } }),
+    JSON.stringify({ type: 'turn_context', timestamp: '2026-11-26T04:00:01Z', payload: { model: 'gpt-6-astra' } }),
+    mkTurn('2026-11-26T04:05:00Z', 8000, 8000, ts('2026-11-26T09:00:00Z'), resetB1, 'plus')
+  ].join('\n') + '\n');
+
+  // T1: Thread created Nov 24 under A (Pro), used Nov 24-25 under A, then RESUMED Nov 28, Nov 30 (resetB1, Plus) & Dec 1 (resetB2, Plus) under B!
+  fs.writeFileSync(path.join(sessDir, 'rollout-a-resumed-by-b.jsonl'), [
+    JSON.stringify({ type: 'session_meta', timestamp: '2026-11-24T03:00:00Z', payload: { creator_account_id: uuidA } }),
+    JSON.stringify({ type: 'turn_context', timestamp: '2026-11-24T03:00:01Z', payload: { model: 'gpt-6-astra' } }),
+    mkTurn('2026-11-24T03:10:00Z', 10000, 10000, ts('2026-11-24T08:00:00Z'), resetA, 'pro'),
+    mkTurn('2026-11-25T04:10:00Z', 15000, 5000, ts('2026-11-25T09:00:00Z'), resetA, 'pro'),
+    // Resumed under B on Nov 28 (+30s jitter on resetB1), Nov 30, and Dec 1 (new 7d cycle resetB2, no new B thread in Dec 1-7!)
+    mkTurn('2026-11-28T05:00:00Z', 27000, 12000, ts('2026-11-28T10:00:00Z'), resetB1 + 30, 'plus'),
+    mkTurn('2026-11-30T03:00:00Z', 33000, 6000, ts('2026-11-30T08:00:00Z'), resetB1, 'plus'),
+    mkTurn('2026-12-01T06:00:00Z', 42000, 9000, ts('2026-12-01T11:00:00Z'), resetB2, 'plus')
+  ].join('\n') + '\n');
+
+  // T3: Negative guard — same-account C upgrades Plus -> Pro (Nov 24 Plus -> Nov 26 new C Pro thread -> Nov 28 resume T3 under Pro) -> MUST stay on C!
+  const resetC1 = ts('2026-11-29T06:00:00Z');
+  const resetC2 = ts('2026-12-06T06:00:00Z');
+  fs.writeFileSync(path.join(sessDir, 'rollout-c-upgrade.jsonl'), [
+    JSON.stringify({ type: 'session_meta', timestamp: '2026-11-24T01:00:00Z', payload: { creator_account_id: uuidC } }),
+    mkTurn('2026-11-24T01:05:00Z', 2000, 2000, ts('2026-11-24T06:00:00Z'), resetC1, 'plus'),
+    mkTurn('2026-12-02T02:00:00Z', 5000, 3000, ts('2026-12-02T07:00:00Z'), resetC2, 'pro')
+  ].join('\n') + '\n');
+  fs.writeFileSync(path.join(sessDir, 'rollout-c-new-pro.jsonl'), [
+    JSON.stringify({ type: 'session_meta', timestamp: '2026-12-01T10:00:00Z', payload: { creator_account_id: uuidC } }),
+    mkTurn('2026-12-01T10:05:00Z', 1000, 1000, ts('2026-12-01T15:00:00Z'), resetC2, 'pro')
+  ].join('\n') + '\n');
+
+  const env = makeIsolatedEnv(home);
+  const daily = qw.collectCodexAccountDaily({ homeDir: home, codexHome, stateDir, env, nowMs: nowSec * 1000, timeZone: 'Asia/Shanghai' });
+  const scanned = qw.scanCodexQuotaWindows({ homeDir: home, codexHome, stateDir, env, nowMs: nowSec * 1000, timeZone: 'Asia/Shanghai' });
+
+  // Account A: ONLY Nov 24 (10000) & Nov 25 (4000 + 5000 = 9000), plan stays Pro, lastSeen stays Nov 25!
+  assert.equal(daily.accounts[keyA].plan, 'Pro');
+  assert.equal(daily.accounts[keyA].lastSeen, '2026-11-25T04:10:00.000Z');
+  assert.equal(daily.dailyByDate.get('2026-11-24')[keyA].tokens, 10000);
+  assert.equal(daily.dailyByDate.get('2026-11-25')[keyA].tokens, 9000);
+  assert.equal(Object.hasOwn(daily.dailyByDate.get('2026-11-28'), keyA), false);
+  assert.equal(Object.hasOwn(daily.dailyByDate.get('2026-11-30'), keyA), false);
+  assert.equal(Object.hasOwn(daily.dailyByDate.get('2026-12-01'), keyA), false);
+
+  // Account B: Nov 26 (8000) + reattributed Nov 28 (12000), Nov 30 (6000), Dec 1 (9000)!
+  assert.equal(daily.accounts[keyB].plan, 'Plus');
+  assert.equal(daily.accounts[keyB].lastSeen, '2026-12-01T06:00:00.000Z');
+  assert.equal(daily.dailyByDate.get('2026-11-26')[keyB].tokens, 8000);
+  assert.equal(daily.dailyByDate.get('2026-11-28')[keyB].tokens, 12000);
+  assert.equal(daily.dailyByDate.get('2026-11-30')[keyB].tokens, 6000);
+  assert.equal(daily.dailyByDate.get('2026-12-01')[keyB].tokens, 9000);
+
+  // Account C: same-account upgrade stays 100% on C
+  assert.equal(daily.dailyByDate.get('2026-12-02')[keyC].tokens, 3000);
+  assert.equal(daily.accounts[keyC].plan, 'Pro');
+
+  // Quota windows: A has ONLY resetA (no resetB1 or resetB2, no Nov 28-Dec 1 5h windows, plan stays Pro)
+  assert.equal(scanned.accounts[keyA].plan, 'Pro');
+  assert.equal(scanned.accounts[keyB].plan, 'Plus');
+  const a7d = scanned.windows.filter((w) => w.accountKey === keyA && w.kind === '7d');
+  const a5h = scanned.windows.filter((w) => w.accountKey === keyA && w.kind === '5h');
+  assert.equal(a7d.length, 1);
+  assert.equal(a7d[0].resetSec, resetA);
+  assert.equal(a7d[0].tokens, 19000);
+  assert.equal(a5h.every((w) => w.observedAtSec <= ts('2026-11-25T12:00:00Z')), true);
+
+  // Account B has BOTH resetB1 (merged 8000 + 12000 + 6000 = 26000) AND resetB2 (9000) + all 4 5h windows (Nov 26, 28, 30, Dec 1)!
+  const b7d = scanned.windows.filter((w) => w.accountKey === keyB && w.kind === '7d').sort((x, y) => x.resetSec - y.resetSec);
+  const b5h = scanned.windows.filter((w) => w.accountKey === keyB && w.kind === '5h');
+  assert.equal(b7d.length, 2);
+  assert.equal(Math.abs(b7d[0].resetSec - resetB1) <= 900, true);
+  assert.equal(b7d[0].tokens, 26000);
+  assert.equal(b7d[1].resetSec, resetB2);
+  assert.equal(b7d[1].tokens, 9000);
+  assert.equal(b5h.length, 4);
+
+  // Persisted knownAccounts must NOT poison A with Plus!
+  const diskCache = JSON.parse(fs.readFileSync(path.join(stateDir, 'quota-codex-cache.json'), 'utf8'));
+  assert.equal(diskCache.knownAccounts[keyA].plan, 'Pro');
+  assert.equal(diskCache.knownAccounts[keyB].plan, 'Plus');
+
+  // Same-plan Rule 1 guard: D (Plus) resumed under E (Plus) still reattributes 7d+5h+daily via authoritative 7d owner
+  const uuidD = 'dddddddd-4444-4444-8444-444444444444';
+  const uuidE = 'eeeeeeee-5555-4555-8555-555555555555';
+  const keyD = qw.codexAccountKey(uuidD);
+  const keyE = qw.codexAccountKey(uuidE);
+  const resetD = ts('2026-12-07T01:00:00Z');
+  const resetE = ts('2026-12-11T18:00:00Z');
+  fs.writeFileSync(path.join(sessDir, 'rollout-e-sameplan.jsonl'), [
+    JSON.stringify({ type: 'session_meta', timestamp: '2026-12-05T06:00:00Z', payload: { creator_account_id: uuidE } }),
+    mkTurn('2026-12-05T06:05:00Z', 3000, 3000, ts('2026-12-05T11:00:00Z'), resetE, 'plus')
+  ].join('\n') + '\n');
+  fs.writeFileSync(path.join(sessDir, 'rollout-d-sameplan.jsonl'), [
+    JSON.stringify({ type: 'session_meta', timestamp: '2026-12-03T06:00:00Z', payload: { creator_account_id: uuidD } }),
+    mkTurn('2026-12-03T06:05:00Z', 2000, 2000, ts('2026-12-03T11:00:00Z'), resetD, 'plus'),
+    mkTurn('2026-12-06T07:00:00Z', 7000, 5000, ts('2026-12-06T12:00:00Z'), resetE, 'plus')
+  ].join('\n') + '\n');
+  const dailySame = qw.collectCodexAccountDaily({ homeDir: home, codexHome, stateDir, env, nowMs: (nowSec + 60) * 1000, timeZone: 'Asia/Shanghai' });
+  const winSame = qw.scanCodexQuotaWindows({ homeDir: home, codexHome, stateDir, env, nowMs: (nowSec + 60) * 1000, timeZone: 'Asia/Shanghai' });
+  assert.equal(dailySame.dailyByDate.get('2026-12-06')[keyE].tokens, 5000);
+  assert.equal(Object.hasOwn(dailySame.dailyByDate.get('2026-12-06'), keyD), false);
+  assert.equal(winSame.windows.filter((w) => w.accountKey === keyE && w.kind === '5h').length, 2);
+  assert.equal(winSame.windows.find((w) => w.accountKey === keyE && w.kind === '7d').tokens, 8000);
+});
+
+test('Bug 3: AGY OAuth/RPC accountPlan persists with planUpdatedAt and flows to agyAccounts even when all windows have resetTime: null (0 windows)', async (t) => {
+  const home = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'qw-bug3-agy-plan-')));
+  const stateDir = path.join(home, 'state');
+  const oauthDir = path.join(home, '.gemini', 'antigravity-cli');
+  fs.mkdirSync(oauthDir, { recursive: true });
+  t.after(() => {
+    qw.resetMemoryCaches(stateDir);
+    agy.resetMemoryCaches(stateDir);
+    fs.rmSync(home, { recursive: true, force: true });
+  });
+
+  const oauthEmail = 'pro.zero.windows@gmail.com';
+  const rpcEmail = 'free.empty.pools@gmail.com';
+  const oauthKey = qw.agyAccountKey(oauthEmail);
+  const rpcKey = qw.agyAccountKey(rpcEmail);
+
+  fs.writeFileSync(path.join(oauthDir, 'antigravity-oauth-token'), JSON.stringify({
+    token: { access_token: 'tok-a', refresh_token: 'tok-r', expiry: '2026-12-20T00:00:00Z' },
+    id_token_email: oauthEmail
+  }));
+
+  const env = makeIsolatedEnv(home);
+  const t1Sec = Math.floor(Date.UTC(2026, 11, 14, 10, 0, 0) / 1000);
+  const t1Iso = new Date(t1Sec * 1000).toISOString();
+  let currentOauthPlan = 'Pro';
+
+  const mockOauthMod = {
+    _officialOAuthClient: () => ({ clientId: 'cid', clientSecret: 'csec' }),
+    async fetchRemoteSnapshot(account) {
+      return {
+        accountEmail: account.accountEmail,
+        accountPlan: currentOauthPlan,
+        windows: [
+          { kind: 'session', name: 'Gemini 5-hour', remainingFraction: 1.0, resetTime: null },
+          { kind: 'weekly', name: 'Claude/GPT weekly', remainingFraction: 1.0, resetTime: null }
+        ]
+      };
+    }
+  };
+  const mockProbeMod = {
+    async probe() {
+      return {
+        accountEmail: rpcEmail,
+        accountPlan: 'Free',
+        windows: [],
+        pools: []
+      };
+    }
+  };
+
+  const res1 = await qw.collectAgyQuotaWindows({
+    homeDir: home,
+    stateDir,
+    env,
+    platform: 'linux',
+    nowMs: t1Sec * 1000,
+    oauthMod: mockOauthMod,
+    probeMod: mockProbeMod
+  });
+  assert.equal(res1.windows.length, 0, 'null resetTime yields 0 extractable windows');
+  assert.equal(res1.accounts[oauthKey].plan, 'Pro');
+  assert.equal(res1.accounts[oauthKey].planUpdatedAt, t1Iso);
+  assert.equal(res1.accounts[rpcKey].plan, 'Free');
+  assert.equal(res1.accounts[rpcKey].planUpdatedAt, t1Iso);
+
+  // Persisted to quota-windows-state.json and exposed by getKnownAgyPlans()
+  const stateFile = path.join(stateDir, 'quota-windows-state.json');
+  const persisted1 = JSON.parse(fs.readFileSync(stateFile, 'utf8'));
+  assert.equal(persisted1.accounts[oauthKey].plan, 'Pro');
+  assert.equal(persisted1.accounts[oauthKey].planSec, t1Sec);
+  assert.equal(persisted1.accounts[rpcKey].plan, 'Free');
+  assert.equal(persisted1.accounts[rpcKey].planSec, t1Sec);
+
+  const knownPlans1 = qw.getKnownAgyPlans(stateDir);
+  assert.deepEqual(knownPlans1, {
+    [oauthKey]: { plan: 'Pro', planUpdatedAt: t1Iso },
+    [rpcKey]: { plan: 'Free', planUpdatedAt: t1Iso }
+  });
+
+  // Flows straight into agyAccounts.accounts with plan + planUpdatedAt
+  const ackedDays = new Map();
+  let ackedAcctKey = '';
+  const enriched1 = agy.enrichIngestPayload({ deviceId: 'dev-bug3', history: { daily: [] } }, {
+    homeDir: home,
+    stateDir,
+    env,
+    platform: 'linux',
+    agyPlans: knownPlans1,
+    collectDayHashes: ackedDays,
+    onAccountsKey: (k) => { ackedAcctKey = k; }
+  });
+  assert.ok(enriched1.agyAccounts);
+  assert.equal(enriched1.agyAccounts.accounts[oauthKey].plan, 'Pro');
+  assert.equal(enriched1.agyAccounts.accounts[oauthKey].planUpdatedAt, t1Iso);
+  assert.equal(enriched1.agyAccounts.accounts[rpcKey].plan, 'Free');
+  assert.equal(enriched1.agyAccounts.accounts[rpcKey].planUpdatedAt, t1Iso);
+
+  // Repeat steady tick (+5m, SAME plans) must NOT rewrite quota-windows-state.json or bust ackedAccountsKey!
+  const pinnedSec = t1Sec - 120;
+  fs.utimesSync(stateFile, pinnedSec, pinnedSec);
+  const mtimeBefore = fs.statSync(stateFile).mtimeMs;
+  await qw.collectAgyQuotaWindows({
+    homeDir: home,
+    stateDir,
+    env,
+    platform: 'linux',
+    nowMs: (t1Sec + 300) * 1000,
+    oauthMod: mockOauthMod,
+    probeMod: mockProbeMod
+  });
+  assert.equal(fs.statSync(stateFile).mtimeMs, mtimeBefore, 'steady unchanged AGY plan must not rewrite state file');
+  const idleEnriched = agy.enrichIngestPayload({ deviceId: 'dev-bug3', history: { daily: [] } }, {
+    homeDir: home,
+    stateDir,
+    env,
+    platform: 'linux',
+    agyPlans: qw.getKnownAgyPlans(stateDir),
+    ackedDayHashes: ackedDays,
+    ackedAccountsKey: ackedAcctKey
+  });
+  assert.equal(Object.hasOwn(idleEnriched, 'agyAccounts'), false, 'unchanged planUpdatedAt preserves idle delta');
+
+  // Plan downgrade Pro -> Free at +2h updates state, planUpdatedAt, and triggers delta agyAccounts!
+  const t2Sec = t1Sec + 7200;
+  const t2Iso = new Date(t2Sec * 1000).toISOString();
+  currentOauthPlan = 'Free';
+  await qw.collectAgyQuotaWindows({
+    homeDir: home,
+    stateDir,
+    env,
+    platform: 'linux',
+    nowMs: t2Sec * 1000,
+    oauthMod: mockOauthMod,
+    probeMod: mockProbeMod
+  });
+  const knownPlans2 = qw.getKnownAgyPlans(stateDir);
+  assert.deepEqual(knownPlans2[oauthKey], { plan: 'Free', planUpdatedAt: t2Iso });
+  const deltaEnriched = agy.enrichIngestPayload({ deviceId: 'dev-bug3', history: { daily: [] } }, {
+    homeDir: home,
+    stateDir,
+    env,
+    platform: 'linux',
+    agyPlans: knownPlans2,
+    ackedDayHashes: ackedDays,
+    ackedAccountsKey: ackedAcctKey
+  });
+  assert.ok(deltaEnriched.agyAccounts);
+  assert.equal(deltaEnriched.agyAccounts.accounts[oauthKey].plan, 'Free');
+  assert.equal(deltaEnriched.agyAccounts.accounts[oauthKey].planUpdatedAt, t2Iso);
+});
