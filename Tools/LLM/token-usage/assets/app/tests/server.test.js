@@ -2782,6 +2782,58 @@ test('multi-device account plan freshness guard prevents stale lastSeen from clo
   assert.equal(legacyPrivAfter[codexLegacyDisk].lastSeen, '2026-12-14T08:00:00Z');
   assert.equal(legacyPrivAfter[codexLegacyDisk].seenBy['user-a'], '2026-12-14T08:00:00Z');
 
+  // 6b. Explicit planUpdatedAt (e.g. auth.json mtime 2026-12-09) DOES supersede a legacy disk entry lacking planUpdatedAt
+  //     even when legacy lastSeen was stamped with a later wall-clock upload timestamp, and thereafter blocks older replays
+  assert.equal((await fetch(legacyUrl + '/api/ingest', {
+    method: 'POST',
+    headers: { Authorization: `Bearer ${users[0].token}`, 'content-type': 'application/json' },
+    body: JSON.stringify({
+      ...payload('dev-legacy-auth-fresh', 100),
+      agyAccounts: {
+        version: 1,
+        accounts: {
+          [codexLegacyDisk]: {
+            hint: 'lg***04@example.com',
+            provider: 'codex',
+            plan: 'Free',
+            planUpdatedAt: '2026-12-09T01:20:27.000Z',
+            lastSeen: '2026-11-25T03:25:56.000Z'
+          }
+        },
+        daily: [{ date: '2026-11-25', accounts: { [codexLegacyDisk]: dayRow(100) } }]
+      }
+    })
+  })).status, 200);
+  const legacyPrivUpgraded = JSON.parse(fs.readFileSync(path.join(legacyDir, 'agy-accounts-private.json'), 'utf8'));
+  assert.equal(legacyPrivUpgraded[codexLegacyDisk].plan, 'Free');
+  assert.equal(legacyPrivUpgraded[codexLegacyDisk].planUpdatedAt, '2026-12-09T01:20:27.000Z');
+  assert.equal(legacyPrivUpgraded[codexLegacyDisk].lastSeen, '2026-12-14T08:00:00Z');
+
+  // Older explicit planUpdatedAt (2026-11-25) must NOT clobber the now-timestamped 2026-12-09 Free plan
+  assert.equal((await fetch(legacyUrl + '/api/ingest', {
+    method: 'POST',
+    headers: { Authorization: `Bearer ${users[1].token}`, 'content-type': 'application/json' },
+    body: JSON.stringify({
+      ...payload('dev-legacy-older-explicit', 100),
+      agyAccounts: {
+        version: 1,
+        accounts: {
+          [codexLegacyDisk]: {
+            hint: 'lg***04@example.com',
+            provider: 'codex',
+            plan: 'Pro',
+            planUpdatedAt: '2026-11-25T10:00:00.000Z',
+            lastSeen: '2026-11-25T10:00:00.000Z'
+          }
+        },
+        daily: [{ date: '2026-11-25', accounts: { [codexLegacyDisk]: dayRow(100) } }]
+      }
+    })
+  })).status, 200);
+  const legacyPrivProtected = JSON.parse(fs.readFileSync(path.join(legacyDir, 'agy-accounts-private.json'), 'utf8'));
+  assert.equal(legacyPrivProtected[codexLegacyDisk].plan, 'Free');
+  assert.equal(legacyPrivProtected[codexLegacyDisk].planUpdatedAt, '2026-12-09T01:20:27.000Z');
+
   // 7. planUpdatedAt stays strictly private and never appears in /api/public/stats
   const pubStats = await (await request('/api/public/stats')).json();
   assert.equal(JSON.stringify(pubStats).includes('planUpdatedAt'), false);

@@ -775,6 +775,7 @@ async function createApp(options = {}) {
         ? (compareIsoTs(nextLast, prevSeenBy) > 0 ? nextLast : prevSeenBy)
         : prevSeenBy;
       const prevPlan = prev.plan || '';
+      const hasPrevPlanUpdatedAt = Boolean(prev.planUpdatedAt);
       const prevPlanUpdatedAt = prev.planUpdatedAt || (prevPlan ? prevLastSeen : '');
       const incomingPlan = cleanLabel(meta?.plan, planMaxLen);
       const validPlanUpdatedAt = parseOptionalIsoTs(meta?.planUpdatedAt, now);
@@ -783,7 +784,7 @@ async function createApp(options = {}) {
       let nextPlanUpdatedAt = prev.planUpdatedAt || '';
       if (incomingPlan) {
         const cmp = compareIsoTs(incomingPlanTs, prevPlanUpdatedAt);
-        if (!prevPlan || cmp > 0 || (cmp === 0 && incomingPlan !== prevPlan)) {
+        if (!prevPlan || (!hasPrevPlanUpdatedAt && validPlanUpdatedAt) || cmp > 0 || (cmp === 0 && incomingPlan !== prevPlan)) {
           nextPlan = incomingPlan;
           nextPlanUpdatedAt = incomingPlanTs;
         } else if (cmp === 0 && !prev.planUpdatedAt && incomingPlanTs) {
