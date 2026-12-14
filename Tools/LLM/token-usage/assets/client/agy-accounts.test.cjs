@@ -79,9 +79,11 @@ test('normalizes emails deterministically and masks hints safely across all pref
   const cases = [
     ['x@example.com', '***@example.com'],
     ['ab@example.com', 'a***@example.com'],
-    ['abc@example.com', 'a***@example.com'],
-    ['john@example.com', 'j***n@example.com'],
-    ['alice@example.com', 'a***e@example.com'],
+    ['abc@example.com', 'ab***@example.com'],
+    ['abcd@example.com', 'ab***@example.com'],
+    ['john@example.com', 'jo***@example.com'],
+    ['alice@example.com', 'al***e@example.com'],
+    ['abcde@example.com', 'ab***e@example.com'],
     ['abcdef@example.com', 'ab***ef@example.com'],
     ['alice.smith@example.com', 'al***th@example.com'],
     ['Alice.One@GoogleMail.COM ', 'al***ne@gmail.com'],
@@ -95,6 +97,19 @@ test('normalizes emails deterministically and masks hints safely across all pref
   const sampleHint = agy.maskEmailHint('alice.one@gmail.com');
   assert.equal(sampleHint.includes('alice'), false);
   assert.equal(sampleHint.includes('alice.one'), false);
+
+  // preferBetterHint: full-domain > legacy, more prefix chars > fewer, tied prefix prefers more total local chars
+  assert.equal(agy.preferBetterHint('al***th@gmail.com', 'a***h@g***'), 'al***th@gmail.com');
+  assert.equal(agy.preferBetterHint('a***h@g***', 'al***th@gmail.com'), 'al***th@gmail.com');
+  assert.equal(agy.preferBetterHint('ab***e@gmail.com', 'a***e@gmail.com'), 'ab***e@gmail.com');
+  assert.equal(agy.preferBetterHint('a***e@gmail.com', 'ab***e@gmail.com'), 'ab***e@gmail.com');
+  assert.equal(agy.preferBetterHint('jo***@gmail.com', 'j***n@gmail.com'), 'jo***@gmail.com');
+  assert.equal(agy.preferBetterHint('j***n@gmail.com', 'jo***@gmail.com'), 'jo***@gmail.com');
+  assert.equal(agy.preferBetterHint('ab***@gmail.com', 'a***@gmail.com'), 'ab***@gmail.com');
+  assert.equal(agy.preferBetterHint('a***@gmail.com', 'ab***@gmail.com'), 'ab***@gmail.com');
+  assert.equal(agy.preferBetterHint('ab***ef@gmail.com', 'ab***e@gmail.com'), 'ab***ef@gmail.com');
+  assert.equal(agy.preferBetterHint('ab***e@gmail.com', 'ab***ef@gmail.com'), 'ab***ef@gmail.com');
+  assert.equal(agy.preferBetterHint('co***wo@example.org', 'co***ne@example.com'), 'co***wo@example.org');
 });
 
 test('splits concurrent agy + agy2 profiles, same-conversation switches, and subagent root_cascade_id', (t) => {
@@ -643,6 +658,42 @@ test('auto-upgrades legacy ***-domain hints in timeline and log cache without so
     ackedAccountsKey: nextAccountsKey
   });
   assert.equal(Object.hasOwn(idle, 'agyAccounts'), false);
+
+  // Switching an OAuth file from a long email to a 2-char email must emit the new short hint (never keep prior account's hint)
+  const shortEmail = 'ab@example.com';
+  const shortKey = agy.accountKeyForEmail(shortEmail);
+  fs.writeFileSync(oauthFile, JSON.stringify({ id_token_email: shortEmail, access_token: 'tok-short-2' }));
+  const switchedTl = agy.sampleAuthSources({ homeDir: home, stateDir, env: {}, platform: 'linux', nowMs: t0 + 240_000 });
+  assert.equal(switchedTl.sources[oauthFile].accountKey, shortKey);
+  assert.equal(switchedTl.sources[oauthFile].hint, 'a***@example.com');
+
+  // Persisted 1-char-prefix 5-char hint (a***e@example.com) auto-upgrades to 2-char-prefix (al***e@example.com) without file changes
+  const fiveEmail = 'alice@example.com';
+  const fiveKey = agy.accountKeyForEmail(fiveEmail);
+  fs.writeFileSync(oauthFile, JSON.stringify({ id_token_email: fiveEmail, access_token: 'tok-five' }));
+  const fiveStat = fs.statSync(oauthFile);
+  agy.resetMemoryCaches(stateDir);
+  fs.writeFileSync(timelineFile, JSON.stringify({
+    version: 1,
+    trackingSinceMs: t0,
+    sources: {
+      [oauthFile]: {
+        kind: 'cli',
+        mtimeMs: fiveStat.mtimeMs,
+        size: fiveStat.size,
+        stamp: `${fiveStat.size}:${fiveStat.mtimeMs}`,
+        accountKey: fiveKey,
+        hint: 'a***e@example.com',
+        observedAtMs: t0
+      }
+    },
+    events: [
+      { tsMs: t0, kind: 'cli', source: 'antigravity-oauth-token', accountKey: fiveKey, hint: 'a***e@example.com' }
+    ]
+  }));
+  const fiveUpgraded = agy.sampleAuthSources({ homeDir: home, stateDir, env: {}, platform: 'linux', nowMs: t0 + 300_000 });
+  assert.equal(fiveUpgraded.sources[oauthFile].hint, 'al***e@example.com');
+  assert.equal(fiveUpgraded.events[0].hint, 'al***e@example.com');
 });
 
 test('discovers and attributes pure Antigravity 2.0 app_storage.json across win32, linux, and darwin with account switching', (t) => {

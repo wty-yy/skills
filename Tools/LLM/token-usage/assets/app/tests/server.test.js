@@ -1719,6 +1719,8 @@ test('safe masked email public display: sanitization, priority ordering, legacy 
   for (const [raw, expected] of [
     ['al***th@example.com', 'al***th@example.com'],
     ['AL***TH@EXAMPLE.COM ', 'al***th@example.com'],
+    ['ab***e@example.com', 'ab***e@example.com'],
+    ['ab***@example.com', 'ab***@example.com'],
     ['j***n@gmail.com', 'j***n@gmail.com'],
     ['a***@gmail.com', 'a***@gmail.com'],
     ['***@gmail.com', '***@gmail.com'],
@@ -1739,6 +1741,14 @@ test('safe masked email public display: sanitization, priority ordering, legacy 
   }
   assert.equal(mergeMaskedEmailHint('al***th@example.com', 'a***h@e***'), 'al***th@example.com', 'upgrades legacy to full-domain');
   assert.equal(mergeMaskedEmailHint('a***h@e***', 'al***th@example.com'), 'al***th@example.com', 'never downgrades full-domain to legacy');
+  assert.equal(mergeMaskedEmailHint('ab***e@gmail.com', 'a***e@gmail.com'), 'ab***e@gmail.com', 'upgrades 1-char prefix 5-char hint to 2-char prefix');
+  assert.equal(mergeMaskedEmailHint('a***e@gmail.com', 'ab***e@gmail.com'), 'ab***e@gmail.com', 'never downgrades 2-char prefix 5-char hint to 1-char prefix');
+  assert.equal(mergeMaskedEmailHint('jo***@gmail.com', 'j***n@gmail.com'), 'jo***@gmail.com', 'upgrades 1-char prefix 4-char hint to 2-char prefix');
+  assert.equal(mergeMaskedEmailHint('j***n@gmail.com', 'jo***@gmail.com'), 'jo***@gmail.com', 'never downgrades 2-char prefix 4-char hint to 1-char prefix');
+  assert.equal(mergeMaskedEmailHint('ab***@gmail.com', 'a***@gmail.com'), 'ab***@gmail.com', 'upgrades 1-char prefix 3-char hint to 2-char prefix');
+  assert.equal(mergeMaskedEmailHint('a***@gmail.com', 'ab***@gmail.com'), 'ab***@gmail.com', 'never downgrades 2-char prefix 3-char hint to 1-char prefix');
+  assert.equal(mergeMaskedEmailHint('ab***ef@gmail.com', 'ab***e@gmail.com'), 'ab***ef@gmail.com', 'prefers more total visible chars on tied prefix');
+  assert.equal(mergeMaskedEmailHint('ab***e@gmail.com', 'ab***ef@gmail.com'), 'ab***ef@gmail.com', 'never downgrades total visible chars on tied prefix');
   assert.equal(mergeMaskedEmailHint('alice@example.com', 'al***th@example.com'), 'al***th@example.com', 'ignores raw email');
   assert.equal(mergeMaskedEmailHint('alice@example.com', 'bob@example.com'), '', 'strips raw emails from both sides');
 
@@ -1932,6 +1942,29 @@ test('safe masked email public display: sanitization, priority ordering, legacy 
   const afterStale = await (await request('/api/public/stats')).json();
   assert.equal(afterStale.accounts.find((a) => a.id === unconfAgyLegacy).alias, 'ch***07@example.com');
   assert.equal(afterStale.quotaWindows.accounts.find((a) => a.id === unconfAgyLegacy).alias, 'ch***07@example.com');
+
+  // Upgraded client uploads 2-char prefix hint (jo***@example.com) for unconfCodexMasked (was j***n@example.com) -> upgrades and resists downgrade!
+  assert.equal((await request('/api/ingest', users[0], {
+    ...payload('mask-dev-1', 5000),
+    quotaWindows: {
+      version: 1,
+      accounts: { [unconfCodexMasked]: { provider: 'codex', hint: 'jo***@example.com', plan: 'Pro' } },
+      windows: [win5h('codex', unconfCodexMasked)]
+    }
+  })).status, 200);
+  const afterShortUpgrade = await (await request('/api/public/stats')).json();
+  assert.equal(afterShortUpgrade.quotaWindows.accounts.find((a) => a.id === unconfCodexMasked).alias, 'jo***@example.com');
+
+  assert.equal((await request('/api/ingest', users[1], {
+    ...payload('mask-dev-old', 100),
+    quotaWindows: {
+      version: 1,
+      accounts: { [unconfCodexMasked]: { provider: 'codex', hint: 'j***n@example.com', plan: 'Pro' } },
+      windows: [win5h('codex', unconfCodexMasked)]
+    }
+  })).status, 200);
+  const afterShortStale = await (await request('/api/public/stats')).json();
+  assert.equal(afterShortStale.quotaWindows.accounts.find((a) => a.id === unconfCodexMasked).alias, 'jo***@example.com');
 });
 
 test('exact client version tracking persists, validates headers, exposes v1/v2 public stats, avoids steady writes, and cleans up on DELETE', async (t) => {

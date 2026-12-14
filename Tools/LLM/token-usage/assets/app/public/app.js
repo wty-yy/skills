@@ -3787,12 +3787,22 @@ function syncUsageQuotaOverlayControl() {
     return;
   }
   wrap.hidden = false;
-  const selectKey = `${state.lang}|${avail.map((a) => `${a.id}:${a.alias}`).join('\0')}`;
+  const selectKey = `${state.lang}|${avail.map((a) => `${a.id}:${a.alias}:${a.provider || ''}`).join('\0')}`;
   if (selectKey !== lastQuotaOverlaySelectKey) {
     lastQuotaOverlaySelectKey = selectKey;
+    const aliasCounts = new Map();
+    for (const acct of avail) {
+      aliasCounts.set(acct.alias, (aliasCounts.get(acct.alias) || 0) + 1);
+    }
     const opts = [`<option value="auto">${esc(t('Auto'))}</option>`];
     for (const acct of avail) {
-      const label = /\(7d\)\s*$/i.test(acct.alias) ? acct.alias : `${acct.alias} (7d)`;
+      const provTag = (aliasCounts.get(acct.alias) || 0) > 1 ? quotaProviderBadge(acct.provider) : '';
+      let label;
+      if (/\(7d\)\s*$/i.test(acct.alias)) {
+        label = provTag ? acct.alias.replace(/\s*\(7d\)\s*$/i, ` · ${provTag} (7d)`) : acct.alias;
+      } else {
+        label = provTag ? `${acct.alias} · ${provTag} (7d)` : `${acct.alias} (7d)`;
+      }
       opts.push(`<option value="${esc(acct.id)}">${esc(label)}</option>`);
     }
     opts.push(`<option value="off">${esc(t('Off'))}</option>`);
@@ -4374,8 +4384,9 @@ function getProfileLiveQuotaEntries(userId = state.user, nowSec = Math.floor(Dat
 
 function buildCompactQuotaChipTooltip(meta, badges, isAgyShare) {
   const lines = [];
+  const provTag = quotaProviderBadge(meta.provider);
   const plan = meta.plan || badges.find((b) => b.plan)?.plan || '';
-  lines.push(plan ? `${meta.alias} · ${plan}` : meta.alias);
+  lines.push([meta.alias, provTag, plan].filter(Boolean).join(' · '));
   for (const b of badges) {
     const dt = formatQuotaIsoDateTime(b.resetSec);
     if (state.lang === 'zh') {
@@ -4434,15 +4445,29 @@ function renderProfileQuotaRow(nowSec = Math.floor(Date.now() / 1000)) {
     if (entries.length > 0) {
       const inlineEntries = entries.slice(0, PROFILE_QUOTA_MAX_INLINE);
       overflowEntries = entries.slice(PROFILE_QUOTA_MAX_INLINE);
+      const inlineAliasProviders = new Map();
+      for (const entry of inlineEntries) {
+        const key = formatCompactQuotaAlias(entry.meta.alias);
+        let provs = inlineAliasProviders.get(key);
+        if (!provs) {
+          provs = new Set();
+          inlineAliasProviders.set(key, provs);
+        }
+        provs.add(entry.meta.provider || '');
+      }
       const inlineHtml = inlineEntries.map(({ accountId, meta, badges }) => {
         const primary = badges.find((b) => b.kind === '7d') || badges[0];
         const shortAlias = formatCompactQuotaAlias(meta.alias);
+        const provTag = (inlineAliasProviders.get(shortAlias)?.size || 0) > 1 ? quotaProviderBadge(meta.provider) : '';
         const isAgyShare = meta.provider === 'antigravity' && accountById.has(accountId);
         const isActive = isProfileQuotaEntryActive({ accountId, meta });
         const tip = buildCompactQuotaChipTooltip(meta, badges, isAgyShare);
+        const acctHtml = provTag
+          ? `${esc(shortAlias)}<span class="quota-live-pill-provider-sep" aria-hidden="true"> · </span><span class="quota-live-pill-provider">${esc(provTag)}</span>:`
+          : `${esc(shortAlias)}:`;
         return `<button type="button" class="quota-live-pill is-clickable tone-${primary.tone}${isActive ? ' is-active' : ''}" data-profile-quota-account="${esc(accountId)}" data-profile-quota-provider="${esc(meta.provider)}" title="${esc(tip)}">`
           + `<i class="quota-live-pill-dot" aria-hidden="true"></i>`
-          + `<span class="quota-live-pill-acct">${esc(shortAlias)}:</span> `
+          + `<span class="quota-live-pill-acct">${acctHtml}</span> `
           + `<strong class="quota-live-pill-val">${esc(primary.valPart)}</strong> `
           + `<span class="quota-live-pill-reset">· ${esc(primary.countdownStr)}</span>`
           + `</button>`;
@@ -4546,11 +4571,20 @@ function renderQuotaCyclesStrip({ containerEl, kind, series, bands, selectedKey,
     containerEl.innerHTML = '';
     return;
   }
+  const formatCycleStripAlias = (meta) => {
+    const provs = new Set(
+      (state.data?.quotaWindows?.accounts || [])
+        .filter((a) => a && a.alias === meta.alias)
+        .map((a) => a.provider || '')
+    );
+    const provTag = provs.size > 1 ? quotaProviderBadge(meta.provider) : '';
+    return provTag ? `${meta.alias} · ${provTag}` : meta.alias;
+  };
   if (!hasBands) {
     const meta = quotaAccountMeta(liveAcctId);
     containerEl.hidden = false;
     containerEl.innerHTML = `<div class="quota-cycles-head is-live-only">`
-      + `<div class="quota-cycles-title"><span class="quota-cycles-label">${esc(meta.alias)}</span></div>`
+      + `<div class="quota-cycles-title"><span class="quota-cycles-label">${esc(formatCycleStripAlias(meta))}</span></div>`
       + liveBadgesHtml
       + `</div>`;
     return;
@@ -4588,7 +4622,7 @@ function renderQuotaCyclesStrip({ containerEl, kind, series, bands, selectedKey,
   containerEl.hidden = false;
   containerEl.innerHTML = `<div class="quota-cycles-head">`
     + `<div class="quota-cycles-title">`
-    + `<span class="quota-cycles-label">${esc(t('Reset cycles'))} · ${esc(meta.alias)} (7d)</span>`
+    + `<span class="quota-cycles-label">${esc(t('Reset cycles'))} · ${esc(formatCycleStripAlias(meta))} (7d)</span>`
     + (countHint ? `<span class="quota-cycles-count">${esc(countHint)}</span>` : '')
     + `</div>`
     + liveBadgesHtml

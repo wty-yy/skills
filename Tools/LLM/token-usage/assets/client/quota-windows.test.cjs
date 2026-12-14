@@ -100,14 +100,33 @@ test('Codex window classification, pool normalization, deterministic hashing, an
   for (const [raw, expected] of [
     ['x@example.com', '***@example.com'],
     ['ab@example.com', 'a***@example.com'],
-    ['abc@example.com', 'a***@example.com'],
-    ['john@example.com', 'j***n@example.com'],
-    ['alice@example.com', 'a***e@example.com'],
+    ['abc@example.com', 'ab***@example.com'],
+    ['abcd@example.com', 'ab***@example.com'],
+    ['john@example.com', 'jo***@example.com'],
+    ['alice@example.com', 'al***e@example.com'],
+    ['abcde@example.com', 'ab***e@example.com'],
     ['abcdef@example.com', 'ab***ef@example.com'],
     ['alice.smith@example.com', 'al***th@example.com']
   ]) {
     assert.equal(qw.maskEmailHint(raw), expected);
     assert.equal(qw.maskEmailHint(raw), agy.maskEmailHint(raw));
+  }
+
+  // preferBetterHint matches agy-accounts.cjs and never downgrades 2-char prefix hints
+  for (const [incoming, existing, expected] of [
+    ['al***th@gmail.com', 'a***h@g***', 'al***th@gmail.com'],
+    ['a***h@g***', 'al***th@gmail.com', 'al***th@gmail.com'],
+    ['ab***e@gmail.com', 'a***e@gmail.com', 'ab***e@gmail.com'],
+    ['a***e@gmail.com', 'ab***e@gmail.com', 'ab***e@gmail.com'],
+    ['jo***@gmail.com', 'j***n@gmail.com', 'jo***@gmail.com'],
+    ['j***n@gmail.com', 'jo***@gmail.com', 'jo***@gmail.com'],
+    ['ab***@gmail.com', 'a***@gmail.com', 'ab***@gmail.com'],
+    ['a***@gmail.com', 'ab***@gmail.com', 'ab***@gmail.com'],
+    ['ab***ef@gmail.com', 'ab***e@gmail.com', 'ab***ef@gmail.com'],
+    ['ab***e@gmail.com', 'ab***ef@gmail.com', 'ab***ef@gmail.com']
+  ]) {
+    assert.equal(qw.preferBetterHint(incoming, existing), expected);
+    assert.equal(qw.preferBetterHint(incoming, existing), agy.preferBetterHint(incoming, existing));
   }
 
   // Monotonic upper envelope + thinning <= 20 for 5h and <= 36 for 7d

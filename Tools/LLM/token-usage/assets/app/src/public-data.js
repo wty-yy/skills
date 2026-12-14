@@ -53,12 +53,28 @@ function sanitizeMaskedEmailHint(value) {
   return '';
 }
 
+function maskedHintLocalScores(hint) {
+  const at = hint.indexOf('@');
+  if (at <= 0) return [0, 0];
+  const local = hint.slice(0, at);
+  const stars = local.indexOf('***');
+  if (stars < 0) return [0, 0];
+  return [stars, local.length - 3];
+}
+
 function mergeMaskedEmailHint(incoming, existing) {
   const next = sanitizeMaskedEmailHint(incoming);
   const prev = sanitizeMaskedEmailHint(existing);
   if (!next) return prev;
   if (!prev) return next;
-  if (isFullDomainMaskedHint(prev) && !isFullDomainMaskedHint(next)) return prev;
+  const nextFull = isFullDomainMaskedHint(next);
+  const prevFull = isFullDomainMaskedHint(prev);
+  if (prevFull && !nextFull) return prev;
+  if (nextFull && prevFull) {
+    const [nextPre, nextTot] = maskedHintLocalScores(next);
+    const [prevPre, prevTot] = maskedHintLocalScores(prev);
+    if (prevPre > nextPre || (prevPre === nextPre && prevTot > nextTot)) return prev;
+  }
   return next;
 }
 

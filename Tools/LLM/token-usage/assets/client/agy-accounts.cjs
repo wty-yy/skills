@@ -74,10 +74,41 @@ function isFullDomainMaskedHint(hint) {
   return !domain.startsWith('.') && !domain.includes('..');
 }
 
+function maskedHintLocalScores(hint) {
+  const at = hint.indexOf('@');
+  if (at <= 0) return [0, 0];
+  const local = hint.slice(0, at);
+  const stars = local.indexOf('***');
+  if (stars < 0) return [0, 0];
+  return [stars, local.length - 3];
+}
+
+function isUpgradeableHint(hint) {
+  if (isLegacyMaskedHint(hint)) return true;
+  if (!isFullDomainMaskedHint(hint)) return false;
+  const [prefix, total] = maskedHintLocalScores(hint);
+  return prefix === 1 && total > 1;
+}
+
+function isStrictlyBetterHint(incoming, existing) {
+  if (!incoming || !isFullDomainMaskedHint(incoming)) return false;
+  if (!existing || !isFullDomainMaskedHint(existing)) return true;
+  const [incPre, incTot] = maskedHintLocalScores(incoming);
+  const [extPre, extTot] = maskedHintLocalScores(existing);
+  return incPre > extPre || (incPre === extPre && incTot > extTot);
+}
+
 function preferBetterHint(incoming, existing) {
   if (!incoming) return existing || '';
   if (!existing) return incoming;
-  if (isFullDomainMaskedHint(existing) && !isFullDomainMaskedHint(incoming)) return existing;
+  const incFull = isFullDomainMaskedHint(incoming);
+  const extFull = isFullDomainMaskedHint(existing);
+  if (extFull && !incFull) return existing;
+  if (incFull && extFull) {
+    const [incPre, incTot] = maskedHintLocalScores(incoming);
+    const [extPre, extTot] = maskedHintLocalScores(existing);
+    if (extPre > incPre || (extPre === incPre && extTot > incTot)) return existing;
+  }
   return incoming;
 }
 
@@ -90,9 +121,11 @@ function maskEmailHint(email) {
   let maskedLocal;
   if (local.length >= 6) {
     maskedLocal = local.slice(0, 2) + '***' + local.slice(-2);
-  } else if (local.length >= 4) {
-    maskedLocal = local[0] + '***' + local[local.length - 1];
-  } else if (local.length >= 2) {
+  } else if (local.length === 5) {
+    maskedLocal = local.slice(0, 2) + '***' + local.slice(-1);
+  } else if (local.length >= 3) {
+    maskedLocal = local.slice(0, 2) + '***';
+  } else if (local.length === 2) {
     maskedLocal = local[0] + '***';
   } else {
     maskedLocal = '***';
@@ -450,13 +483,13 @@ function upgradeTimelineLegacyHints(timeline, accountKey, hint) {
   if (!accountKey || !hint || !isFullDomainMaskedHint(hint)) return false;
   let upgraded = false;
   for (const ev of timeline.events || []) {
-    if (ev && ev.accountKey === accountKey && isLegacyMaskedHint(ev.hint)) {
+    if (ev && ev.accountKey === accountKey && isStrictlyBetterHint(hint, ev.hint)) {
       ev.hint = hint;
       upgraded = true;
     }
   }
   for (const src of Object.values(timeline.sources || {})) {
-    if (src && src.accountKey === accountKey && isLegacyMaskedHint(src.hint)) {
+    if (src && src.accountKey === accountKey && isStrictlyBetterHint(hint, src.hint)) {
       src.hint = hint;
       upgraded = true;
     }
@@ -492,7 +525,7 @@ function sampleAuthSources(options = {}) {
   for (let i = 0; i < ideCandidates.length; i += 1) {
     const { filePath, info } = ideCandidates[i];
     const prev = timeline.sources[filePath];
-    const needsHintUpgrade = Boolean(prev && isLegacyMaskedHint(prev.hint));
+    const needsHintUpgrade = Boolean(prev && isUpgradeableHint(prev.hint));
     const stampUnchanged = Boolean(
       prev && (prev.stamp ? prev.stamp === info.stamp : (prev.mtimeMs === info.mtimeMs && prev.size === info.size))
     );
@@ -516,7 +549,8 @@ function sampleAuthSources(options = {}) {
 
     const hint = maskEmailHint(email);
     const changed = Boolean(!prev || prev.accountKey !== accountKey);
-    const resolvedHint = preferBetterHint(hint, prev?.hint || '');
+    const prevHintForAccount = prev && prev.accountKey === accountKey ? (prev.hint || '') : '';
+    const resolvedHint = preferBetterHint(hint, prevHintForAccount);
     const hintChanged = Boolean(resolvedHint && prev && prev.accountKey === accountKey && prev.hint !== resolvedHint);
     timeline.sources[filePath] = {
       kind: 'ide',
@@ -550,7 +584,7 @@ function sampleAuthSources(options = {}) {
     const info = sourceStatWithWal('cli', filePath);
     if (!info) return;
     const prev = timeline.sources[filePath];
-    const needsHintUpgrade = Boolean(prev && isLegacyMaskedHint(prev.hint));
+    const needsHintUpgrade = Boolean(prev && isUpgradeableHint(prev.hint));
     if (prev && !needsHintUpgrade) {
       if (prev.stamp ? prev.stamp === info.stamp : (prev.mtimeMs === info.mtimeMs && prev.size === info.size)) {
         return;
@@ -560,7 +594,8 @@ function sampleAuthSources(options = {}) {
     const accountKey = accountKeyForEmail(email);
     const hint = maskEmailHint(email);
     const changed = Boolean(accountKey && (!prev || prev.accountKey !== accountKey));
-    const resolvedHint = preferBetterHint(hint, prev?.hint || '');
+    const prevHintForAccount = prev && (!accountKey || prev.accountKey === accountKey) ? (prev.hint || '') : '';
+    const resolvedHint = preferBetterHint(hint, prevHintForAccount);
     const hintChanged = Boolean(resolvedHint && prev && prev.accountKey === accountKey && prev.hint !== resolvedHint);
     timeline.sources[filePath] = {
       kind: 'cli',
@@ -612,7 +647,8 @@ function recordObservedIdeAccount(options = {}) {
   const sourceKey = 'rpc:antigravity';
   const prev = timeline.sources[sourceKey];
   const hint = maskEmailHint(normalized);
-  const resolvedHint = preferBetterHint(hint, prev?.hint || '');
+  const prevHintForAccount = prev && prev.accountKey === accountKey ? (prev.hint || '') : '';
+  const resolvedHint = preferBetterHint(hint, prevHintForAccount);
   const sourceChanged = !prev || prev.accountKey !== accountKey || prev.hint !== resolvedHint;
   const latestIde = latestIdeEvent(timeline);
   const eventNeeded = !latestIde || latestIde.accountKey !== accountKey;
@@ -1408,7 +1444,7 @@ function scanAgyAccounts(options = {}) {
       let cached = cache.logs[fp];
       const hasLegacyLogHint = Boolean(
         cached?.accounts
-        && Object.values(cached.accounts).some((m) => isLegacyMaskedHint(m?.hint))
+        && Object.values(cached.accounts).some((m) => isUpgradeableHint(m?.hint))
       );
       if (!cached || cached.mtimeMs !== stat.mtimeMs || cached.size !== stat.size || hasLegacyLogHint) {
         const parsed = parseCliLogFile(fp);
@@ -2026,6 +2062,7 @@ module.exports = {
   normalizeEmail,
   accountKeyForEmail,
   maskEmailHint,
+  preferBetterHint,
   compactRespId,
   databaseStamp,
   discoverAgySources,

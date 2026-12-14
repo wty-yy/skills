@@ -63,6 +63,8 @@ class PublishTests(unittest.TestCase):
         # Strictly masked full-domain email labels and legacy transition labels pass in public aliases
         for safe_alias in [
             'al***th@example.com',
+            'ab***e@example.com',
+            'ab***@example.com',
             'j***n@example.com',
             'a***@example.com',
             '***@example.com',

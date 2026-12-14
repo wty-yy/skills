@@ -113,10 +113,41 @@ function isFullDomainMaskedHint(hint) {
   return !domain.startsWith('.') && !domain.includes('..');
 }
 
+function maskedHintLocalScores(hint) {
+  const at = hint.indexOf('@');
+  if (at <= 0) return [0, 0];
+  const local = hint.slice(0, at);
+  const stars = local.indexOf('***');
+  if (stars < 0) return [0, 0];
+  return [stars, local.length - 3];
+}
+
+function isUpgradeableHint(hint) {
+  if (isLegacyMaskedHint(hint)) return true;
+  if (!isFullDomainMaskedHint(hint)) return false;
+  const [prefix, total] = maskedHintLocalScores(hint);
+  return prefix === 1 && total > 1;
+}
+
+function isStrictlyBetterHint(incoming, existing) {
+  if (!incoming || !isFullDomainMaskedHint(incoming)) return false;
+  if (!existing || !isFullDomainMaskedHint(existing)) return true;
+  const [incPre, incTot] = maskedHintLocalScores(incoming);
+  const [extPre, extTot] = maskedHintLocalScores(existing);
+  return incPre > extPre || (incPre === extPre && incTot > extTot);
+}
+
 function preferBetterHint(incoming, existing) {
   if (!incoming) return existing || '';
   if (!existing) return incoming;
-  if (isFullDomainMaskedHint(existing) && !isFullDomainMaskedHint(incoming)) return existing;
+  const incFull = isFullDomainMaskedHint(incoming);
+  const extFull = isFullDomainMaskedHint(existing);
+  if (extFull && !incFull) return existing;
+  if (incFull && extFull) {
+    const [incPre, incTot] = maskedHintLocalScores(incoming);
+    const [extPre, extTot] = maskedHintLocalScores(existing);
+    if (extPre > incPre || (extPre === incPre && extTot > incTot)) return existing;
+  }
   return incoming;
 }
 
@@ -131,9 +162,11 @@ function maskEmailHint(email) {
   let maskedLocal;
   if (local.length >= 6) {
     maskedLocal = local.slice(0, 2) + '***' + local.slice(-2);
-  } else if (local.length >= 4) {
-    maskedLocal = local[0] + '***' + local[local.length - 1];
-  } else if (local.length >= 2) {
+  } else if (local.length === 5) {
+    maskedLocal = local.slice(0, 2) + '***' + local.slice(-1);
+  } else if (local.length >= 3) {
+    maskedLocal = local.slice(0, 2) + '***';
+  } else if (local.length === 2) {
     maskedLocal = local[0] + '***';
   } else {
     maskedLocal = '***';
@@ -1883,7 +1916,7 @@ async function collectAgyQuotaWindows(options = {}) {
       const cached = state.log429Cache[fp];
       const hasLegacyAnchorHint = Boolean(
         Array.isArray(cached?.anchors)
-        && cached.anchors.some((a) => isLegacyMaskedHint(a?.hint))
+        && cached.anchors.some((a) => isUpgradeableHint(a?.hint))
       );
       if (!cached || cached.mtimeMs !== stat.mtimeMs || cached.size !== stat.size || hasLegacyAnchorHint) {
         const anchors = parseLog429File(fp, getFallbackEmail());
@@ -1932,10 +1965,10 @@ async function collectAgyQuotaWindows(options = {}) {
     }
   }
 
-  // One-time local auth fallback upgrade if any persisted account still holds a legacy ***-domain hint
+  // One-time local auth fallback upgrade if any persisted account still holds a legacy or short-prefix hint
   if (
     !mem.legacyHintUpgradeDone
-    && Object.values(state.accounts || {}).some((acct) => isLegacyMaskedHint(acct?.hint))
+    && Object.values(state.accounts || {}).some((acct) => isUpgradeableHint(acct?.hint))
   ) {
     mem.legacyHintUpgradeDone = true;
     const localEmails = [];
@@ -1953,9 +1986,9 @@ async function collectAgyQuotaWindows(options = {}) {
     for (const email of localEmails) {
       const k = agyAccountKey(email);
       const acct = k ? state.accounts[k] : null;
-      if (!acct || !isLegacyMaskedHint(acct.hint)) continue;
+      if (!acct) continue;
       const upgraded = maskEmailHint(email);
-      if (upgraded && upgraded !== acct.hint) {
+      if (isStrictlyBetterHint(upgraded, acct.hint)) {
         acct.hint = upgraded;
         stateDirty = true;
       }
@@ -2219,6 +2252,7 @@ module.exports = {
   agyAccountKey,
   codexAccountKey,
   maskEmailHint,
+  preferBetterHint,
   decodeJwtPayload,
   classifyCodexWindowMin,
   formatCodexPlan,

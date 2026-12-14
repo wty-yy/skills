@@ -2152,6 +2152,16 @@ h1 {
   flex-shrink: 0;
 }
 
+.quota-live-pill-provider-sep {
+  color: var(--text-muted);
+  font-weight: 500;
+}
+
+.quota-live-pill-provider {
+  color: var(--text-secondary);
+  font-weight: 500;
+}
+
 .quota-live-pill.tone-ok {
   background: var(--success-soft);
   border-color: var(--success-border);
