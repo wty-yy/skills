@@ -125,6 +125,8 @@ const ZH = {
   "Usage grouping": "趋势分组",
   "Device activity for the selected range.": "按设备查看所选范围内的使用趋势。",
   "Tool activity for the selected range.": "按工具查看所选范围内的使用趋势。",
+  "Account": "账号",
+  "Account activity for the selected range.": "按账号查看所选范围内的使用趋势。",
   "AGY account": "AGY 账号",
   "AGY account activity for the selected range.": "按脱敏 AGY 账号查看所选范围内的使用趋势。",
   "Monthly share": "月度占比",
@@ -183,7 +185,12 @@ const ZH = {
   "Clear selection": "取消选中",
   "Reset at": "重置",
   "Click to view Monthly Share": "点击查看月度占比与重置周期",
-  "Click to overlay 7d reset cycles on Usage chart": "点击在用量趋势图叠加 7d 重置区间"
+  "Click to overlay 7d reset cycles on Usage chart": "点击在用量趋势图叠加 7d 重置区间",
+  "More active accounts": "其他活跃账号",
+  "Outdated": "待更新",
+  "Legacy": "旧版",
+  "Client version": "客户端版本",
+  "Up to date": "最新"
 };
 const t = (value) => state.lang === 'zh' ? ZH[value] || value : value;
 
@@ -225,6 +232,8 @@ const ICON_SUN = '<svg aria-hidden="true" class="btn-icon" viewBox="0 0 16 16" f
 const ICON_MOON = '<svg aria-hidden="true" class="btn-icon" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><path d="M13.2 10.2A5.5 5.5 0 0 1 5.8 2.8a5.5 5.5 0 1 0 7.4 7.4Z"/></svg>';
 const ICON_SHARE = '<svg aria-hidden="true" class="btn-icon" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><path d="M6.5 9.5 13 3"/><path d="M9 3h4v4"/><path d="M12.5 9.5v3a1 1 0 0 1-1 1h-8a1 1 0 0 1-1-1v-8a1 1 0 0 1 1-1h3"/></svg>';
 const ICON_CHECK = '<svg aria-hidden="true" class="btn-icon" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M3.2 8.5 6.4 11.6 12.8 4.8"/></svg>';
+const ICON_CHEVRON = '<svg aria-hidden="true" class="ui-chevron" viewBox="0 0 12 12" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><path d="M3 4.5 6 7.5l3-3"/></svg>';
+const ICON_MENU_CHECK = '<svg aria-hidden="true" viewBox="0 0 14 14" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M2.8 7.4 5.7 10.3 11.4 4.2"/></svg>';
 const USER_COLORS = ['#3b82f6', '#a855f7', '#14b8a6', '#f59e0b', '#ec4899', '#22c55e', '#f97316', '#06b6d4', '#8b5cf6', '#eab308'];
 const reducedMotion = () => Boolean(window.matchMedia?.('(prefers-reduced-motion: reduce)').matches);
 const numAnims = new Map();
@@ -282,6 +291,17 @@ let lastUsageCycleStripKey = '';
 let lastShareCycleStripKey = '';
 let lastProfileQuotaHtml = '';
 let lastProfileQuotaVisible = false;
+let lastProfileQuotaOverflowEntries = [];
+let lastQuotaMoreMenuHtml = '';
+let openPopoverKind = '';
+let popoverOpenRaf = 0;
+const customSelectMap = new Map();
+let activeSelectEntry = null;
+let activeSelectOptionBtns = [];
+let activeSelectHighlightIdx = -1;
+let selectTypeaheadBuf = '';
+let selectTypeaheadTimer = 0;
+const PROFILE_QUOTA_MAX_INLINE = 3;
 const dirtyViews = { usage: true, models: true, share: true };
 const dirtyUsage = { heat: true, day: true, chart: true, details: true };
 
@@ -465,6 +485,7 @@ const VALID_PERIODS = ['lifetime', '30d', '7d', 'month', 'last-month'];
 const VALID_HEAT_VIEWS = ['2d', '3d'];
 const VALID_METRICS = ['tokens', 'cost'];
 const VALID_CHART_GROUPS = ['model', 'device', 'client', 'account'];
+const VALID_OVERVIEW_CHART_GROUPS = ['user', 'account'];
 const VALID_MODEL_SORTS = ['model', 'tokens', 'cost', 'cache', 'share'];
 const VALID_MODEL_ORDERS = ['asc', 'desc'];
 const VALID_CURVE_MODES = ['daily', 'cumulative'];
@@ -552,6 +573,7 @@ const initialMetric = VALID_METRICS.includes(prefs?.metric) ? prefs.metric : 'to
 const initialAverage = typeof prefs?.average === 'boolean' ? prefs.average : false;
 const initialNewest = typeof prefs?.newest === 'boolean' ? prefs.newest : false;
 const initialChartGroup = VALID_CHART_GROUPS.includes(prefs?.chartGroup) ? prefs.chartGroup : 'model';
+const initialOverviewChartGroup = VALID_OVERVIEW_CHART_GROUPS.includes(prefs?.overviewChartGroup) ? prefs.overviewChartGroup : 'user';
 const initialProvider = typeof prefs?.provider === 'string' && prefs.provider ? prefs.provider : 'all';
 const initialShowAllLegend = typeof prefs?.showAllLegend === 'boolean' ? prefs.showAllLegend : false;
 const initialModelSort = VALID_MODEL_SORTS.includes(prefs?.modelSort) ? prefs.modelSort : 'tokens';
@@ -602,6 +624,7 @@ const state = {
   newest: initialNewest,
   provider: initialProvider,
   chartGroup: initialChartGroup,
+  overviewChartGroup: initialOverviewChartGroup,
   showAllLegend: initialShowAllLegend,
   hiddenSeriesByKey: sanitizeHiddenSeriesByKey(prefs?.hiddenSeriesByKey),
   hiddenSeries: new Set(),
@@ -640,7 +663,9 @@ lastTab = state.tab;
 lastUserForControls = state.user;
 
 function legendContextKey() {
-  if (state.user === 'all') return 'overview';
+  if (state.user === 'all') {
+    return state.overviewChartGroup === 'account' ? 'overview:account' : `overview:${state.provider}`;
+  }
   const prov = state.chartGroup === 'account' ? 'all' : state.provider;
   return `user:${state.user}:${state.chartGroup}:${prov}`;
 }
@@ -677,6 +702,7 @@ function savePrefs() {
     average: state.average,
     newest: state.newest,
     chartGroup: state.chartGroup,
+    overviewChartGroup: state.overviewChartGroup,
     provider: state.provider,
     showAllLegend: state.showAllLegend,
     modelSort: state.modelSort,
@@ -752,13 +778,14 @@ function syncUrl() {
 function syncFormInputsFromState() {
   if ($('heat-color')) $('heat-color').value = state.color;
   if ($('chart-display')) $('chart-display').value = state.average ? 'average' : 'daily';
-  if ($('chart-group')) $('chart-group').value = state.chartGroup;
+  syncChartGroupControl();
   if ($('newest-first')) $('newest-first').checked = state.newest;
   if ($('share-show-cycles')) $('share-show-cycles').checked = state.shareShowCycles;
   const overlayEl = $('chart-quota-overlay');
   if (overlayEl && [...overlayEl.options].some((o) => o.value === state.chartQuotaOverlay)) {
     overlayEl.value = state.chartQuotaOverlay;
   }
+  syncAllCustomSelects();
 }
 
 restoreHiddenSeriesForContext();
@@ -1087,7 +1114,7 @@ const deviceColor = (id) => {
 };
 const accountAlias = (id) => {
   if (id === 'unattributed') return t('Unattributed');
-  return accountById.get(id)?.alias || id;
+  return accountById.get(id)?.alias || quotaAccountById.get(id)?.alias || id;
 };
 const accountColor = (id) => {
   if (id === 'unattributed') return '#737e90';
@@ -1099,14 +1126,40 @@ const userHasAgyAccounts = (userId) => {
   const daily = state.data?.history?.[userId]?.accounts?.daily;
   return Boolean(daily && Object.keys(daily).length > 0);
 };
+const anyUserHasAccounts = () => (state.data?.users || []).some((u) => userHasAgyAccounts(u.id));
+const isOverviewAccountMode = () => state.user === 'all' && state.overviewChartGroup === 'account' && anyUserHasAccounts();
+function syncChartGroupControl() {
+  const wrap = $('chart-group-wrap');
+  const select = $('chart-group');
+  if (!wrap || !select) return;
+  const isOverview = state.user === 'all';
+  const hasAccounts = isOverview ? anyUserHasAccounts() : userHasAgyAccounts(state.user);
+  const optUser = $('chart-group-user');
+  const optModel = $('chart-group-model');
+  const optDevice = $('chart-group-device');
+  const optClient = $('chart-group-client');
+  const optAccount = $('chart-group-account');
+  if (optUser) optUser.hidden = !isOverview;
+  if (optModel) optModel.hidden = isOverview;
+  if (optDevice) optDevice.hidden = isOverview;
+  if (optClient) optClient.hidden = isOverview;
+  if (optAccount) optAccount.hidden = !hasAccounts;
+  wrap.hidden = isOverview && !hasAccounts;
+  const effectiveVal = isOverview
+    ? (hasAccounts && VALID_OVERVIEW_CHART_GROUPS.includes(state.overviewChartGroup) ? state.overviewChartGroup : 'user')
+    : (VALID_CHART_GROUPS.includes(state.chartGroup) && (state.chartGroup !== 'account' || hasAccounts) ? state.chartGroup : 'model');
+  select.value = effectiveVal;
+  select.setAttribute('aria-label', t('Usage grouping'));
+  syncCustomSelect(select);
+}
 const chartLabel = (label) => {
-  if (state.user === 'all') return userById.get(label)?.name || label;
+  if (state.user === 'all') return isOverviewAccountMode() ? accountAlias(label) : (userById.get(label)?.name || label);
   if (state.chartGroup === 'device') return deviceById.get(label)?.name || label;
   if (state.chartGroup === 'account') return accountAlias(label);
   return LABELS[label] || t(label);
 };
 const chartColor = (label) => {
-  if (state.user === 'all') return userColor(label);
+  if (state.user === 'all') return isOverviewAccountMode() ? accountColor(label) : userColor(label);
   if (state.chartGroup === 'device') return deviceColor(label);
   if (state.chartGroup === 'account') return accountColor(label);
   return color(label);
@@ -1265,6 +1318,7 @@ function renderProfile({ syncNav = true, skipStats = false } = {}) {
   }
   $('device-select').value = state.device;
   $('device-select').setAttribute('aria-label', t('Device filter'));
+  syncCustomSelect($('device-select'));
   if (skipStats) return { sameUsers };
   $('profile-name').textContent = people ? 'Token Usage' : selected[0].name;
   $('profile-avatar').textContent = people ? 'T' : Array.from(selected[0].name)[0].toUpperCase();
@@ -1655,6 +1709,8 @@ function renderHeat() {
     $('heat-year').innerHTML = '<option value="recent">' + t('Recent year') + '</option>' + years.map((year) => `<option>${year}</option>`).join('');
   }
   $('heat-year').value = state.year;
+  syncCustomSelect($('heat-year'));
+  syncCustomSelect($('heat-color'));
 
   let peak = 0;
   for (let i = 0; i < days.length; i++) {
@@ -1820,17 +1876,43 @@ function renderDay() {
 }
 
 function chartData() {
-  const key = `${dataVersion}|${state.user}|${state.device}|${state.period}|${state.metric}|${state.average}|${state.newest}|${state.provider}|${state.chartGroup}|${today()}`;
+  const key = `${dataVersion}|${state.user}|${state.device}|${state.period}|${state.metric}|${state.average}|${state.newest}|${state.provider}|${state.chartGroup}|${state.overviewChartGroup}|${today()}`;
   if (key === chartDataCacheKey && chartDataCacheVal) return chartDataCacheVal;
   const history = mergeRows(), [start, end] = bounds(), dates = [];
   for (let day = start; day <= end; day = shift(day, 1)) dates.push(day);
   const labels = new Map();
+  const overviewAccountMode = isOverviewAccountMode();
   const deviceMode = state.user !== 'all' && state.chartGroup === 'device';
   const clientMode = state.user !== 'all' && state.chartGroup === 'client';
   const accountMode = state.user !== 'all' && state.chartGroup === 'account' && userHasAgyAccounts(state.user);
   const selectedUsers = users();
   const selectedDevices = deviceMode ? selectedUsers.flatMap((user) => user.devices) : [];
   const deviceMaps = deviceMode ? new Map(selectedDevices.map((device) => [device.id, new Map((device.history?.daily || []).map((entry) => [entry.date, entry]))])) : null;
+  let overviewAccountMaps = null;
+  if (overviewAccountMode) {
+    overviewAccountMaps = new Map();
+    for (const user of selectedUsers) {
+      const uAcctDaily = state.data.history[user.id]?.accounts?.daily;
+      if (!uAcctDaily) continue;
+      for (const [acctId, list] of Object.entries(uAcctDaily)) {
+        let dateMap = overviewAccountMaps.get(acctId);
+        if (!dateMap) {
+          dateMap = new Map();
+          overviewAccountMaps.set(acctId, dateMap);
+        }
+        for (const entry of list || []) {
+          if (!entry?.date) continue;
+          let acc = dateMap.get(entry.date);
+          if (!acc) {
+            acc = { tokens: 0, cost: 0 };
+            dateMap.set(entry.date, acc);
+          }
+          acc.tokens += entry.tokens || 0;
+          acc.cost += entry.cost || 0;
+        }
+      }
+    }
+  }
   const accountDaily = accountMode ? (state.data.history[state.user]?.accounts?.daily || {}) : null;
   const accountMaps = accountMode ? new Map(Object.entries(accountDaily).map(([acctId, list]) => [acctId, new Map((list || []).map((entry) => [entry.date, entry]))])) : null;
   const metricKey = state.metric;
@@ -1846,7 +1928,12 @@ function chartData() {
       costBySeries[label] = cVal;
       values[label] = metricKey === 'cost' ? cVal : tVal;
     };
-    if (state.user === 'all') {
+    if (overviewAccountMode) {
+      for (const [acctId, map] of overviewAccountMaps.entries()) {
+        const src = map.get(date);
+        addSeriesPair(acctId, src?.tokens || 0, src?.cost || 0);
+      }
+    } else if (state.user === 'all') {
       for (const user of selectedUsers) {
         const entry = row?.perUser[user.id];
         const src = state.provider === 'all' ? entry : entry?.perClient?.[state.provider];
@@ -1937,9 +2024,13 @@ function measureChartRect() {
 
 function renderChart({ animate = true } = {}) {
   if ($('usage-view').hidden) return;
-  const hasAccounts = userHasAgyAccounts(state.user);
-  if (state.user !== 'all' && state.chartGroup === 'account' && !hasAccounts) {
+  const isOverview = state.user === 'all';
+  const hasAccounts = isOverview ? anyUserHasAccounts() : userHasAgyAccounts(state.user);
+  if (!isOverview && state.chartGroup === 'account' && !hasAccounts) {
     state.chartGroup = 'model';
+    restoreHiddenSeriesForContext();
+  } else if (isOverview && state.overviewChartGroup === 'account' && !hasAccounts) {
+    state.overviewChartGroup = 'user';
     restoreHiddenSeriesForContext();
   }
   // Measure SVG and container BEFORE any DOM writes inside renderChart to avoid forced sync reflow
@@ -1963,11 +2054,10 @@ function renderChart({ animate = true } = {}) {
     chartRectCache = null;
   }
 
-  $('chart-group-account').hidden = !hasAccounts;
-  $('chart-group-wrap').hidden = state.user === 'all';
-  $('chart-group').value = state.chartGroup;
-  $('chart-group').setAttribute('aria-label', t('Usage grouping'));
-  $('chart-provider').closest('.provider-label').hidden = state.user !== 'all' && state.chartGroup === 'account';
+  syncChartGroupControl();
+  const overviewAccountMode = isOverview && state.overviewChartGroup === 'account' && hasAccounts;
+  const anyAccountMode = overviewAccountMode || (!isOverview && state.chartGroup === 'account' && hasAccounts);
+  $('chart-provider').closest('.provider-label').hidden = anyAccountMode;
   syncUsageQuotaOverlayControl();
   const { rows, order, rawTotal } = chartData();
   state.chartRows = rows;
@@ -2007,7 +2097,7 @@ function renderChart({ animate = true } = {}) {
   const maximum = visibleOrder.length
     ? Math.max(0, ...rows.map((row) => stackedView ? visibleOrder.reduce((sum, label) => sum + valueAt(row, label), 0) : Math.max(0, ...visibleOrder.map((label) => valueAt(row, label))))) * 1.04 || 1
     : 1;
-  const chartKey = `${state.user}|${state.device}|${state.period}|${state.metric}|${state.average}|${state.newest}|${state.provider}|${state.chartGroup}`;
+  const chartKey = `${state.user}|${state.device}|${state.period}|${state.metric}|${state.average}|${state.newest}|${state.provider}|${state.chartGroup}|${state.overviewChartGroup}`;
   const shouldAnimate = animate && !reducedMotion() && chartKey !== lastChartKey && visibleTotal > 0;
   lastChartKey = chartKey;
   let svg = `<title>Usage over time</title><defs><clipPath id="chart-clip"><rect class="chart-clip-rect${shouldAnimate ? ' is-animating' : ''}" x="${left}" y="${top - 6}" width="${Math.max(1, right - left + 4)}" height="${bottom - top + 12}"/></clipPath></defs>`;
@@ -2046,8 +2136,9 @@ function renderChart({ animate = true } = {}) {
   $('range-total').title = state.metric === 'tokens' ? exact(visibleTotal) : money(visibleTotal);
   $('chart-start').textContent = dateLabel(rows[0].date); $('chart-end').textContent = dateLabel(rows.at(-1).date);
   const providerPrefix = state.provider === 'all' ? '' : (LABELS[state.provider] || state.provider) + ' · ';
-  $('chart-description').textContent = state.user === 'all' ? providerPrefix + t('User activity for the selected range.')
-    : state.chartGroup === 'account' ? t('AGY account activity for the selected range.')
+  $('chart-description').textContent = state.user === 'all'
+    ? (overviewAccountMode ? t('Account activity for the selected range.') : providerPrefix + t('User activity for the selected range.'))
+    : state.chartGroup === 'account' ? t('Account activity for the selected range.')
     : state.chartGroup === 'device' ? providerPrefix + t('Device activity for the selected range.')
     : state.chartGroup === 'client' ? (state.provider === 'all' ? t('Tool activity for the selected range.') : (LABELS[state.provider] || state.provider) + ' ' + t('activity for the selected range.'))
     : state.provider === 'all' ? t('Model activity for the selected range, grouped by provider.') : (LABELS[state.provider] || state.provider) + ' ' + t('activity for the selected range.');
@@ -2069,6 +2160,7 @@ function renderChart({ animate = true } = {}) {
     $('chart-provider').innerHTML = '<option value="all">' + t('All') + '</option>' + clientKeys.map((label) => `<option value="${esc(label)}">${esc(LABELS[label] || label)}</option>`).join('');
   }
   $('chart-provider').value = state.provider;
+  syncCustomSelect($('chart-provider'));
   hideChartTooltip();
 }
 
@@ -2083,7 +2175,7 @@ function inspectChart(index) {
   const format = (value) => state.metric === 'tokens' ? compact(value) + ' Tokens' : money(value);
   const tooltip = $('chart-tooltip');
   const wasHidden = tooltip.hidden;
-  const showAll = state.user === 'all' || state.chartGroup === 'device' || state.chartGroup === 'account';
+  const showAll = state.user === 'all' || isOverviewAccountMode() || state.chartGroup === 'device' || state.chartGroup === 'account';
   const visibleSet = state.chartVisibleSet;
   const entries = Object.entries(row.values).filter(([label, value]) => visibleSet.has(label) && (showAll || value > 0)).sort((a, b) => b[1] - a[1]);
   let visibleTotal = 0;
@@ -2975,12 +3067,14 @@ function renderMonthlyShare() {
   scopeHtml += `<option value="all">${esc(t('All members'))}</option>`;
   $('share-scope').innerHTML = scopeHtml;
   $('share-scope').value = state.shareScope;
+  syncCustomSelect($('share-scope'));
   renderShareScopePills(groups, accounts);
 
   const months = availableShareMonths();
   if (!state.shareMonth || !months.includes(state.shareMonth)) state.shareMonth = months[0];
   $('share-month').innerHTML = months.map((m) => `<option value="${esc(m)}">${esc(m)}</option>`).join('');
   $('share-month').value = state.shareMonth;
+  syncCustomSelect($('share-month'));
 
   const allClients = Object.keys(state.data?.periods?.allTime?.clients || {}).sort();
   const clientOpts = [
@@ -2992,6 +3086,7 @@ function renderMonthlyShare() {
   $('share-client').innerHTML = clientOpts.map(([val, label]) => `<option value="${esc(val)}">${esc(label)}</option>`).join('');
   if (!clientOpts.some(([v]) => v === state.shareClient)) state.shareClient = 'all';
   $('share-client').value = state.shareClient;
+  syncCustomSelect($('share-client'));
 
   const report = computeMonthlyShareReport(state.shareScope, state.shareMonth, state.shareClient);
   latestMonthlyShare = report;
@@ -3112,6 +3207,432 @@ function formatCompactQuotaAlias(alias) {
     .replace(/^共享账号\s+/u, '')
     .replace(/^Shared account\s+/i, '')
     .replace(/^(Codex)\s+账号\s+/iu, '$1 ');
+}
+
+function formatCompactQuotaPlan(plan) {
+  const raw = String(plan || '').trim();
+  if (!raw) return '';
+  return raw.replace(/^Google\s+AI\s+/i, '');
+}
+
+function quotaProviderBadge(provider) {
+  if (provider === 'antigravity') return 'AGY';
+  if (provider === 'codex') return 'Codex';
+  return LABELS[provider] || provider || '';
+}
+
+function isProfileQuotaEntryActive({ accountId, meta }) {
+  const isAgyShare = meta.provider === 'antigravity' && accountById.has(accountId);
+  return !isAgyShare && state.tab === 'usage' && state.chartQuotaOverlay === accountId;
+}
+
+function paletteSwatchColor(name) {
+  const pal = (state.theme === 'light' ? LIGHT_PALETTES : PALETTES)[name];
+  return pal ? pal[3] : '';
+}
+
+function positionFloatingPopover(triggerEl, menuEl, { align = 'start', minWidth = 0, maxWidth = 360, preferredMaxHeight = 320, gap = 6 } = {}) {
+  if (!triggerEl || !menuEl) return;
+  if (popoverOpenRaf) { cancelAnimationFrame(popoverOpenRaf); popoverOpenRaf = 0; }
+  menuEl.classList.remove('is-open', 'is-above');
+  menuEl.style.minWidth = '';
+  menuEl.style.maxWidth = '';
+  menuEl.style.maxHeight = '';
+  menuEl.hidden = false;
+
+  const tRect = triggerEl.getBoundingClientRect();
+  const vw = window.innerWidth;
+  const vh = window.innerHeight;
+  const margin = 8;
+  const clampedMaxW = Math.max(120, Math.min(maxWidth, vw - margin * 2));
+  const clampedMinW = Math.min(clampedMaxW, Math.max(tRect.width, minWidth));
+  menuEl.style.minWidth = Math.round(clampedMinW) + 'px';
+  menuEl.style.maxWidth = Math.round(clampedMaxW) + 'px';
+
+  const spaceBelow = vh - tRect.bottom - gap - margin;
+  const spaceAbove = tRect.top - gap - margin;
+  const capH = Math.min(preferredMaxHeight, Math.floor(vh * 0.55));
+  const naturalH = menuEl.scrollHeight;
+  const placeAbove = !(spaceBelow >= Math.min(naturalH, capH) || spaceBelow >= spaceAbove);
+  const availH = Math.max(100, placeAbove ? spaceAbove : spaceBelow);
+  menuEl.style.maxHeight = Math.round(Math.min(capH, availH)) + 'px';
+
+  const mRect = menuEl.getBoundingClientRect();
+  const top = placeAbove
+    ? Math.max(margin, tRect.top - gap - mRect.height)
+    : Math.min(vh - margin - mRect.height, tRect.bottom + gap);
+  let left = align === 'end' ? (tRect.right - mRect.width) : tRect.left;
+  left = Math.max(margin, Math.min(left, vw - margin - mRect.width));
+
+  menuEl.style.left = Math.round(left) + 'px';
+  menuEl.style.top = Math.round(top) + 'px';
+  menuEl.classList.toggle('is-above', placeAbove);
+
+  if (reducedMotion()) {
+    menuEl.classList.add('is-open');
+  } else {
+    popoverOpenRaf = requestAnimationFrame(() => {
+      popoverOpenRaf = 0;
+      if (!menuEl.hidden) menuEl.classList.add('is-open');
+    });
+  }
+}
+
+function closeCustomSelect({ restoreFocus = false } = {}) {
+  if (openPopoverKind !== 'select') return;
+  if (popoverOpenRaf) { cancelAnimationFrame(popoverOpenRaf); popoverOpenRaf = 0; }
+  clearTimeout(selectTypeaheadTimer);
+  selectTypeaheadBuf = '';
+  const menuEl = $('ui-select-menu');
+  if (menuEl) {
+    menuEl.classList.remove('is-open', 'is-above');
+    menuEl.hidden = true;
+    menuEl.innerHTML = '';
+  }
+  const entry = activeSelectEntry;
+  if (entry) {
+    entry.trigger.classList.remove('is-open');
+    entry.trigger.setAttribute('aria-expanded', 'false');
+    entry.trigger.removeAttribute('aria-activedescendant');
+    entry.pillParent?.classList.remove('is-select-open');
+  }
+  activeSelectEntry = null;
+  activeSelectOptionBtns = [];
+  activeSelectHighlightIdx = -1;
+  openPopoverKind = '';
+  if (restoreFocus && entry?.trigger?.isConnected) {
+    entry.trigger.focus({ preventScroll: true });
+  }
+}
+
+function closeQuotaMoreMenu({ restoreFocus = false } = {}) {
+  if (openPopoverKind !== 'quota') return;
+  if (popoverOpenRaf) { cancelAnimationFrame(popoverOpenRaf); popoverOpenRaf = 0; }
+  const menuEl = $('quota-more-menu');
+  if (menuEl) {
+    menuEl.classList.remove('is-open', 'is-above');
+    menuEl.hidden = true;
+    menuEl.innerHTML = '';
+  }
+  lastQuotaMoreMenuHtml = '';
+  const trigger = $('quota-more-trigger');
+  if (trigger) {
+    trigger.classList.remove('is-open');
+    trigger.setAttribute('aria-expanded', 'false');
+  }
+  openPopoverKind = '';
+  if (restoreFocus && trigger?.isConnected) {
+    trigger.focus({ preventScroll: true });
+  }
+}
+
+function closeAllPopovers(opts = { restoreFocus: false }) {
+  closeCustomSelect(opts);
+  closeQuotaMoreMenu(opts);
+}
+
+function buildCustomSelectMenuHtml(selectEl) {
+  const isColor = selectEl.id === 'heat-color';
+  const curVal = selectEl.value;
+  let html = '';
+  let optIdx = 0;
+  let hasRendered = false;
+  let prevWasGroup = false;
+
+  const renderOption = (opt) => {
+    const val = opt.value;
+    const selected = val === curVal;
+    const label = opt.textContent.trim();
+    const swatch = isColor ? paletteSwatchColor(val) : '';
+    const swatchHtml = swatch ? `<i class="ui-select-swatch" style="background:${swatch}" aria-hidden="true"></i>` : '';
+    const id = `ui-select-opt-${optIdx++}`;
+    return `<button type="button" class="ui-select-option${selected ? ' is-selected' : ''}" id="${id}" role="option" aria-selected="${selected}" data-select-value="${esc(val)}" tabindex="-1"${opt.disabled ? ' disabled' : ''}>`
+      + swatchHtml
+      + `<span class="ui-select-option-label">${esc(label)}</span>`
+      + `<span class="ui-select-check" aria-hidden="true">${selected ? ICON_MENU_CHECK : ''}</span>`
+      + `</button>`;
+  };
+
+  for (const child of selectEl.children) {
+    if (child.hidden) continue;
+    if (child.tagName === 'OPTGROUP') {
+      const visibleOpts = [...child.children].filter((o) => o.tagName === 'OPTION' && !o.hidden);
+      if (visibleOpts.length === 0) continue;
+      html += `<div class="ui-select-group-label${hasRendered ? ' has-divider' : ''}" role="presentation">${esc(child.label)}</div>`;
+      for (const opt of visibleOpts) html += renderOption(opt);
+      hasRendered = true;
+      prevWasGroup = true;
+    } else if (child.tagName === 'OPTION') {
+      if (prevWasGroup) {
+        html += `<div class="ui-select-divider" role="separator"></div>`;
+        prevWasGroup = false;
+      }
+      html += renderOption(child);
+      hasRendered = true;
+    }
+  }
+  return html;
+}
+
+function setSelectHighlight(idx, { scroll = true } = {}) {
+  const total = activeSelectOptionBtns.length;
+  if (!total || !activeSelectEntry) return;
+  const clamped = Math.max(0, Math.min(total - 1, idx));
+  if (activeSelectHighlightIdx >= 0 && activeSelectOptionBtns[activeSelectHighlightIdx]) {
+    activeSelectOptionBtns[activeSelectHighlightIdx].classList.remove('is-highlighted');
+  }
+  activeSelectHighlightIdx = clamped;
+  const btn = activeSelectOptionBtns[clamped];
+  if (!btn) return;
+  btn.classList.add('is-highlighted');
+  activeSelectEntry.trigger.setAttribute('aria-activedescendant', btn.id);
+  if (scroll) btn.scrollIntoView({ block: 'nearest' });
+}
+
+function openCustomSelect(entry, initialFocusMode = 'selected') {
+  if (!entry || entry.select.disabled) return;
+  const menuEl = $('ui-select-menu');
+  if (!menuEl) return;
+  closeAllPopovers({ restoreFocus: false });
+  hideChartTooltip();
+  hideShareChartTooltip();
+
+  menuEl.innerHTML = buildCustomSelectMenuHtml(entry.select);
+  activeSelectOptionBtns = [...menuEl.querySelectorAll('.ui-select-option:not(:disabled)')];
+  if (activeSelectOptionBtns.length === 0) {
+    menuEl.innerHTML = '';
+    return;
+  }
+
+  openPopoverKind = 'select';
+  activeSelectEntry = entry;
+  activeSelectHighlightIdx = -1;
+  entry.trigger.classList.add('is-open');
+  entry.trigger.setAttribute('aria-expanded', 'true');
+  entry.pillParent?.classList.add('is-select-open');
+
+  const anchorEl = entry.pillParent || entry.trigger;
+  const minWidth = entry.select.id === 'heat-color' ? 140 : 120;
+  positionFloatingPopover(anchorEl, menuEl, {
+    align: 'start',
+    minWidth,
+    maxWidth: 340,
+    preferredMaxHeight: 320
+  });
+
+  let initIdx = 0;
+  if (initialFocusMode === 'last') {
+    initIdx = activeSelectOptionBtns.length - 1;
+  } else if (initialFocusMode === 'selected') {
+    const selIdx = activeSelectOptionBtns.findIndex((b) => b.classList.contains('is-selected'));
+    initIdx = selIdx >= 0 ? selIdx : 0;
+  }
+  setSelectHighlight(initIdx, { scroll: true });
+  entry.trigger.focus({ preventScroll: true });
+}
+
+function commitCustomSelectValue(value) {
+  const entry = activeSelectEntry;
+  if (!entry) return;
+  const changed = entry.select.value !== value;
+  entry.select.value = value;
+  syncCustomSelect(entry.select);
+  closeCustomSelect({ restoreFocus: true });
+  if (changed) {
+    entry.select.dispatchEvent(new Event('change', { bubbles: true }));
+  }
+}
+
+function enhanceSelect(selectEl) {
+  if (!selectEl || !selectEl.parentNode || customSelectMap.has(selectEl)) return;
+  const wrapper = document.createElement('span');
+  wrapper.className = 'ui-select';
+  if (selectEl.id) wrapper.dataset.uiSelectFor = selectEl.id;
+
+  const trigger = document.createElement('button');
+  trigger.type = 'button';
+  trigger.className = 'ui-select-trigger';
+  trigger.setAttribute('role', 'combobox');
+  trigger.setAttribute('aria-haspopup', 'listbox');
+  trigger.setAttribute('aria-expanded', 'false');
+  trigger.setAttribute('aria-controls', 'ui-select-menu');
+  if (selectEl.id) trigger.dataset.selectFor = selectEl.id;
+
+  let swatchEl = null;
+  if (selectEl.id === 'heat-color') {
+    swatchEl = document.createElement('i');
+    swatchEl.className = 'ui-select-swatch';
+    swatchEl.setAttribute('aria-hidden', 'true');
+    trigger.appendChild(swatchEl);
+  }
+  const valueEl = document.createElement('span');
+  valueEl.className = 'ui-select-value';
+  trigger.appendChild(valueEl);
+  trigger.insertAdjacentHTML('beforeend', ICON_CHEVRON);
+
+  selectEl.parentNode.insertBefore(wrapper, selectEl);
+  wrapper.appendChild(trigger);
+  wrapper.appendChild(selectEl);
+
+  selectEl.classList.add('ui-select-native');
+  selectEl.tabIndex = -1;
+  selectEl.setAttribute('aria-hidden', 'true');
+
+  const pillParent = wrapper.closest('.display-label, .group-label, .provider-label, .quota-overlay-label');
+  customSelectMap.set(selectEl, { select: selectEl, wrapper, trigger, swatchEl, valueEl, pillParent });
+  syncCustomSelect(selectEl);
+}
+
+function initCustomSelects() {
+  document.querySelectorAll('select[id]').forEach((el) => enhanceSelect(el));
+}
+
+function syncCustomSelect(selectEl) {
+  if (!selectEl) return;
+  const entry = customSelectMap.get(selectEl);
+  if (!entry) return;
+  const opts = [...selectEl.options];
+  const selectedOpt = opts.find((o) => o.value === selectEl.value && !o.hidden)
+    || opts.find((o) => o.selected && !o.hidden)
+    || opts.find((o) => !o.hidden);
+  const label = selectedOpt ? selectedOpt.textContent.trim() : '';
+  if (entry.valueEl.textContent !== label) entry.valueEl.textContent = label;
+  entry.trigger.title = label;
+  entry.trigger.disabled = Boolean(selectEl.disabled);
+  const ariaLabel = selectEl.getAttribute('aria-label');
+  if (ariaLabel) entry.trigger.setAttribute('aria-label', ariaLabel);
+  if (entry.swatchEl) {
+    const swatch = paletteSwatchColor(selectEl.value);
+    entry.swatchEl.style.backgroundColor = swatch || 'transparent';
+    entry.swatchEl.hidden = !swatch;
+  }
+  if (openPopoverKind === 'select' && activeSelectEntry === entry) {
+    if (selectEl.disabled || selectEl.closest('[hidden]')) {
+      closeCustomSelect({ restoreFocus: false });
+    } else {
+      const menuEl = $('ui-select-menu');
+      if (menuEl) {
+        menuEl.innerHTML = buildCustomSelectMenuHtml(selectEl);
+        activeSelectOptionBtns = [...menuEl.querySelectorAll('.ui-select-option:not(:disabled)')];
+        if (activeSelectOptionBtns.length === 0) {
+          closeCustomSelect({ restoreFocus: false });
+        } else {
+          const selIdx = activeSelectOptionBtns.findIndex((b) => b.classList.contains('is-selected'));
+          setSelectHighlight(selIdx >= 0 ? selIdx : Math.min(activeSelectHighlightIdx, activeSelectOptionBtns.length - 1), { scroll: false });
+        }
+      }
+    }
+  }
+}
+
+function syncAllCustomSelects() {
+  for (const selectEl of customSelectMap.keys()) syncCustomSelect(selectEl);
+}
+
+function buildQuotaMoreMenuHtml(overflowEntries) {
+  const hasAnyActive = overflowEntries.some((entry) => isProfileQuotaEntryActive(entry));
+  const rows = overflowEntries.map(({ accountId, meta, badges }) => {
+    const primary = badges.find((b) => b.kind === '7d') || badges[0];
+    const secondary = badges.find((b) => b.kind !== primary.kind) || null;
+    const isAgyShare = meta.provider === 'antigravity' && accountById.has(accountId);
+    const isActive = isProfileQuotaEntryActive({ accountId, meta });
+    const tip = buildCompactQuotaChipTooltip(meta, badges, isAgyShare);
+    const provTag = quotaProviderBadge(meta.provider);
+    const planTag = formatCompactQuotaPlan(meta.plan || primary.plan || '');
+    const tagText = [provTag, planTag].filter(Boolean).join(' · ');
+    const secondaryHtml = secondary
+      ? `<span class="quota-more-item-sep">·</span><span class="quota-more-item-secondary">${esc(secondary.valPart)} · ${esc(secondary.countdownStr)}</span>`
+      : '';
+    const checkHtml = hasAnyActive
+      ? `<span class="quota-more-item-check" aria-hidden="true">${isActive ? ICON_MENU_CHECK : ''}</span>`
+      : '';
+    return `<button type="button" class="quota-more-item${isActive ? ' is-active' : ''}" role="menuitem" tabindex="-1" data-profile-quota-account="${esc(accountId)}" data-profile-quota-provider="${esc(meta.provider)}" title="${esc(tip)}">`
+      + `<span class="quota-more-item-main">`
+      + `<span class="quota-more-item-head">`
+      + `<i class="quota-more-item-dot tone-${primary.tone}" aria-hidden="true"></i>`
+      + `<span class="quota-more-item-name">${esc(meta.alias)}</span>`
+      + `</span>`
+      + `<span class="quota-more-item-sub">`
+      + `<span class="quota-more-item-tag">${esc(tagText)}</span>`
+      + secondaryHtml
+      + `</span>`
+      + `</span>`
+      + `<span class="quota-more-item-right">`
+      + `<strong class="quota-more-item-val quota-tone-${primary.tone}">${esc(primary.valPart)}</strong>`
+      + `<span class="quota-more-item-reset">· ${esc(primary.countdownStr)}</span>`
+      + checkHtml
+      + `</span>`
+      + `</button>`;
+  }).join('');
+  return `<div class="quota-more-header"><span>${esc(t('More active accounts'))} (${overflowEntries.length})</span></div>`
+    + `<div class="quota-more-list">${rows}</div>`;
+}
+
+function openQuotaMoreMenu(focusTarget = 'none') {
+  const trigger = $('quota-more-trigger');
+  const menuEl = $('quota-more-menu');
+  if (!trigger || !menuEl || lastProfileQuotaOverflowEntries.length === 0) return;
+  closeAllPopovers({ restoreFocus: false });
+  hideChartTooltip();
+  hideShareChartTooltip();
+
+  const html = buildQuotaMoreMenuHtml(lastProfileQuotaOverflowEntries);
+  menuEl.innerHTML = html;
+  lastQuotaMoreMenuHtml = html;
+  openPopoverKind = 'quota';
+  trigger.classList.add('is-open');
+  trigger.setAttribute('aria-expanded', 'true');
+
+  positionFloatingPopover(trigger, menuEl, {
+    align: 'start',
+    minWidth: 344,
+    maxWidth: 396,
+    preferredMaxHeight: 360
+  });
+
+  if (focusTarget === 'first' || focusTarget === 'last') {
+    const items = [...menuEl.querySelectorAll('.quota-more-item:not(:disabled)')];
+    const targetItem = focusTarget === 'last' ? items[items.length - 1] : items[0];
+    targetItem?.focus({ preventScroll: true });
+  }
+}
+
+function activateProfileQuotaAccount(accountId, provider) {
+  const isAgyShare = provider === 'antigravity' && accountById.has(accountId);
+  if (isAgyShare) {
+    state.user = 'all';
+    state.device = 'all';
+    state.tab = 'share';
+    state.shareScope = 'account:' + accountId;
+    state.shareSelectedCycleKey = '';
+    restoreHiddenSeriesForContext();
+    savePrefs();
+    syncUrl();
+    render();
+  } else {
+    state.chartQuotaOverlay = accountId;
+    state.usageSelectedCycleKey = '';
+    if (state.tab !== 'usage') {
+      const prevTab = state.tab;
+      if (prevTab === 'share') hideShareChartTooltip();
+      state.tab = 'usage';
+      savePrefs();
+      syncUrl();
+      if (prevTab === 'share') {
+        renderProfile({ syncNav: false });
+        renderDevices();
+      }
+      renderControls();
+      dirtyViews.usage = true;
+      dirtyUsage.chart = true;
+      flushActiveTab();
+      renderProfileQuotaRow();
+    } else {
+      savePrefs();
+      renderChart({ animate: false });
+      renderProfileQuotaRow();
+    }
+  }
 }
 
 const QUOTA_7D_PERIOD_SEC = 7 * 86400;
@@ -3282,6 +3803,7 @@ function syncUsageQuotaOverlayControl() {
     || avail.some((a) => a.id === state.chartQuotaOverlay);
   select.value = validVal ? state.chartQuotaOverlay : 'auto';
   select.setAttribute('aria-label', t('Reset cycle bands'));
+  syncCustomSelect(select);
 }
 
 function resolveShareQuotaSeries() {
@@ -3310,7 +3832,7 @@ function resolveUsageQuotaSeries(visibleOrder = []) {
     const explicit = pick7dSeriesForAccount(state.chartQuotaOverlay, all7d);
     if (explicit) return explicit;
   }
-  if (state.user !== 'all' && state.chartGroup === 'account') {
+  if (isOverviewAccountMode() || (state.user !== 'all' && state.chartGroup === 'account')) {
     const visibleAgy = (visibleOrder || []).filter((id) => id && id !== 'unattributed');
     if (visibleAgy.length === 1) return pick7dSeriesForAccount(visibleAgy[0], all7d);
     for (const acctId of visibleAgy) {
@@ -3871,6 +4393,7 @@ function renderProfileQuotaRow(nowSec = Math.floor(Date.now() / 1000)) {
   if (!rowEl || !state.data) return;
 
   let html = '';
+  let overflowEntries = [];
   if (state.tab === 'share' && state.user === 'all') {
     const directAcctId = resolveShareQuotaAccountId();
     if (directAcctId) {
@@ -3909,11 +4432,13 @@ function renderProfileQuotaRow(nowSec = Math.floor(Date.now() / 1000)) {
   } else {
     const entries = getProfileLiveQuotaEntries(state.user, nowSec);
     if (entries.length > 0) {
-      html = entries.map(({ accountId, meta, badges }) => {
+      const inlineEntries = entries.slice(0, PROFILE_QUOTA_MAX_INLINE);
+      overflowEntries = entries.slice(PROFILE_QUOTA_MAX_INLINE);
+      const inlineHtml = inlineEntries.map(({ accountId, meta, badges }) => {
         const primary = badges.find((b) => b.kind === '7d') || badges[0];
         const shortAlias = formatCompactQuotaAlias(meta.alias);
         const isAgyShare = meta.provider === 'antigravity' && accountById.has(accountId);
-        const isActive = !isAgyShare && state.tab === 'usage' && state.chartQuotaOverlay === accountId;
+        const isActive = isProfileQuotaEntryActive({ accountId, meta });
         const tip = buildCompactQuotaChipTooltip(meta, badges, isAgyShare);
         return `<button type="button" class="quota-live-pill is-clickable tone-${primary.tone}${isActive ? ' is-active' : ''}" data-profile-quota-account="${esc(accountId)}" data-profile-quota-provider="${esc(meta.provider)}" title="${esc(tip)}">`
           + `<i class="quota-live-pill-dot" aria-hidden="true"></i>`
@@ -3922,10 +4447,26 @@ function renderProfileQuotaRow(nowSec = Math.floor(Date.now() / 1000)) {
           + `<span class="quota-live-pill-reset">· ${esc(primary.countdownStr)}</span>`
           + `</button>`;
       }).join('');
+      let moreHtml = '';
+      if (overflowEntries.length > 0) {
+        const activeOverflow = overflowEntries.find((entry) => isProfileQuotaEntryActive(entry)) || null;
+        const triggerTitle = activeOverflow
+          ? `${t('More active accounts')} (${overflowEntries.length}) · ${activeOverflow.meta.alias}`
+          : `${t('More active accounts')} (${overflowEntries.length})`;
+        moreHtml = `<button type="button" id="quota-more-trigger" class="quota-live-pill quota-more-trigger is-clickable${activeOverflow ? ' is-active' : ''}" aria-haspopup="menu" aria-expanded="false" aria-controls="quota-more-menu" title="${esc(triggerTitle)}">`
+          + (activeOverflow ? '<i class="quota-more-active-dot" aria-hidden="true"></i>' : '')
+          + `<span>+${overflowEntries.length} ${esc(t('more'))}</span>`
+          + ICON_CHEVRON
+          + `</button>`;
+      }
+      html = inlineHtml + moreHtml;
     }
   }
 
+  lastProfileQuotaOverflowEntries = overflowEntries;
+
   if (!html) {
+    if (openPopoverKind === 'quota') closeQuotaMoreMenu({ restoreFocus: false });
     if (!rowEl.hidden || lastProfileQuotaVisible) {
       rowEl.hidden = true;
       rowEl.innerHTML = '';
@@ -3943,6 +4484,30 @@ function renderProfileQuotaRow(nowSec = Math.floor(Date.now() / 1000)) {
   if (html !== lastProfileQuotaHtml) {
     rowEl.innerHTML = html;
     lastProfileQuotaHtml = html;
+  }
+
+  if (openPopoverKind === 'quota') {
+    if (overflowEntries.length === 0) {
+      closeQuotaMoreMenu({ restoreFocus: false });
+    } else {
+      const trigger = $('quota-more-trigger');
+      if (trigger) {
+        trigger.classList.add('is-open');
+        trigger.setAttribute('aria-expanded', 'true');
+      }
+      const menuEl = $('quota-more-menu');
+      const nextMenuHtml = buildQuotaMoreMenuHtml(overflowEntries);
+      if (menuEl && nextMenuHtml !== lastQuotaMoreMenuHtml) {
+        const prevItems = [...menuEl.querySelectorAll('.quota-more-item')];
+        const focusedIdx = prevItems.indexOf(document.activeElement);
+        menuEl.innerHTML = nextMenuHtml;
+        lastQuotaMoreMenuHtml = nextMenuHtml;
+        if (focusedIdx >= 0) {
+          const nextItems = [...menuEl.querySelectorAll('.quota-more-item')];
+          nextItems[Math.min(focusedIdx, nextItems.length - 1)]?.focus({ preventScroll: true });
+        }
+      }
+    }
   }
 }
 
@@ -4198,13 +4763,43 @@ function renderDevices() {
   const escTrafficTitle = esc(trafficTitle);
   const labelToday = t('Today'), labelMonth = t('This month'), labelLastSynced = t('Last synced');
   const labelSynced = t('Synced'), labelStale = t('Awaiting sync');
+  const labelOutdated = t('Outdated'), labelLegacy = t('Legacy');
+  const labelClientVersion = t('Client version'), labelUpToDate = t('Up to date');
+  const latestClientVersion = typeof state.data?.latestClientVersion === 'string' ? state.data.latestClientVersion.trim() : '';
+  const latestShort = latestClientVersion.slice(0, 8);
   $('devices-list').innerHTML = list.map((device) => {
     const traffic = deviceUploads.get(device.id);
     const trafficRows = `<span class="device-upload-line"><span>${labelToday}</span><strong title="${traffic ? exact(traffic.todayBytes) + ' B' : ''}">${bytes(traffic?.todayBytes)}</strong></span><span class="device-upload-line"><span>${labelMonth}</span><strong title="${traffic ? exact(traffic.monthBytes) + ' B' : ''}">${bytes(traffic?.monthBytes)}</strong></span>`;
     const allTime = device.periods?.allTime;
     const totalTokens = allTime?.totalTokens || 0;
     const costUsd = allTime?.costUsd || 0;
-    return `<tr><td><span class="device-title">${esc(device.name)}</span><span class="device-subtitle">${esc(device.platform)} · ${labelLastSynced} ${relative(device.updatedAt)}</span></td><td>${esc(device.owner)}</td><td><span class="status-pill${device.stale ? ' stale' : ''}">${device.stale ? labelStale : labelSynced}</span></td><td title="${exact(totalTokens)}">${compact(totalTokens)}</td><td>${money(costUsd)}</td><td>${device.activeDays ?? '—'}</td><td class="device-upload-cell" title="${escTrafficTitle}">${trafficRows}</td></tr>`;
+    const devVer = typeof device.clientVersion === 'string' ? device.clientVersion.trim() : '';
+    let versionTag = '';
+    let versionPill = '';
+    if (latestClientVersion) {
+      if (devVer && devVer === latestClientVersion) {
+        const shortVer = devVer.slice(0, 8);
+        const verTitle = state.lang === 'zh'
+          ? `${labelClientVersion}: ${devVer} (${labelUpToDate})`
+          : `${labelClientVersion}: ${devVer} (latest)`;
+        versionTag = ` · <span class="device-version" title="${esc(verTitle)}">v${esc(shortVer)}</span>`;
+      } else if (devVer) {
+        const shortVer = devVer.slice(0, 8);
+        const outdatedTitle = state.lang === 'zh'
+          ? `当前 v${shortVer}，最新 v${latestShort}（下次同步自动更新）`
+          : `Current v${shortVer}, latest v${latestShort} (auto-updates on next sync)`;
+        versionTag = ` · <span class="device-version" title="${esc(outdatedTitle)}">v${esc(shortVer)}</span>`;
+        versionPill = `<span class="version-pill is-outdated" title="${esc(outdatedTitle)}">${esc(labelOutdated)}</span>`;
+      } else {
+        const legacyTitle = state.lang === 'zh'
+          ? '旧版客户端（不支持自动更新，建议按最新 Skill 升级一次）'
+          : 'Legacy client (auto-update unsupported; upgrade once using the latest skill)';
+        versionPill = `<span class="version-pill is-legacy" title="${esc(legacyTitle)}">${esc(labelLegacy)}</span>`;
+      }
+    }
+    const statusPill = `<span class="status-pill${device.stale ? ' stale' : ''}">${device.stale ? labelStale : labelSynced}</span>`;
+    const statusHtml = versionPill ? `<span class="device-status-group">${statusPill}${versionPill}</span>` : statusPill;
+    return `<tr><td><span class="device-title">${esc(device.name)}</span><span class="device-subtitle">${esc(device.platform)}${versionTag} · ${labelLastSynced} ${relative(device.updatedAt)}</span></td><td>${esc(device.owner)}</td><td>${statusHtml}</td><td title="${exact(totalTokens)}">${compact(totalTokens)}</td><td>${money(costUsd)}</td><td>${device.activeDays ?? '—'}</td><td class="device-upload-cell" title="${escTrafficTitle}">${trafficRows}</td></tr>`;
   }).join('');
 }
 
@@ -4293,8 +4888,20 @@ function validateStateForData() {
     for (const date of mergeRows().keys()) yearSet.add(date.slice(0, 4));
     if (!yearSet.has(state.year)) state.year = 'recent';
   }
+  if (!VALID_CHART_GROUPS.includes(state.chartGroup)) {
+    state.chartGroup = 'model';
+    contextChanged = true;
+  }
+  if (!VALID_OVERVIEW_CHART_GROUPS.includes(state.overviewChartGroup)) {
+    state.overviewChartGroup = 'user';
+    contextChanged = true;
+  }
   if (state.user !== 'all' && state.chartGroup === 'account' && !userHasAgyAccounts(state.user)) {
     state.chartGroup = 'model';
+    contextChanged = true;
+  }
+  if (state.user === 'all' && state.overviewChartGroup === 'account' && !anyUserHasAccounts()) {
+    state.overviewChartGroup = 'user';
     contextChanged = true;
   }
   if (state.provider !== 'all') {
@@ -4388,46 +4995,45 @@ async function refresh() {
 
 document.addEventListener('click', (event) => {
   if (suppressHeat3dClick && event.target.closest('#heat-3d')) return;
+  const selectOptBtn = event.target.closest('#ui-select-menu .ui-select-option');
+  if (selectOptBtn && !selectOptBtn.disabled) {
+    commitCustomSelectValue(selectOptBtn.dataset.selectValue);
+    return;
+  }
+  const selectTrigger = event.target.closest('.ui-select-trigger');
+  if (selectTrigger && !selectTrigger.disabled) {
+    const selectEl = selectTrigger.dataset.selectFor ? $(selectTrigger.dataset.selectFor) : null;
+    const entry = selectEl ? customSelectMap.get(selectEl) : null;
+    if (entry) {
+      if (openPopoverKind === 'select' && activeSelectEntry === entry) closeCustomSelect({ restoreFocus: true });
+      else openCustomSelect(entry, 'selected');
+    }
+    return;
+  }
+  const labelFor = event.target.closest('label[for]');
+  if (labelFor) {
+    const targetSelect = $(labelFor.htmlFor);
+    const entry = targetSelect ? customSelectMap.get(targetSelect) : null;
+    if (entry) {
+      event.preventDefault();
+      if (openPopoverKind === 'select' && activeSelectEntry === entry) closeCustomSelect({ restoreFocus: true });
+      else openCustomSelect(entry, 'selected');
+      return;
+    }
+  }
+  const quotaMoreTrigger = event.target.closest('#quota-more-trigger');
+  if (quotaMoreTrigger && !quotaMoreTrigger.disabled) {
+    if (openPopoverKind === 'quota') closeQuotaMoreMenu({ restoreFocus: false });
+    else openQuotaMoreMenu('none');
+    return;
+  }
   const target = event.target.closest('[data-profile-quota-account],[data-user],[data-tab],[data-period],[data-view],[data-metric],[data-share-metric],[data-share-curve],[data-share-scope],[data-share-series],[data-share-cycle],[data-usage-cycle],[data-day],[data-sort],[data-series],[data-share-user],#share-select-all,#share-deselect-all,#share-legend-hide-all,#share-legend-reset,#legend-more,#legend-hide-all,#legend-reset');
   if (!target || target.disabled || !state.data) return;
   if (target.dataset.profileQuotaAccount !== undefined) {
     const accountId = target.dataset.profileQuotaAccount;
     const provider = target.dataset.profileQuotaProvider || '';
-    const isAgyShare = provider === 'antigravity' && accountById.has(accountId);
-    if (isAgyShare) {
-      state.user = 'all';
-      state.device = 'all';
-      state.tab = 'share';
-      state.shareScope = 'account:' + accountId;
-      state.shareSelectedCycleKey = '';
-      restoreHiddenSeriesForContext();
-      savePrefs();
-      syncUrl();
-      render();
-    } else {
-      state.chartQuotaOverlay = accountId;
-      state.usageSelectedCycleKey = '';
-      if (state.tab !== 'usage') {
-        const prevTab = state.tab;
-        if (prevTab === 'share') hideShareChartTooltip();
-        state.tab = 'usage';
-        savePrefs();
-        syncUrl();
-        if (prevTab === 'share') {
-          renderProfile({ syncNav: false });
-          renderDevices();
-        }
-        renderControls();
-        dirtyViews.usage = true;
-        dirtyUsage.chart = true;
-        flushActiveTab();
-        renderProfileQuotaRow();
-      } else {
-        savePrefs();
-        renderChart({ animate: false });
-        renderProfileQuotaRow();
-      }
-    }
+    closeQuotaMoreMenu({ restoreFocus: false });
+    activateProfileQuotaAccount(accountId, provider);
     return;
   }
   if (target.dataset.shareCycle !== undefined) {
@@ -4584,6 +5190,7 @@ document.addEventListener('click', (event) => {
     if (!VALID_TABS.includes(nextTab)) return;
     if (nextTab === 'share' && state.user !== 'all') return;
     if (state.tab === nextTab) return;
+    closeAllPopovers({ restoreFocus: false });
     const prevTab = state.tab;
     if (prevTab === 'usage') {
       if (heat3dRaf) { cancelAnimationFrame(heat3dRaf); heat3dRaf = 0; }
@@ -4644,6 +5251,7 @@ document.addEventListener('click', (event) => {
   }
   if (target.dataset.user) {
     if (state.user === target.dataset.user) return;
+    closeAllPopovers({ restoreFocus: false });
     state.user = target.dataset.user;
     if (state.user !== 'all' && state.tab === 'share') state.tab = 'usage';
     state.usageSelectedCycleKey = '';
@@ -4651,6 +5259,7 @@ document.addEventListener('click', (event) => {
     state.provider = 'all';
     state.showAllLegend = false;
     if (state.user !== 'all' && state.chartGroup === 'account' && !userHasAgyAccounts(state.user)) state.chartGroup = 'model';
+    if (state.user === 'all' && state.overviewChartGroup === 'account' && !anyUserHasAccounts()) state.overviewChartGroup = 'user';
     restoreHiddenSeriesForContext();
     state.day = heatDays().end;
     savePrefs();
@@ -4816,8 +5425,16 @@ $('device-select').addEventListener('change', (event) => {
 $('heat-color').addEventListener('change', (event) => { state.color = event.target.value; savePrefs(); renderHeat(); });
 $('chart-display').addEventListener('change', (event) => { state.average = event.target.value === 'average'; savePrefs(); renderChart(); });
 $('chart-group').addEventListener('change', (event) => {
-  state.chartGroup = event.target.value;
+  const next = event.target.value;
+  if (state.user === 'all') {
+    if (!VALID_OVERVIEW_CHART_GROUPS.includes(next)) return;
+    state.overviewChartGroup = next;
+  } else {
+    if (!VALID_CHART_GROUPS.includes(next)) return;
+    state.chartGroup = next;
+  }
   state.showAllLegend = false;
+  state.usageSelectedCycleKey = '';
   restoreHiddenSeriesForContext();
   savePrefs();
   renderChart();
@@ -4894,7 +5511,173 @@ $('share-daily-chart').addEventListener('keydown', (event) => {
 document.addEventListener('pointerdown', (event) => {
   if (!event.target.closest('#usage-chart,#chart-tooltip')) hideChartTooltip();
   if (!event.target.closest('#share-daily-chart,#share-chart-tooltip')) hideShareChartTooltip();
+  if (openPopoverKind === 'select' && activeSelectEntry) {
+    const menuEl = $('ui-select-menu');
+    const parentLabel = activeSelectEntry.wrapper.closest('label');
+    const labelFor = event.target.closest('label[for]');
+    const isOwnLabel = Boolean(parentLabel && parentLabel.contains(event.target))
+      || Boolean(labelFor && labelFor.htmlFor === activeSelectEntry.select.id);
+    if ((!menuEl || !menuEl.contains(event.target)) && !activeSelectEntry.trigger.contains(event.target) && !isOwnLabel) {
+      closeCustomSelect({ restoreFocus: false });
+    }
+  } else if (openPopoverKind === 'quota') {
+    const menuEl = $('quota-more-menu');
+    const trigger = $('quota-more-trigger');
+    if ((!menuEl || !menuEl.contains(event.target)) && (!trigger || !trigger.contains(event.target))) {
+      closeQuotaMoreMenu({ restoreFocus: false });
+    }
+  }
 });
+$('ui-select-menu')?.addEventListener('pointerdown', (event) => {
+  if (event.target.closest('.ui-select-option')) event.preventDefault();
+});
+$('ui-select-menu')?.addEventListener('pointermove', (event) => {
+  if (openPopoverKind !== 'select') return;
+  const optBtn = event.target.closest('.ui-select-option:not(:disabled)');
+  if (!optBtn) return;
+  const idx = activeSelectOptionBtns.indexOf(optBtn);
+  if (idx >= 0 && idx !== activeSelectHighlightIdx) setSelectHighlight(idx, { scroll: false });
+});
+document.addEventListener('change', (event) => {
+  if (event.target?.matches?.('select.ui-select-native')) syncCustomSelect(event.target);
+});
+document.addEventListener('keydown', (event) => {
+  if (openPopoverKind === 'select' && activeSelectEntry) {
+    if (event.key === 'Escape') {
+      event.preventDefault();
+      closeCustomSelect({ restoreFocus: true });
+      return;
+    }
+    if (event.key === 'Tab') {
+      closeCustomSelect({ restoreFocus: false });
+      return;
+    }
+    if (event.key === 'ArrowDown') {
+      event.preventDefault();
+      setSelectHighlight(activeSelectHighlightIdx + 1);
+      return;
+    }
+    if (event.key === 'ArrowUp') {
+      event.preventDefault();
+      setSelectHighlight(activeSelectHighlightIdx - 1);
+      return;
+    }
+    if (event.key === 'Home') {
+      event.preventDefault();
+      setSelectHighlight(0);
+      return;
+    }
+    if (event.key === 'End') {
+      event.preventDefault();
+      setSelectHighlight(activeSelectOptionBtns.length - 1);
+      return;
+    }
+    if (event.key === 'Enter' || event.key === ' ') {
+      event.preventDefault();
+      const btn = activeSelectOptionBtns[activeSelectHighlightIdx];
+      if (btn) commitCustomSelectValue(btn.dataset.selectValue);
+      return;
+    }
+    if (event.key.length === 1 && !event.ctrlKey && !event.metaKey && !event.altKey) {
+      selectTypeaheadBuf += event.key.toLowerCase();
+      clearTimeout(selectTypeaheadTimer);
+      selectTypeaheadTimer = setTimeout(() => { selectTypeaheadBuf = ''; }, 500);
+      const start = Math.max(0, activeSelectHighlightIdx);
+      const total = activeSelectOptionBtns.length;
+      for (let i = 0; i < total; i++) {
+        const idx = (start + i) % total;
+        const text = (activeSelectOptionBtns[idx].querySelector('.ui-select-option-label')?.textContent || '').trim().toLowerCase();
+        if (text.startsWith(selectTypeaheadBuf)) {
+          setSelectHighlight(idx);
+          break;
+        }
+      }
+      return;
+    }
+    return;
+  }
+  if (openPopoverKind === 'quota') {
+    const menuEl = $('quota-more-menu');
+    const items = menuEl ? [...menuEl.querySelectorAll('.quota-more-item:not(:disabled)')] : [];
+    const curIdx = items.indexOf(document.activeElement);
+    if (event.key === 'Escape') {
+      event.preventDefault();
+      closeQuotaMoreMenu({ restoreFocus: true });
+      return;
+    }
+    if (event.key === 'Tab') {
+      const trigger = $('quota-more-trigger');
+      closeQuotaMoreMenu({ restoreFocus: false });
+      if (trigger?.isConnected) trigger.focus({ preventScroll: true });
+      return;
+    }
+    if (!items.length) return;
+    if (event.key === 'ArrowDown') {
+      event.preventDefault();
+      items[(curIdx + 1 + items.length) % items.length]?.focus();
+      return;
+    }
+    if (event.key === 'ArrowUp') {
+      event.preventDefault();
+      items[curIdx <= 0 ? items.length - 1 : curIdx - 1]?.focus();
+      return;
+    }
+    if (event.key === 'Home') {
+      event.preventDefault();
+      items[0]?.focus();
+      return;
+    }
+    if (event.key === 'End') {
+      event.preventDefault();
+      items[items.length - 1]?.focus();
+      return;
+    }
+    if ((event.key === 'Enter' || event.key === ' ') && curIdx >= 0) {
+      event.preventDefault();
+      items[curIdx].click();
+      return;
+    }
+    return;
+  }
+  const trigger = event.target?.closest?.('.ui-select-trigger');
+  if (trigger && !trigger.disabled) {
+    const selectEl = trigger.dataset.selectFor ? $(trigger.dataset.selectFor) : null;
+    const entry = selectEl ? customSelectMap.get(selectEl) : null;
+    if (!entry) return;
+    if (event.key === 'Enter' || event.key === ' ' || event.key === 'ArrowDown' || event.key === 'ArrowUp') {
+      event.preventDefault();
+      openCustomSelect(entry, 'selected');
+    } else if (event.key === 'Home') {
+      event.preventDefault();
+      openCustomSelect(entry, 'first');
+    } else if (event.key === 'End') {
+      event.preventDefault();
+      openCustomSelect(entry, 'last');
+    }
+    return;
+  }
+  const quotaTrigger = event.target?.closest?.('#quota-more-trigger');
+  if (quotaTrigger && !quotaTrigger.disabled) {
+    if (event.key === 'Enter' || event.key === ' ' || event.key === 'ArrowDown') {
+      event.preventDefault();
+      openQuotaMoreMenu('first');
+    } else if (event.key === 'ArrowUp') {
+      event.preventDefault();
+      openQuotaMoreMenu('last');
+    }
+  }
+});
+window.addEventListener('scroll', (event) => {
+  if (!openPopoverKind) return;
+  if (openPopoverKind === 'select') {
+    const menuEl = $('ui-select-menu');
+    if (menuEl && (event.target === menuEl || menuEl.contains(event.target))) return;
+  } else if (openPopoverKind === 'quota') {
+    const menuEl = $('quota-more-menu');
+    if (menuEl && (event.target === menuEl || menuEl.contains(event.target))) return;
+  }
+  closeAllPopovers({ restoreFocus: false });
+}, { capture: true, passive: true });
 $('heatmap').addEventListener('keydown', (event) => {
   const delta = { ArrowLeft: -7, ArrowRight: 7, ArrowUp: -1, ArrowDown: 1 }[event.key];
   if (delta === undefined && !['Home', 'End'].includes(event.key)) return;
@@ -4975,6 +5758,7 @@ function handleResize() {
   syncAllIndicators(true);
 }
 window.addEventListener('resize', () => {
+  closeAllPopovers({ restoreFocus: false });
   if (!resizeRaf) resizeRaf = requestAnimationFrame(handleResize);
 });
 document.fonts?.ready.then(() => {
@@ -5015,9 +5799,11 @@ function translatePage() {
   $('theme-toggle').setAttribute('aria-label', $('theme-toggle').title);
   $('heat-3d-zoom-in')?.setAttribute('aria-label', t('Zoom in'));
   $('heat-3d-zoom-out')?.setAttribute('aria-label', t('Zoom out'));
+  syncAllCustomSelects();
 }
-$('language-toggle').addEventListener('click', () => { state.lang = state.lang === 'zh' ? 'en' : 'zh'; try { localStorage.setItem('token-usage-language', state.lang); } catch {} translatePage(); render({ immediateIndicators: true }); });
+$('language-toggle').addEventListener('click', () => { closeAllPopovers({ restoreFocus: false }); state.lang = state.lang === 'zh' ? 'en' : 'zh'; try { localStorage.setItem('token-usage-language', state.lang); } catch {} translatePage(); render({ immediateIndicators: true }); });
 $('theme-toggle').addEventListener('click', () => {
+  closeAllPopovers({ restoreFocus: false });
   if (!reducedMotion()) {
     document.documentElement.classList.add('theme-transitioning');
     clearTimeout(themeTransitionTimer);
@@ -5028,6 +5814,7 @@ $('theme-toggle').addEventListener('click', () => {
   translatePage();
   render();
 });
+initCustomSelects();
 syncFormInputsFromState();
 translatePage();
 renderControls({ immediateAll: true });

@@ -18,6 +18,8 @@ function getAgyAccountsMod() {
 const QUOTA_ACCOUNT_KEY_RE = /^(?:agy|codex)_[0-9a-f]{12}$/;
 const AGY_KEY_RE = /^agy_[0-9a-f]{12}$/;
 const CODEX_KEY_RE = /^codex_[0-9a-f]{12}$/;
+const FULL_DOMAIN_MASK_RE = /^[a-z0-9._%+-]{0,2}\*{3}[a-z0-9._%+-]{0,2}@[a-z0-9.-]+\.[a-z]{2,}$/;
+const LEGACY_MASKED_HINT_RE = /@[^\s@]*\*{3}$/;
 const POOL_SLUG_RE = /^[a-z0-9_-]{1,32}$/;
 const CLI_LOG_FILE_RE = /^cli-(\d{4})(\d{2})(\d{2})_(\d{2})(\d{2})(\d{2})\.log$/;
 const AUTH_EMAIL_RE = /(?:applyAuthResult:\s*email=|authenticated successfully as\s+)([^\s,;"'<>]+)/;
@@ -100,6 +102,24 @@ function codexAccountKey(rawId) {
   return 'codex_' + crypto.createHash('sha256').update(CODEX_HASH_SALT + cleaned).digest('hex').slice(0, 12);
 }
 
+function isLegacyMaskedHint(hint) {
+  return typeof hint === 'string' && LEGACY_MASKED_HINT_RE.test(hint);
+}
+
+function isFullDomainMaskedHint(hint) {
+  if (typeof hint !== 'string' || !hint || hint.length > 80) return false;
+  if (!FULL_DOMAIN_MASK_RE.test(hint)) return false;
+  const domain = hint.slice(hint.indexOf('@') + 1);
+  return !domain.startsWith('.') && !domain.includes('..');
+}
+
+function preferBetterHint(incoming, existing) {
+  if (!incoming) return existing || '';
+  if (!existing) return incoming;
+  if (isFullDomainMaskedHint(existing) && !isFullDomainMaskedHint(incoming)) return existing;
+  return incoming;
+}
+
 function maskEmailHint(email) {
   const agy = getAgyAccountsMod();
   if (typeof agy?.maskEmailHint === 'function') return agy.maskEmailHint(email);
@@ -108,11 +128,17 @@ function maskEmailHint(email) {
   const at = normalized.indexOf('@');
   const local = normalized.slice(0, at);
   const domain = normalized.slice(at + 1);
-  const maskedLocal = local.length <= 1 ? '*'
-    : local.length === 2 ? local[0] + '***'
-      : local[0] + '***' + local[local.length - 1];
-  const maskedDomain = domain ? domain[0] + '***' : '***';
-  return `${maskedLocal}@${maskedDomain}`;
+  let maskedLocal;
+  if (local.length >= 6) {
+    maskedLocal = local.slice(0, 2) + '***' + local.slice(-2);
+  } else if (local.length >= 4) {
+    maskedLocal = local[0] + '***' + local[local.length - 1];
+  } else if (local.length >= 2) {
+    maskedLocal = local[0] + '***';
+  } else {
+    maskedLocal = '***';
+  }
+  return `${maskedLocal}@${domain}`;
 }
 
 function decodeJwtPayload(jwt) {
@@ -436,6 +462,7 @@ function getMemState(stateDir) {
       codexAggMemo: null,
       agyState: null,
       agyStateStamp: '',
+      legacyHintUpgradeDone: false,
       liveProbeMemo: null
     };
     memStateByDir.set(key, state);
@@ -1400,6 +1427,7 @@ function loadAgyWindowState(stateDir, mem) {
   }
   mem.agyState = state;
   mem.agyStateStamp = stamp;
+  mem.legacyHintUpgradeDone = false;
   return { state, stateFile };
 }
 
@@ -1409,7 +1437,7 @@ function mergeAgyObservationIntoState(state, obs, nowSec, cutoffSec) {
 
   let dirty = false;
   const prevAcct = state.accounts[obs.accountKey];
-  const nextHint = obs.hint || prevAcct?.hint || '';
+  const nextHint = preferBetterHint(obs.hint, prevAcct?.hint || '');
   const nextPlan = obs.plan || prevAcct?.plan || '';
   if (!prevAcct || prevAcct.hint !== nextHint || prevAcct.plan !== nextPlan) {
     state.accounts[obs.accountKey] = {
@@ -1507,6 +1535,52 @@ function mergeAgyObservationIntoState(state, obs, nowSec, cutoffSec) {
   return dirty;
 }
 
+function statIdeStateMtimeMs(filePath, agy) {
+  if (typeof agy?.sourceStatWithWal === 'function') {
+    const info = agy.sourceStatWithWal('ide', filePath);
+    if (info && Number.isFinite(info.mtimeMs)) return info.mtimeMs;
+  }
+  let mtimeMs = -1;
+  try {
+    mtimeMs = fs.statSync(filePath).mtimeMs;
+  } catch {
+    return -1;
+  }
+  if (!String(filePath).toLowerCase().endsWith('.json')) {
+    try {
+      const walStat = fs.statSync(`${filePath}-wal`);
+      if (walStat.size > 0 && walStat.mtimeMs > mtimeMs) mtimeMs = walStat.mtimeMs;
+    } catch {}
+  }
+  return mtimeMs;
+}
+
+function resolveIdeFallbackEmail(sources) {
+  const ideStates = Array.isArray(sources?.ideStates) ? sources.ideStates : [];
+  if (ideStates.length === 0) return '';
+  const agy = getAgyAccountsMod();
+  if (typeof agy?.readIdeStateEmail !== 'function') return '';
+  const ranked = [];
+  for (let i = 0; i < ideStates.length; i += 1) {
+    const filePath = ideStates[i];
+    const mtimeMs = statIdeStateMtimeMs(filePath, agy);
+    if (mtimeMs < 0) continue;
+    ranked.push({
+      filePath,
+      mtimeMs,
+      isJson: String(filePath).toLowerCase().endsWith('.json') ? 1 : 0
+    });
+  }
+  if (ranked.length > 1) {
+    ranked.sort((a, b) => (b.mtimeMs - a.mtimeMs) || (b.isJson - a.isJson));
+  }
+  for (let i = 0; i < ranked.length; i += 1) {
+    const email = normalizeEmail(agy.readIdeStateEmail(ranked[i].filePath));
+    if (email) return email;
+  }
+  return '';
+}
+
 async function probeAgyLiveSnapshots(sources, options = {}) {
   const env = options.env || process.env;
   const homeDir = options.homeDir || os.homedir();
@@ -1575,7 +1649,7 @@ async function probeAgyLiveSnapshots(sources, options = {}) {
     }
   }
 
-  // Tier 2: Local RPC in parallel with Tier 1 (covers desktop agy1 with Keyring / Keychain / safeStorage)
+  // Tier 2: Local RPC in parallel with Tier 1 (covers desktop agy1/agy2 with Keyring / Keychain / safeStorage)
   if (
     probeMod
     && typeof probeMod.probe === 'function'
@@ -1589,13 +1663,23 @@ async function probeAgyLiveSnapshots(sources, options = {}) {
         platform
       });
       if (!snap) return { tier: 'rpc', items: [] };
-      let accountEmail = normalizeEmail(snap.accountEmail || '');
-      if (!accountEmail && sources.ideStates.length === 1) {
-        const agy = getAgyAccountsMod();
-        if (typeof agy?.readIdeStateEmail === 'function') {
-          accountEmail = normalizeEmail(agy.readIdeStateEmail(sources.ideStates[0]));
-        }
+      const rpcEmail = normalizeEmail(snap.accountEmail || '');
+      if (rpcEmail) {
+        try {
+          const agy = getAgyAccountsMod();
+          if (typeof agy?.recordObservedIdeAccount === 'function') {
+            agy.recordObservedIdeAccount({
+              email: rpcEmail,
+              stateDir: options.stateDir,
+              env,
+              source: 'rpc',
+              nowMs: options.nowMs ?? Date.now(),
+              persist: options.persist
+            });
+          }
+        } catch {}
       }
+      const accountEmail = rpcEmail || resolveIdeFallbackEmail(sources);
       return {
         tier: 'rpc',
         items: extractAgyWindowsFromSnapshot({ ...snap, accountEmail }, 'rpc', nowSec)
@@ -1615,12 +1699,9 @@ async function probeAgyLiveSnapshots(sources, options = {}) {
     String(env.TOKEN_MONITOR_QUOTA_CLI_FALLBACK || '0') === '1'
     && cliQuotaMod
     && typeof cliQuotaMod.readAntigravityCliQuota === 'function'
-    && sources.ideStates.length === 1
+    && sources.ideStates.length > 0
   ) {
-    const agy = getAgyAccountsMod();
-    const desktopEmail = typeof agy?.readIdeStateEmail === 'function'
-      ? normalizeEmail(agy.readIdeStateEmail(sources.ideStates[0]))
-      : '';
+    const desktopEmail = resolveIdeFallbackEmail(sources);
     const desktopKey = agyAccountKey(desktopEmail);
     const alreadyCovered = desktopKey && readings.some((r) => r.accountKey === desktopKey);
     if (desktopKey && !alreadyCovered) {
@@ -1800,7 +1881,11 @@ async function collectAgyQuotaWindows(options = {}) {
       if (stat.mtimeMs < cutoffMs) continue;
       liveLogs.add(fp);
       const cached = state.log429Cache[fp];
-      if (!cached || cached.mtimeMs !== stat.mtimeMs || cached.size !== stat.size) {
+      const hasLegacyAnchorHint = Boolean(
+        Array.isArray(cached?.anchors)
+        && cached.anchors.some((a) => isLegacyMaskedHint(a?.hint))
+      );
+      if (!cached || cached.mtimeMs !== stat.mtimeMs || cached.size !== stat.size || hasLegacyAnchorHint) {
         const anchors = parseLog429File(fp, getFallbackEmail());
         state.log429Cache[fp] = { mtimeMs: stat.mtimeMs, size: stat.size, anchors };
         stateDirty = true;
@@ -1835,13 +1920,43 @@ async function collectAgyQuotaWindows(options = {}) {
     ) {
       liveReadings = mem.liveProbeMemo.readings;
     } else {
-      liveReadings = await probeAgyLiveSnapshots(sources, options);
+      liveReadings = await probeAgyLiveSnapshots(sources, { ...options, stateDir, nowMs });
       if (memoTtlMs > 0 && !hasInjectedMocks) {
         mem.liveProbeMemo = { key: probeKey, atMs: nowMs, readings: liveReadings };
       }
     }
     for (const obs of liveReadings) {
       if (mergeAgyObservationIntoState(state, obs, nowSec, cutoffSec)) {
+        stateDirty = true;
+      }
+    }
+  }
+
+  // One-time local auth fallback upgrade if any persisted account still holds a legacy ***-domain hint
+  if (
+    !mem.legacyHintUpgradeDone
+    && Object.values(state.accounts || {}).some((acct) => isLegacyMaskedHint(acct?.hint))
+  ) {
+    mem.legacyHintUpgradeDone = true;
+    const localEmails = [];
+    for (const fp of sources.cliOauthFiles || []) {
+      const entry = readOauthTokenEntry(fp);
+      if (entry?.email) localEmails.push(entry.email);
+    }
+    const agy = getAgyAccountsMod();
+    if (typeof agy?.readIdeStateEmail === 'function') {
+      for (const fp of sources.ideStates || []) {
+        const email = normalizeEmail(agy.readIdeStateEmail(fp));
+        if (email) localEmails.push(email);
+      }
+    }
+    for (const email of localEmails) {
+      const k = agyAccountKey(email);
+      const acct = k ? state.accounts[k] : null;
+      if (!acct || !isLegacyMaskedHint(acct.hint)) continue;
+      const upgraded = maskEmailHint(email);
+      if (upgraded && upgraded !== acct.hint) {
+        acct.hint = upgraded;
         stateDirty = true;
       }
     }
@@ -1941,7 +2056,7 @@ function windowIdentityKey(w) {
   return `${w.provider}|${w.accountKey}|${w.pool}|${w.kind}|${w.resetSec}`;
 }
 
-function hashWindowEntry(w) {
+function hashWindowEntry(w, accountHint = '') {
   const sig = JSON.stringify([
     w.startSec,
     w.resetSec,
@@ -1951,7 +2066,8 @@ function hashWindowEntry(w) {
     w.pts,
     w.tokens,
     w.cost,
-    w.messages
+    w.messages,
+    accountHint || ''
   ]);
   return crypto.createHash('sha256').update(sig).digest('base64url').slice(0, 16);
 }
@@ -1987,7 +2103,7 @@ function trimQuotaWindowsToBudget(payload, maxBytes, collectWindowHashes) {
       const meta = allAccounts[k] || {};
       out[k] = {
         provider: winList[i].provider,
-        hint: String(meta.hint || '').slice(0, 64),
+        hint: String(meta.hint || '').slice(0, 80),
         plan: cleanLabel(meta.plan || winList[i].plan || '', '')
       };
     }
@@ -2080,7 +2196,7 @@ async function collectQuotaWindowsPayload(options = {}) {
 
   for (const w of sanitized) {
     const key = windowIdentityKey(w);
-    const digest = hashWindowEntry(w);
+    const digest = hashWindowEntry(w, rawCollected.accounts[w.accountKey]?.hint || '');
     if (ackedWindowHashes && getAckedHash(ackedWindowHashes, key) === digest) {
       continue;
     }
@@ -2115,6 +2231,7 @@ module.exports = {
   parseLog429File,
   readCodexAuth,
   scanCodexQuotaWindows,
+  resolveIdeFallbackEmail,
   extractAgyWindowsFromSnapshot,
   collectAgyQuotaWindows,
   windowIdentityKey,

@@ -23,6 +23,7 @@ const {
   QUOTA_SOURCES,
   QUOTA_POOL_RE,
   cleanLabel,
+  mergeMaskedEmailHint,
   publicUser,
   publicDeviceId,
   combinePeriods,
@@ -398,6 +399,17 @@ async function createApp(options = {}) {
   archive.startUploadTracking(currentTime());
   const namesFile = path.join(dataDir, 'device-names.json');
   const deviceNames = readJson(namesFile, {});
+  const clientVersionsFile = path.join(dataDir, 'client-versions.json');
+  const clientVersions = new Map();
+  {
+    const rawVersions = readJson(clientVersionsFile, {});
+    if (isPlainObject(rawVersions)) {
+      for (const [k, val] of Object.entries(rawVersions)) {
+        const ver = typeof val === 'string' ? val : (isPlainObject(val) && typeof val.v === 'string' ? val.v : '');
+        if (CLIENT_VERSION_RE.test(ver)) clientVersions.set(k, ver);
+      }
+    }
+  }
   const privateAccountsFile = path.join(dataDir, 'agy-accounts-private.json');
   const privateAccounts = readJson(privateAccountsFile, {});
   const groupsFile = options.groupsFile || process.env.TOKEN_USAGE_GROUPS || path.join(ROOT, 'config/groups.json');
@@ -405,6 +417,7 @@ async function createApp(options = {}) {
   const clientReleaseDir = options.clientReleaseDir !== undefined ? options.clientReleaseDir : path.join(ROOT, 'client-release');
   let cachedClientRelease = { statKey: null, checkedAt: -Infinity, value: null };
   const nameKey = (userId, deviceId) => `${userId}\u0000${deviceId}`;
+  const versionKey = (userId, deviceId) => `${userId}:${deviceId}`;
   const hubs = new Map();
   const heartbeats = new Map();
   const uploadBaselines = createGzipUploadBaselines({ maxEntries: 256, maxBytes: 8 * 1024 * 1024 });
@@ -415,6 +428,27 @@ async function createApp(options = {}) {
 
   function invalidatePublicCache() {
     publicCache = null;
+  }
+
+  function persistClientVersions() {
+    writeJsonAtomic(clientVersionsFile, Object.fromEntries(clientVersions));
+    try { fs.chmodSync(clientVersionsFile, 0o600); } catch {}
+  }
+
+  function parseClientVersionHeader(req) {
+    const raw = headerValue(req, 'x-token-usage-client-version');
+    if (typeof raw !== 'string') return '';
+    const trimmed = raw.trim();
+    return CLIENT_VERSION_RE.test(trimmed) ? trimmed : '';
+  }
+
+  function recordClientVersion(userId, targetDeviceId, reportedVersion) {
+    if (!reportedVersion || !targetDeviceId) return false;
+    const vKey = versionKey(userId, targetDeviceId);
+    if (clientVersions.get(vKey) === reportedVersion) return false;
+    clientVersions.set(vKey, reportedVersion);
+    persistClientVersions();
+    return true;
   }
 
   function loadGroupsConfig() {
@@ -446,6 +480,7 @@ async function createApp(options = {}) {
     try {
       const stat = fs.lstatSync(manifestPath);
       if (!stat.isFile()) {
+        if (cachedClientRelease.value !== null) invalidatePublicCache();
         cachedClientRelease = { statKey: null, checkedAt: nowMs, value: null };
         return null;
       }
@@ -457,11 +492,16 @@ async function createApp(options = {}) {
         } catch {
           loaded = null;
         }
+        const prevVersion = cachedClientRelease.value?.version || '';
+        const nextVersion = loaded?.version || '';
         cachedClientRelease = { statKey, checkedAt: nowMs, value: loaded };
+        if (prevVersion !== nextVersion) invalidatePublicCache();
       }
     } catch {
       if (cachedClientRelease.statKey !== null || cachedClientRelease.value !== null) {
+        const hadVersion = Boolean(cachedClientRelease.value?.version);
         cachedClientRelease = { statKey: null, checkedAt: nowMs, value: null };
+        if (hadVersion) invalidatePublicCache();
       }
     }
     return cachedClientRelease.value;
@@ -522,6 +562,7 @@ async function createApp(options = {}) {
 
   function getPublicCache() {
     const groupsConfig = loadGroupsConfig();
+    const latestClientVersion = loadClientRelease()?.version || '';
     const now = currentTime();
     if (publicCache && now < publicCache.nextExpiryAt) return publicCache;
 
@@ -546,6 +587,7 @@ async function createApp(options = {}) {
         now,
         staleAfterMs: STALE_AFTER_MS,
         heartbeats: (deviceId) => heartbeats.get(nameKey(user.id, deviceId)),
+        clientVersion: (deviceId) => clientVersions.get(versionKey(user.id, deviceId)) || '',
         onDeviceExpiry: trackExpiry
       }
     ));
@@ -554,6 +596,7 @@ async function createApp(options = {}) {
     const internal = {
       generatedAt,
       timeZone: TIME_ZONE,
+      ...(latestClientVersion ? { latestClientVersion } : {}),
       users: people,
       accounts,
       groups,
@@ -689,7 +732,7 @@ async function createApp(options = {}) {
         const acctKey = String(rawKey || '').trim().toLowerCase();
         if (!ACCOUNT_KEY_RE.test(acctKey)) continue;
         const prev = privateAccounts[acctKey] || { hint: '', firstSeen: nowIso, lastSeen: nowIso, seenBy: {} };
-        const nextHint = cleanLabel(meta?.hint || '', 40) || prev.hint || '';
+        const nextHint = mergeMaskedEmailHint(meta?.hint, prev.hint);
         const nextLast = (typeof meta?.lastSeen === 'string' && meta.lastSeen) || nowIso;
         const prevSeenBy = prev.seenBy?.[user.id];
         if (nextHint !== prev.hint || nextLast !== prev.lastSeen || prevSeenBy !== nextLast || !privateAccounts[acctKey]) {
@@ -712,7 +755,7 @@ async function createApp(options = {}) {
         const acctKey = String(rawKey || '').trim().toLowerCase();
         if (!QUOTA_ACCOUNT_KEY_RE.test(acctKey)) continue;
         const prev = privateAccounts[acctKey] || { hint: '', firstSeen: nowIso, lastSeen: nowIso, seenBy: {} };
-        const nextHint = cleanLabel(meta?.hint || '', 40) || prev.hint || '';
+        const nextHint = mergeMaskedEmailHint(meta?.hint, prev.hint);
         const nextPlan = cleanLabel(meta?.plan || '', 48) || prev.plan || '';
         const nextProvider = QUOTA_PROVIDERS.has(meta?.provider)
           ? meta.provider
@@ -971,6 +1014,7 @@ async function createApp(options = {}) {
       }
 
       const hub = hubs.get(user.id);
+      const reportedClientVersion = parseClientVersionHeader(req);
 
       if (pathname === '/api/ingest/heartbeat') {
         if (typeof incoming.deviceId !== 'string' || !incoming.deviceId.trim()) {
@@ -990,6 +1034,7 @@ async function createApp(options = {}) {
         }
         deviceId = targetId;
         heartbeats.set(key, new Date(now).toISOString());
+        recordClientVersion(user.id, targetId, reportedClientVersion);
         invalidatePublicCache();
         return json(res, 200, {
           ok: true,
@@ -1030,6 +1075,7 @@ async function createApp(options = {}) {
         uploadBaselines.forget(key);
       }
 
+      recordClientVersion(user.id, record.deviceId, reportedClientVersion);
       applyDeviceSidecars(user, record.deviceId, incoming, now);
       invalidatePublicCache();
 
@@ -1074,6 +1120,9 @@ async function createApp(options = {}) {
     if (Object.hasOwn(deviceNames, key)) {
       delete deviceNames[key];
       writeJsonAtomic(namesFile, deviceNames);
+    }
+    if (clientVersions.delete(versionKey(user.id, targetDeviceId))) {
+      persistClientVersions();
     }
     invalidatePublicCache();
     return json(res, 200, { ok: true, deviceId: targetDeviceId });

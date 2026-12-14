@@ -70,15 +70,31 @@ function createIdeStateDb(filePath, email) {
   db.close();
 }
 
-test('normalizes emails deterministically and never leaks raw email in hints', () => {
+test('normalizes emails deterministically and masks hints safely across all prefix lengths', () => {
   const k1 = agy.accountKeyForEmail('Alice.One@GoogleMail.COM ');
   const k2 = agy.accountKeyForEmail('alice.one@gmail.com');
   assert.equal(k1, k2);
   assert.match(k1, /^agy_[0-9a-f]{12}$/);
-  const hint = agy.maskEmailHint('alice.one@gmail.com');
-  assert.equal(hint, 'a***e@g***');
-  assert.equal(hint.includes('gmail'), false);
-  assert.equal(hint.includes('alice'), false);
+
+  const cases = [
+    ['x@example.com', '***@example.com'],
+    ['ab@example.com', 'a***@example.com'],
+    ['abc@example.com', 'a***@example.com'],
+    ['john@example.com', 'j***n@example.com'],
+    ['alice@example.com', 'a***e@example.com'],
+    ['abcdef@example.com', 'ab***ef@example.com'],
+    ['alice.smith@example.com', 'al***th@example.com'],
+    ['Alice.One@GoogleMail.COM ', 'al***ne@gmail.com'],
+    ['', ''],
+    ['not-an-email', '']
+  ];
+  for (const [input, expected] of cases) {
+    const hint = agy.maskEmailHint(input);
+    assert.equal(hint, expected, `maskEmailHint(${JSON.stringify(input)})`);
+  }
+  const sampleHint = agy.maskEmailHint('alice.one@gmail.com');
+  assert.equal(sampleHint.includes('alice'), false);
+  assert.equal(sampleHint.includes('alice.one'), false);
 });
 
 test('splits concurrent agy + agy2 profiles, same-conversation switches, and subagent root_cascade_id', (t) => {
@@ -147,8 +163,8 @@ test('splits concurrent agy + agy2 profiles, same-conversation switches, and sub
   assert.equal(serialized.includes(emailB), false, 'raw emailB must never appear in payload');
 
   assert.ok(enriched.agyAccounts, 'agyAccounts should be attached');
-  assert.equal(enriched.agyAccounts.accounts[keyA].hint, 'f***a@g***');
-  assert.equal(enriched.agyAccounts.accounts[keyB].hint, 'p***a@g***');
+  assert.equal(enriched.agyAccounts.accounts[keyA].hint, 'fa***ha@gmail.com');
+  assert.equal(enriched.agyAccounts.accounts[keyB].hint, 'pe***ta@gmail.com');
 
   const day = enriched.agyAccounts.daily.find((d) => d.date === '2026-12-10');
   assert.ok(day);
@@ -489,4 +505,436 @@ test('getCachedGenerations returns read-only attributed generations with time fi
   agy.resetMemoryCaches(stateDir);
   const reloaded = agy.getCachedGenerations({ stateDir });
   assert.equal(reloaded.length, 2);
+});
+
+test('auto-upgrades legacy ***-domain hints in timeline and log cache without source file changes', (t) => {
+  const home = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'agy-hint-upgrade-')));
+  const stateDir = path.join(home, 'agent-state');
+  t.after(() => {
+    agy.resetMemoryCaches(stateDir);
+    fs.rmSync(home, { recursive: true, force: true });
+  });
+
+  const oauthEmail = 'oauth.alpha@gmail.com';
+  const ideEmail = 'ide.beta@example.com';
+  const cliEmail = 'cli.gamma@example.com';
+  const oauthKey = agy.accountKeyForEmail(oauthEmail);
+  const ideKey = agy.accountKeyForEmail(ideEmail);
+  const cliKey = agy.accountKeyForEmail(cliEmail);
+
+  const oauthFile = path.join(home, '.gemini', 'antigravity-cli', 'antigravity-oauth-token');
+  fs.mkdirSync(path.dirname(oauthFile), { recursive: true });
+  fs.writeFileSync(oauthFile, JSON.stringify({ id_token_email: oauthEmail, access_token: 'tok-1' }));
+
+  const stateDb = path.join(home, '.config', 'Antigravity', 'User', 'globalStorage', 'state.vscdb');
+  createIdeStateDb(stateDb, ideEmail);
+
+  const logDir = path.join(home, '.gemini', 'antigravity-cli', 'log');
+  fs.mkdirSync(logDir, { recursive: true });
+  const logFile = path.join(logDir, 'cli-20261210_120000.log');
+  fs.writeFileSync(logFile, [
+    `I1210 12:00:00.000 1 a.go:1] applyAuthResult: email=${cliEmail}`
+  ].join('\n'));
+
+  const oauthStat = fs.statSync(oauthFile);
+  const ideStat = fs.statSync(stateDb);
+  const logStat = fs.statSync(logFile);
+  const t0 = Date.UTC(2026, 11, 10, 4, 0, 0);
+
+  // Seed legacy timeline + v2 log cache with IDENTICAL file stamps and old ***-domain hints
+  fs.mkdirSync(stateDir, { recursive: true });
+  const timelineFile = path.join(stateDir, 'agy-auth-timeline.json');
+  fs.writeFileSync(timelineFile, JSON.stringify({
+    version: 1,
+    trackingSinceMs: t0,
+    sources: {
+      [oauthFile]: {
+        kind: 'cli',
+        mtimeMs: oauthStat.mtimeMs,
+        size: oauthStat.size,
+        stamp: `${oauthStat.size}:${oauthStat.mtimeMs}`,
+        accountKey: oauthKey,
+        hint: 'o***a@g***',
+        observedAtMs: t0
+      },
+      [stateDb]: {
+        kind: 'ide',
+        mtimeMs: ideStat.mtimeMs,
+        size: ideStat.size,
+        stamp: `${ideStat.size}:${ideStat.mtimeMs}`,
+        accountKey: ideKey,
+        hint: 'i***a@e***',
+        observedAtMs: t0
+      }
+    },
+    events: [
+      { tsMs: t0, kind: 'cli', source: 'antigravity-oauth-token', accountKey: oauthKey, hint: 'o***a@g***' },
+      { tsMs: t0, kind: 'ide', source: 'state.vscdb', accountKey: ideKey, hint: 'i***a@e***' }
+    ]
+  }));
+
+  const cacheFile = path.join(stateDir, 'agy-account-cache.json');
+  fs.writeFileSync(cacheFile, JSON.stringify({
+    version: 2,
+    models: [],
+    logs: {
+      [logFile]: {
+        mtimeMs: logStat.mtimeMs,
+        size: logStat.size,
+        windows: [],
+        accounts: { [cliKey]: { hint: 'c***a@e***', lastSeenMs: t0 } }
+      }
+    },
+    dbs: {},
+    ide: {}
+  }));
+
+  const legacyAccountsKey = JSON.stringify([
+    [cliKey, 'c***a@e***'],
+    [ideKey, 'i***a@e***'],
+    [oauthKey, 'o***a@g***']
+  ].sort((a, b) => a[0].localeCompare(b[0])));
+
+  let nextAccountsKey = '';
+  const upgraded = agy.enrichIngestPayload({ deviceId: 'dev1', history: { daily: [] } }, {
+    homeDir: home,
+    stateDir,
+    env: {},
+    platform: 'linux',
+    timeZone: 'Asia/Shanghai',
+    nowMs: t0 + 60_000,
+    ackedDayHashes: new Map(),
+    ackedAccountsKey: legacyAccountsKey,
+    onAccountsKey: (k) => { nextAccountsKey = k; }
+  });
+
+  assert.ok(upgraded.agyAccounts, 'upgraded hints must trigger agyAccounts emission even with unchanged files');
+  assert.equal(upgraded.agyAccounts.accounts[oauthKey].hint, 'oa***ha@gmail.com');
+  assert.equal(upgraded.agyAccounts.accounts[ideKey].hint, 'id***ta@example.com');
+  assert.equal(upgraded.agyAccounts.accounts[cliKey].hint, 'cl***ma@example.com');
+  assert.notEqual(nextAccountsKey, legacyAccountsKey);
+
+  // Verify upgraded hints were persisted to BOTH timeline (sources + events) and v2 log cache
+  const persistedTl = JSON.parse(fs.readFileSync(timelineFile, 'utf8'));
+  assert.equal(persistedTl.sources[oauthFile].hint, 'oa***ha@gmail.com');
+  assert.equal(persistedTl.sources[stateDb].hint, 'id***ta@example.com');
+  assert.equal(persistedTl.events.find((e) => e.accountKey === oauthKey).hint, 'oa***ha@gmail.com');
+  assert.equal(persistedTl.events.find((e) => e.accountKey === ideKey).hint, 'id***ta@example.com');
+
+  const persistedCache = JSON.parse(fs.readFileSync(cacheFile, 'utf8'));
+  assert.equal(persistedCache.logs[logFile].accounts[cliKey].hint, 'cl***ma@example.com');
+
+  // Subsequent sampleAuthSources must NOT rewrite timeline once upgraded
+  const fixedMtime = new Date(t0 - 5000);
+  fs.utimesSync(timelineFile, fixedMtime, fixedMtime);
+  const mtimeBefore = fs.statSync(timelineFile).mtimeMs;
+  agy.sampleAuthSources({ homeDir: home, stateDir, env: {}, platform: 'linux', nowMs: t0 + 120_000 });
+  assert.equal(fs.statSync(timelineFile).mtimeMs, mtimeBefore, 'upgraded timeline must not rewrite on idle ticks');
+
+  // Subsequent delta with upgraded ackedAccountsKey must skip agyAccounts
+  const idle = agy.enrichIngestPayload({ deviceId: 'dev1', history: { daily: [] } }, {
+    homeDir: home,
+    stateDir,
+    env: {},
+    platform: 'linux',
+    timeZone: 'Asia/Shanghai',
+    nowMs: t0 + 180_000,
+    ackedDayHashes: new Map(),
+    ackedAccountsKey: nextAccountsKey
+  });
+  assert.equal(Object.hasOwn(idle, 'agyAccounts'), false);
+});
+
+test('discovers and attributes pure Antigravity 2.0 app_storage.json across win32, linux, and darwin with account switching', (t) => {
+  const root = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'agy-v2-storage-')));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+
+  const cases = [
+    {
+      name: 'win32',
+      platform: 'win32',
+      home: path.join(root, 'win-home'),
+      env: (h) => ({ APPDATA: path.join(h, 'CustomRoaming') }),
+      storageRel: (h) => path.join(h, 'CustomRoaming', 'Antigravity', 'app_storage.json'),
+      cacheRel: (h) => path.join(h, 'CustomRoaming', 'tokscale', 'antigravity-cache', 'sessions'),
+      email1: 'desktop.win.one@example.com',
+      email2: 'desktop.win.two@example.org',
+      expectedHint1: 'de***ne@example.com',
+      expectedHint2: 'de***wo@example.org'
+    },
+    {
+      name: 'linux',
+      platform: 'linux',
+      home: path.join(root, 'linux-home'),
+      env: (h) => ({ XDG_CONFIG_HOME: path.join(h, 'xdg-cfg') }),
+      storageRel: (h) => path.join(h, 'xdg-cfg', 'Antigravity', 'app_storage.json'),
+      cacheRel: (h) => path.join(h, 'xdg-cfg', 'tokscale', 'antigravity-cache', 'sessions'),
+      email1: 'desktop.lin.one@example.com',
+      email2: 'desktop.lin.two@example.org',
+      expectedHint1: 'de***ne@example.com',
+      expectedHint2: 'de***wo@example.org'
+    },
+    {
+      name: 'darwin',
+      platform: 'darwin',
+      home: path.join(root, 'mac-home'),
+      env: () => ({}),
+      storageRel: (h) => path.join(h, 'Library', 'Application Support', 'Antigravity', 'app_storage.json'),
+      cacheRel: (h) => path.join(h, 'Library', 'Application Support', 'tokscale', 'antigravity-cache', 'sessions'),
+      email1: 'desktop.mac.one@example.com',
+      email2: 'desktop.mac.two@example.org',
+      expectedHint1: 'de***ne@example.com',
+      expectedHint2: 'de***wo@example.org'
+    }
+  ];
+
+  const t0 = Date.UTC(2026, 11, 12, 2, 0, 0);
+  const tAfter1 = t0 + 10 * 60 * 1000;
+  const tSwitch = t0 + 60 * 60 * 1000;
+  const tAfter2 = tSwitch + 10 * 60 * 1000;
+
+  for (const tc of cases) {
+    const stateDir = path.join(tc.home, 'agent-state');
+    t.after(() => agy.resetMemoryCaches(stateDir));
+    const storagePath = tc.storageRel(tc.home);
+    const cacheDir = tc.cacheRel(tc.home);
+    fs.mkdirSync(path.dirname(storagePath), { recursive: true });
+    fs.mkdirSync(cacheDir, { recursive: true });
+
+    fs.writeFileSync(storagePath, JSON.stringify({
+      'agy.onboarding.lastLoginUsername': tc.email1,
+      'agy.windowBounds': { width: 1200, height: 800 }
+    }));
+    fs.utimesSync(storagePath, t0 / 1000, t0 / 1000);
+
+    const env = tc.env(tc.home);
+    const discovered = agy.discoverAgySources({ homeDir: tc.home, env, platform: tc.platform });
+    assert.deepEqual(discovered.ideStates, [fs.realpathSync(storagePath)], `${tc.name}: must discover app_storage.json`);
+    assert.equal(agy.readIdeStateEmail(storagePath), tc.email1);
+
+    // JSON state files must NOT inspect -wal sidecars
+    fs.writeFileSync(`${storagePath}-wal`, Buffer.from('synthetic-non-empty-wal'));
+    const jsonInfo = agy.sourceStatWithWal('ide', storagePath);
+    assert.equal(jsonInfo.stamp.includes('|'), false, `${tc.name}: app_storage.json stamp must ignore -wal`);
+    fs.unlinkSync(`${storagePath}-wal`);
+
+    const tl1 = agy.sampleAuthSources({ homeDir: tc.home, stateDir, env, platform: tc.platform, nowMs: t0 });
+    const key1 = agy.accountKeyForEmail(tc.email1);
+    const key2 = agy.accountKeyForEmail(tc.email2);
+    assert.equal(tl1.events.length, 1);
+    assert.equal(tl1.events[0].kind, 'ide');
+    assert.equal(tl1.events[0].source, 'app_storage.json');
+    assert.equal(tl1.events[0].accountKey, key1);
+    assert.equal(tl1.events[0].hint, tc.expectedHint1);
+
+    // Switch account in app_storage.json
+    fs.writeFileSync(storagePath, JSON.stringify({
+      'agy.onboarding.lastLoginUsername': tc.email2,
+      'agy.windowBounds': { width: 1400, height: 900 }
+    }));
+    fs.utimesSync(storagePath, tSwitch / 1000, tSwitch / 1000);
+    const tl2 = agy.sampleAuthSources({ homeDir: tc.home, stateDir, env, platform: tc.platform, nowMs: tSwitch + 5000 });
+    assert.equal(tl2.events.length, 2);
+    assert.equal(tl2.events[1].accountKey, key2);
+    assert.equal(tl2.events[1].hint, tc.expectedHint2);
+
+    fs.writeFileSync(path.join(cacheDir, '99999999-9999-4999-8999-999999999999-v2.jsonl'), [
+      JSON.stringify({ responseId: `${tc.name}-r1`, modelId: 'gemini-4-neon', input: 3000, output: 1000, cacheRead: 0, cacheWrite: 0, timestamp: new Date(tAfter1).toISOString() }),
+      JSON.stringify({ responseId: `${tc.name}-r2`, modelId: 'gemini-4-neon', input: 7000, output: 2000, cacheRead: 0, cacheWrite: 0, timestamp: new Date(tAfter2).toISOString() })
+    ].join('\n'));
+
+    const scanned = agy.scanAgyAccounts({ homeDir: tc.home, stateDir, env, platform: tc.platform, timeZone: 'Asia/Shanghai', nowMs: tAfter2 + 1000 });
+    assert.equal(scanned.accountsMeta[key1].hint, tc.expectedHint1);
+    assert.equal(scanned.accountsMeta[key2].hint, tc.expectedHint2);
+    const dayMap = scanned.dailyMap.get('2026-12-12');
+    assert.ok(dayMap, `${tc.name}: expected 2026-12-12 bucket`);
+    assert.equal(dayMap.get(key1).tokens, 4000);
+    assert.equal(dayMap.get(key2).tokens, 9000);
+  }
+
+  // Fallback JSON field parsing & corrupt JSON safety
+  const fallbackFile = path.join(root, 'fallback.json');
+  fs.writeFileSync(fallbackFile, JSON.stringify({ antigravityAuthStatus: { email: 'Fallback.One@GoogleMail.COM' } }));
+  assert.equal(agy.readIdeStateEmail(fallbackFile), 'fallback.one@gmail.com');
+  fs.writeFileSync(fallbackFile, JSON.stringify({ email: 'direct.user@example.net' }));
+  assert.equal(agy.readIdeStateEmail(fallbackFile), 'direct.user@example.net');
+  fs.writeFileSync(fallbackFile, '{not valid json');
+  assert.equal(agy.readIdeStateEmail(fallbackFile), '');
+});
+
+test('suppresses disk writes and duplicate events on noisy app_storage.json updates when email is unchanged', (t) => {
+  const home = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'agy-noisy-json-')));
+  const stateDir = path.join(home, 'agent-state');
+  t.after(() => {
+    agy.resetMemoryCaches(stateDir);
+    fs.rmSync(home, { recursive: true, force: true });
+  });
+
+  const email = 'steady.desktop@example.com';
+  const key = agy.accountKeyForEmail(email);
+  const storagePath = path.join(home, '.config', 'Antigravity', 'app_storage.json');
+  fs.mkdirSync(path.dirname(storagePath), { recursive: true });
+  const t0 = Date.UTC(2026, 11, 12, 5, 0, 0);
+
+  fs.writeFileSync(storagePath, JSON.stringify({
+    'agy.onboarding.lastLoginUsername': email,
+    'window.bounds': { x: 10, y: 20, width: 1280, height: 720 }
+  }));
+  fs.utimesSync(storagePath, t0 / 1000, t0 / 1000);
+
+  agy.sampleAuthSources({ homeDir: home, stateDir, env: {}, platform: 'linux', nowMs: t0 });
+  const timelineFile = path.join(stateDir, 'agy-auth-timeline.json');
+  const pinnedTime = new Date(t0 - 15_000);
+  fs.utimesSync(timelineFile, pinnedTime, pinnedTime);
+  const statBefore = fs.statSync(timelineFile);
+
+  // Repeated noisy writes changing window bounds & unrelated keys while email stays unchanged
+  for (let i = 1; i <= 3; i += 1) {
+    fs.writeFileSync(storagePath, JSON.stringify({
+      'agy.onboarding.lastLoginUsername': email,
+      'window.bounds': { x: 10 + i * 50, y: 20 + i * 30, width: 1280 + i * 100, height: 720 + i * 40 },
+      'agy.recentComments': `comment-${'x'.repeat(i * 40)}`
+    }));
+    const nextSec = (t0 + i * 30_000) / 1000;
+    fs.utimesSync(storagePath, nextSec, nextSec);
+    const tl = agy.sampleAuthSources({ homeDir: home, stateDir, env: {}, platform: 'linux', nowMs: t0 + i * 30_000 });
+    assert.equal(tl.events.length, 1, `noisy write #${i} must not append duplicate timeline events`);
+    assert.equal(tl.events[0].accountKey, key);
+  }
+
+  const statAfter = fs.statSync(timelineFile);
+  assert.equal(statAfter.mtimeMs, statBefore.mtimeMs, 'timeline mtimeMs must stay untouched on noisy app_storage.json updates');
+  assert.equal(statAfter.size, statBefore.size, 'timeline size must stay untouched on noisy app_storage.json updates');
+});
+
+test('prioritizes newer Antigravity 2.0 app_storage.json over stale legacy state.vscdb without polluting timeline', (t) => {
+  const home = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'agy-coexist-test-')));
+  const stateDir = path.join(home, 'agent-state');
+  t.after(() => {
+    agy.resetMemoryCaches(stateDir);
+    fs.rmSync(home, { recursive: true, force: true });
+  });
+
+  const oldEmail = 'legacy.v1@example.com';
+  const newEmail = 'modern.v2@example.org';
+  const oldKey = agy.accountKeyForEmail(oldEmail);
+  const newKey = agy.accountKeyForEmail(newEmail);
+
+  const stateDb = path.join(home, '.config', 'Antigravity', 'User', 'globalStorage', 'state.vscdb');
+  const appStorage = path.join(home, '.config', 'Antigravity', 'app_storage.json');
+  const cacheDir = path.join(home, '.config', 'tokscale', 'antigravity-cache', 'sessions');
+  fs.mkdirSync(cacheDir, { recursive: true });
+
+  const tOld = Date.UTC(2026, 3, 10, 9, 20, 0);
+  const tNew = Date.UTC(2026, 11, 13, 9, 10, 0);
+  const tNow = Date.UTC(2026, 11, 13, 10, 0, 0);
+
+  createIdeStateDb(stateDb, oldEmail);
+  fs.utimesSync(stateDb, tOld / 1000, tOld / 1000);
+  fs.writeFileSync(appStorage, JSON.stringify({ 'agy.onboarding.lastLoginUsername': newEmail }));
+  fs.utimesSync(appStorage, tNew / 1000, tNew / 1000);
+
+  const discovered = agy.discoverAgySources({ homeDir: home, env: {}, platform: 'linux' });
+  assert.equal(discovered.ideStates.length, 2);
+
+  const tl = agy.sampleAuthSources({ homeDir: home, stateDir, env: {}, platform: 'linux', nowMs: tNow });
+  assert.equal(tl.events.length, 1, 'only the freshest IDE state file must emit a timeline event');
+  assert.equal(tl.events[0].accountKey, newKey);
+  assert.equal(tl.events[0].source, 'app_storage.json');
+  assert.equal(tl.events[0].hint, 'mo***v2@example.org');
+  assert.equal(tl.events.some((e) => e.accountKey === oldKey), false, 'stale state.vscdb must never pollute timeline.events');
+  assert.equal(Object.hasOwn(tl.sources, fs.realpathSync(stateDb)), false, 'stale state.vscdb must not be tracked when newer app_storage.json is readable');
+
+  // Even on transient corrupt mid-write of app_storage.json, stale state.vscdb must NOT overwrite newKey
+  fs.writeFileSync(appStorage, '{"agy.onboarding.lastLoginUsername":');
+  fs.utimesSync(appStorage, (tNow + 10_000) / 1000, (tNow + 10_000) / 1000);
+  const tlMidWrite = agy.sampleAuthSources({ homeDir: home, stateDir, env: {}, platform: 'linux', nowMs: tNow + 10_000 });
+  assert.equal(tlMidWrite.events.length, 1);
+  assert.equal(tlMidWrite.events[0].accountKey, newKey);
+
+  // Restore valid app_storage.json and verify IDE session attribution goes to newKey
+  fs.writeFileSync(appStorage, JSON.stringify({ 'agy.onboarding.lastLoginUsername': newEmail }));
+  fs.utimesSync(appStorage, (tNow + 20_000) / 1000, (tNow + 20_000) / 1000);
+  fs.writeFileSync(path.join(cacheDir, '12121212-1212-4121-8121-121212121212-coexist.jsonl'), [
+    JSON.stringify({ responseId: 'coexist-1', modelId: 'gemini-4-neon', input: 5000, output: 1500, cacheRead: 500, cacheWrite: 0, timestamp: new Date(tNow + 60_000).toISOString() })
+  ].join('\n'));
+
+  const payload = agy.buildAgyAccountsPayload({ history: { daily: [] } }, {
+    homeDir: home, stateDir, env: {}, platform: 'linux', timeZone: 'Asia/Shanghai', nowMs: tNow + 120_000
+  });
+  assert.equal(Object.hasOwn(payload.accounts, newKey), true);
+  assert.equal(Object.hasOwn(payload.accounts, oldKey), false);
+  assert.equal(payload.daily[0].accounts[newKey].tokens, 7000);
+});
+
+test('recordObservedIdeAccount attributes IDE sessions without any IDE state file and avoids disk churn on steady ticks', (t) => {
+  const home = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'agy-rpc-fallback-')));
+  const stateDir = path.join(home, 'agent-state');
+  t.after(() => {
+    agy.resetMemoryCaches(stateDir);
+    fs.rmSync(home, { recursive: true, force: true });
+  });
+
+  const email1 = 'rpc.primary@example.com';
+  const email2 = 'rpc.switched@example.org';
+  const key1 = agy.accountKeyForEmail(email1);
+  const key2 = agy.accountKeyForEmail(email2);
+
+  // Invalid email is ignored cleanly without creating stateDir
+  assert.equal(agy.recordObservedIdeAccount({ email: 'not-an-email', stateDir }), null);
+  assert.equal(fs.existsSync(stateDir), false);
+
+  const t0 = Date.UTC(2026, 11, 13, 4, 0, 0);
+  const first = agy.recordObservedIdeAccount({ email: email1, stateDir, source: 'rpc', nowMs: t0 });
+  assert.ok(first);
+  assert.equal(first.accountKey, key1);
+  assert.equal(first.hint, 'rp***ry@example.com');
+  assert.equal(first.changed, true);
+  assert.equal(first.persisted, true);
+
+  const timelineFile = path.join(stateDir, 'agy-auth-timeline.json');
+  const tl1 = JSON.parse(fs.readFileSync(timelineFile, 'utf8'));
+  assert.equal(tl1.sources['rpc:antigravity'].accountKey, key1);
+  assert.equal(tl1.sources['rpc:antigravity'].hint, 'rp***ry@example.com');
+  assert.equal(tl1.events.length, 1);
+  assert.equal(tl1.events[0].kind, 'ide');
+  assert.equal(tl1.events[0].source, 'rpc');
+  assert.equal(tl1.events[0].accountKey, key1);
+
+  // Repeat call with same email -> ZERO disk writes (both warm and after cold memory reset)
+  const pinnedTime = new Date(t0 - 10_000);
+  fs.utimesSync(timelineFile, pinnedTime, pinnedTime);
+  const mtimeBefore = fs.statSync(timelineFile).mtimeMs;
+
+  const steadyWarm = agy.recordObservedIdeAccount({ email: email1, stateDir, source: 'rpc', nowMs: t0 + 30_000 });
+  assert.equal(steadyWarm.changed, false);
+  assert.equal(steadyWarm.persisted, false);
+  assert.equal(fs.statSync(timelineFile).mtimeMs, mtimeBefore, 'steady warm RPC observation must not rewrite timeline');
+
+  agy.resetMemoryCaches(stateDir);
+  const steadyCold = agy.recordObservedIdeAccount({ email: email1, stateDir, source: 'rpc', nowMs: t0 + 60_000 });
+  assert.equal(steadyCold.changed, false);
+  assert.equal(steadyCold.persisted, false);
+  assert.equal(fs.statSync(timelineFile).mtimeMs, mtimeBefore, 'steady cold RPC observation must not rewrite timeline');
+
+  // Verify IDE session (with ZERO state.vscdb / app_storage.json on disk) attributes to key1 and tracks RPC switch to key2
+  const tSwitch = t0 + 1800_000;
+  const switched = agy.recordObservedIdeAccount({ email: email2, stateDir, source: 'rpc', nowMs: tSwitch });
+  assert.equal(switched.changed, true);
+  assert.equal(switched.persisted, true);
+
+  const cacheDir = path.join(home, '.config', 'tokscale', 'antigravity-cache', 'sessions');
+  fs.mkdirSync(cacheDir, { recursive: true });
+  fs.writeFileSync(path.join(cacheDir, '34343434-3434-4343-8343-343434343434-rpc.jsonl'), [
+    JSON.stringify({ responseId: 'rpc-gen-1', modelId: 'gemini-4-neon', input: 2000, output: 500, cacheRead: 0, cacheWrite: 0, timestamp: new Date(t0 + 600_000).toISOString() }),
+    JSON.stringify({ responseId: 'rpc-gen-2', modelId: 'gemini-4-neon', input: 4000, output: 1000, cacheRead: 0, cacheWrite: 0, timestamp: new Date(tSwitch + 600_000).toISOString() })
+  ].join('\n'));
+
+  const payload = agy.buildAgyAccountsPayload({ history: { daily: [] } }, {
+    homeDir: home, stateDir, env: {}, platform: 'linux', timeZone: 'Asia/Shanghai', nowMs: tSwitch + 900_000
+  });
+  assert.equal(payload.accounts[key1].hint, 'rp***ry@example.com');
+  assert.equal(payload.accounts[key2].hint, 'rp***ed@example.org');
+  assert.equal(payload.daily[0].accounts[key1].tokens, 2500);
+  assert.equal(payload.daily[0].accounts[key2].tokens, 5000);
 });

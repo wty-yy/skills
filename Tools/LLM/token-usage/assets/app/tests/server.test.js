@@ -9,7 +9,13 @@ const os = require('node:os');
 const path = require('node:path');
 const zlib = require('node:zlib');
 const { createApp, computeCanonicalClientVersion } = require('../src/server');
-const { buildMonthlyShareSnapshot } = require('../src/public-data');
+const {
+  buildMonthlyShareSnapshot,
+  buildPublicAccounts,
+  buildPublicQuotaWindows,
+  sanitizeMaskedEmailHint,
+  mergeMaskedEmailHint
+} = require('../src/public-data');
 const { MAX_JSON_BODY_BYTES } = require('../vendor/token-monitor/src/shared/http');
 const { statsPatch } = require('../vendor/token-monitor/src/shared/hubDelta');
 
@@ -1192,10 +1198,10 @@ test('quotaWindows ingest/delta merge, jitter clustering, monotonic envelope, mu
       quotaWindows: {
         version: 1,
         accounts: {
-          [agyShared]: { provider: 'antigravity', hint: 'a***1@e***', plan: 'Google AI Ultra' },
-          [agyUnconf]: { provider: 'antigravity', hint: 'b***9@e***', plan: 'Google AI Ultra' },
-          [codexNamed]: { provider: 'codex', hint: 'c***x@o***', plan: 'Pro' },
-          [codexAuto]: { provider: 'codex', hint: 'd***2@o***', plan: 'Plus' }
+          [agyShared]: { provider: 'antigravity', hint: 'al***01@example.com', plan: 'Google AI Ultra' },
+          [agyUnconf]: { provider: 'antigravity', hint: 'be***09@example.com', plan: 'Google AI Ultra' },
+          [codexNamed]: { provider: 'codex', hint: 'co***01@openai.com', plan: 'Pro' },
+          [codexAuto]: { provider: 'codex', hint: '', plan: 'Plus' }
         },
         windows: [
           {
@@ -1449,15 +1455,17 @@ test('quotaWindows ingest/delta merge, jitter clustering, monotonic envelope, mu
   const privFile = path.join(dir, 'agy-accounts-private.json');
   assert.equal(fs.statSync(privFile).mode & 0o777, 0o600);
   const privMeta = JSON.parse(fs.readFileSync(privFile, 'utf8'));
-  assert.equal(privMeta[agyShared].hint, 'a***1@e***');
-  assert.equal(privMeta[codexNamed].hint, 'c***x@o***');
+  assert.equal(privMeta[agyShared].hint, 'al***01@example.com');
+  assert.equal(privMeta[agyUnconf].hint, 'be***09@example.com');
+  assert.equal(privMeta[codexNamed].hint, 'co***01@openai.com');
   assert.equal(privMeta[codexNamed].provider, 'codex');
   assert.equal(privMeta[codexNamed].plan, 'Pro');
 
-  // Verify public projection
+  // Verify public projection: configured accounts hide hints behind configured alias;
+  // unconfigured accounts safely display sanitized masked email (or #N if empty); "hint" key never exposed!
   const stats = await (await request('/api/public/stats')).json();
   const rawStats = JSON.stringify(stats);
-  for (const secret of ['a***1@e***', 'b***9@e***', 'c***x@o***', 'd***2@o***', '"hint"']) {
+  for (const secret of ['al***01@example.com', 'co***01@openai.com', '"hint"']) {
     assert.equal(rawStats.includes(secret), false, `private data leaked: ${secret}`);
   }
   // snapshot.accounts stays AGY-only (codex_* must not pollute AGY monthly-share accounts)
@@ -1465,11 +1473,13 @@ test('quotaWindows ingest/delta merge, jitter clustering, monotonic envelope, mu
 
   const qw = stats.quotaWindows;
   assert.equal(qw.v, 1);
+  // Configured accounts appear FIRST in groups.json order, followed by unconfigured accounts
+  assert.deepEqual(qw.accounts.slice(0, 2).map((a) => a.id), [agyShared, codexNamed]);
   const acctById = new Map(qw.accounts.map((a) => [a.id, a]));
   assert.equal(acctById.get(agyShared).alias, '共享账号 Alpha');
   assert.equal(acctById.get(agyShared).provider, 'antigravity');
   assert.equal(acctById.get(agyShared).plan, 'Google AI Ultra');
-  assert.equal(acctById.get(agyUnconf).alias, 'AGY 账号 #1');
+  assert.equal(acctById.get(agyUnconf).alias, 'be***09@example.com');
   assert.equal(acctById.get(codexNamed).alias, '共享 Codex Pro');
   assert.equal(acctById.get(codexNamed).provider, 'codex');
   assert.equal(acctById.get(codexAuto).alias, 'Codex 账号 #1');
@@ -1702,4 +1712,414 @@ test('quotaWindows validation bounds, retention/thinning caps, DELETE cleanup, 6
   assert.equal(v2Pub.schemaVersion, 2);
   assert.deepEqual(v2Pub.quotaWindows, v1Pub.quotaWindows);
   assert.equal(v2Pub.quotaWindows.series.length, 1);
+});
+
+test('safe masked email public display: sanitization, priority ordering, legacy upgrade, and raw email rejection', async (t) => {
+  // 1. Unit checks for sanitizeMaskedEmailHint & mergeMaskedEmailHint
+  for (const [raw, expected] of [
+    ['al***th@example.com', 'al***th@example.com'],
+    ['AL***TH@EXAMPLE.COM ', 'al***th@example.com'],
+    ['j***n@gmail.com', 'j***n@gmail.com'],
+    ['a***@gmail.com', 'a***@gmail.com'],
+    ['***@gmail.com', '***@gmail.com'],
+    ['a***b@g***', 'a***b@g***'],
+    ['a***@e***', 'a***@e***'],
+    ['alice@gmail.com', ''],
+    ['john.doe@example.com', ''],
+    ['a*e@gmail.com', ''],
+    ['ali***ce@gmail.com', ''],
+    ['al***ice@gmail.com', ''],
+    ['al***th@..com', ''],
+    ['al***th@example.com extra', ''],
+    ['al***th@' + 'a'.repeat(75) + '.com', ''],
+    ['', ''],
+    [null, '']
+  ]) {
+    assert.equal(sanitizeMaskedEmailHint(raw), expected, `sanitizeMaskedEmailHint(${JSON.stringify(raw)})`);
+  }
+  assert.equal(mergeMaskedEmailHint('al***th@example.com', 'a***h@e***'), 'al***th@example.com', 'upgrades legacy to full-domain');
+  assert.equal(mergeMaskedEmailHint('a***h@e***', 'al***th@example.com'), 'al***th@example.com', 'never downgrades full-domain to legacy');
+  assert.equal(mergeMaskedEmailHint('alice@example.com', 'al***th@example.com'), 'al***th@example.com', 'ignores raw email');
+  assert.equal(mergeMaskedEmailHint('alice@example.com', 'bob@example.com'), '', 'strips raw emails from both sides');
+
+  // 2. Direct public-data fallback defense even if privateMeta on disk held a raw email
+  const directAccounts = buildPublicAccounts(
+    ['agy_000000000001', 'agy_000000000002'],
+    {},
+    {
+      agy_000000000001: { hint: 'raw.leak@example.com', firstSeen: '2026-12-01T00:00:00Z' },
+      agy_000000000002: { hint: 'al***th@example.com', firstSeen: '2026-12-02T00:00:00Z' }
+    }
+  );
+  assert.deepEqual(directAccounts, [
+    { id: 'agy_000000000001', alias: 'AGY 账号 #1' },
+    { id: 'agy_000000000002', alias: 'al***th@example.com' }
+  ]);
+  const directQw = buildPublicQuotaWindows(
+    [{
+      provider: 'codex',
+      accountKey: 'codex_000000000001',
+      pool: 'codex',
+      poolLabel: 'Codex',
+      windowKind: '5h',
+      windowMin: 300,
+      startSec: 1765440000,
+      resetSec: 1765458000,
+      maxUsedTenths: 200,
+      lastObservedSec: 1765445000,
+      source: 'codex_jsonl',
+      pts: [[10, 200]],
+      devices: {}
+    }],
+    {},
+    { codex_000000000001: { hint: 'raw.codex@example.com' } }
+  );
+  assert.equal(directQw.accounts[0].alias, 'Codex 账号 #1');
+
+  // 3. Full server ingest + public projection ordering, raw email rejection, legacy transition & anti-downgrade
+  const nowMs = Date.parse('2026-12-11T15:00:00Z');
+  const nowSec = Math.floor(nowMs / 1000);
+  const cfgAgyZ = 'agy_ffffffffffff';
+  const cfgAgyB = 'agy_bbbbbbbbbbbb';
+  const cfgCodex = 'codex_cccccccccccc';
+  const unconfAgyMasked = 'agy_000000000001';
+  const unconfAgyRaw = 'agy_000000000002';
+  const unconfAgyLegacy = 'agy_000000000003';
+  const unconfCodexMasked = 'codex_000000000001';
+  const unconfCodexRaw = 'codex_000000000002';
+
+  const groupsDir = fs.mkdtempSync(path.join(os.tmpdir(), 'token-mask-groups-'));
+  t.after(() => fs.rmSync(groupsDir, { recursive: true, force: true }));
+  const groupsFile = path.join(groupsDir, 'groups.json');
+  fs.writeFileSync(groupsFile, JSON.stringify({
+    accounts: {
+      [cfgAgyZ]: { alias: '共享账号 Z' },
+      [cfgAgyB]: { alias: '共享账号 B' },
+      [cfgCodex]: { alias: '共享 Codex C' }
+    },
+    groups: []
+  }));
+
+  const { request, dir } = await fixture(t, { groupsFile, now: () => nowMs });
+  const win5h = (provider, accountKey, pool = provider === 'codex' ? 'codex' : 'gemini') => ({
+    provider,
+    accountKey,
+    pool,
+    poolLabel: provider === 'codex' ? 'Codex' : 'Gemini',
+    kind: '5h',
+    windowMin: 300,
+    startSec: nowSec - 18000,
+    resetSec: nowSec,
+    source: provider === 'codex' ? 'codex_jsonl' : 'oauth',
+    observedAtSec: nowSec - 60,
+    pts: [[30, 250]],
+    tokens: 1000,
+    cost: 0.1,
+    messages: 2
+  });
+  const agyDay = (tokens) => ({
+    tokens, cost: tokens / 1e6, messages: 1, cacheReadTokens: 0, cacheWriteTokens: 0, outputTokens: 100,
+    perModel: { 'gemini-4': { tokens, cost: tokens / 1e6 } }
+  });
+
+  // Ingest unconfigured accounts first so their firstSeen/id are strictly earlier/smaller than configured accounts
+  assert.equal((await request('/api/ingest', users[0], {
+    ...payload('mask-dev-1', 5000),
+    agyAccounts: {
+      version: 1,
+      accounts: {
+        [unconfAgyMasked]: { hint: 'al***th@example.com', lastSeen: '2026-12-10T01:00:00Z' },
+        [unconfAgyRaw]: { hint: 'alice.leak@gmail.com', lastSeen: '2026-12-10T02:00:00Z' },
+        [unconfAgyLegacy]: { hint: 'c***7@e***', lastSeen: '2026-12-10T03:00:00Z' },
+        [cfgAgyB]: { hint: 'bo***02@example.com', lastSeen: '2026-12-10T04:00:00Z' },
+        [cfgAgyZ]: { hint: 'za***99@example.com', lastSeen: '2026-12-10T05:00:00Z' }
+      },
+      daily: [{
+        date: '2026-12-10',
+        accounts: {
+          [unconfAgyMasked]: agyDay(1000),
+          [unconfAgyRaw]: agyDay(1000),
+          [unconfAgyLegacy]: agyDay(1000),
+          [cfgAgyB]: agyDay(1000),
+          [cfgAgyZ]: agyDay(1000)
+        }
+      }]
+    },
+    quotaWindows: {
+      version: 1,
+      accounts: {
+        [unconfAgyMasked]: { provider: 'antigravity', hint: 'al***th@example.com' },
+        [unconfAgyRaw]: { provider: 'antigravity', hint: 'alice.leak@gmail.com' },
+        [unconfAgyLegacy]: { provider: 'antigravity', hint: 'c***7@e***' },
+        [unconfCodexMasked]: { provider: 'codex', hint: 'j***n@example.com', plan: 'Pro' },
+        [unconfCodexRaw]: { provider: 'codex', hint: 'bob.leak@example.com', plan: 'Plus' },
+        [cfgAgyB]: { provider: 'antigravity', hint: 'bo***02@example.com' },
+        [cfgAgyZ]: { provider: 'antigravity', hint: 'za***99@example.com' },
+        [cfgCodex]: { provider: 'codex', hint: 'ch***03@example.com', plan: 'Pro' }
+      },
+      windows: [
+        win5h('antigravity', unconfAgyMasked),
+        win5h('antigravity', unconfAgyRaw),
+        win5h('antigravity', unconfAgyLegacy),
+        win5h('codex', unconfCodexMasked),
+        win5h('codex', unconfCodexRaw),
+        win5h('antigravity', cfgAgyB),
+        win5h('antigravity', cfgAgyZ),
+        win5h('codex', cfgCodex)
+      ]
+    }
+  })).status, 200);
+
+  // Raw unmasked emails must NEVER be stored even in private metadata on disk!
+  const privMeta = JSON.parse(fs.readFileSync(path.join(dir, 'agy-accounts-private.json'), 'utf8'));
+  assert.equal(privMeta[unconfAgyRaw].hint, '');
+  assert.equal(privMeta[unconfCodexRaw].hint, '');
+  assert.equal(privMeta[unconfAgyMasked].hint, 'al***th@example.com');
+  assert.equal(privMeta[unconfAgyLegacy].hint, 'c***7@e***');
+
+  const stats = await (await request('/api/public/stats')).json();
+  const rawStats = JSON.stringify(stats);
+  for (const forbidden of ['alice.leak@gmail.com', 'bob.leak@example.com', '"hint"', 'bo***02@example.com', 'za***99@example.com', 'ch***03@example.com']) {
+    assert.equal(rawStats.includes(forbidden), false, `must not appear in public stats: ${forbidden}`);
+  }
+
+  // Deterministic ordering in stats.accounts: configured accounts FIRST (in groups.json order: Z then B), then unconfigured
+  assert.deepEqual(stats.accounts, [
+    { id: cfgAgyZ, alias: '共享账号 Z' },
+    { id: cfgAgyB, alias: '共享账号 B' },
+    { id: unconfAgyMasked, alias: 'al***th@example.com' },
+    { id: unconfAgyRaw, alias: 'AGY 账号 #1' },
+    { id: unconfAgyLegacy, alias: 'c***7@e***' }
+  ]);
+
+  // Deterministic ordering in stats.quotaWindows.accounts: configured FIRST (Z, B, Codex C), then unconfigured
+  assert.deepEqual(
+    stats.quotaWindows.accounts.map((a) => [a.id, a.alias]),
+    [
+      [cfgAgyZ, '共享账号 Z'],
+      [cfgAgyB, '共享账号 B'],
+      [cfgCodex, '共享 Codex C'],
+      [unconfAgyMasked, 'al***th@example.com'],
+      [unconfAgyRaw, 'AGY 账号 #1'],
+      [unconfAgyLegacy, 'c***7@e***'],
+      [unconfCodexMasked, 'j***n@example.com'],
+      [unconfCodexRaw, 'Codex 账号 #1']
+    ]
+  );
+
+  // Upgraded client uploads full-domain hint for unconfAgyLegacy -> upgrades immediately
+  assert.equal((await request('/api/ingest', users[0], {
+    ...payload('mask-dev-1', 5000),
+    agyAccounts: {
+      version: 1,
+      accounts: { [unconfAgyLegacy]: { hint: 'ch***07@example.com', lastSeen: '2026-12-10T06:00:00Z' } },
+      daily: []
+    }
+  })).status, 200);
+  const afterUpgrade = await (await request('/api/public/stats')).json();
+  assert.equal(afterUpgrade.accounts.find((a) => a.id === unconfAgyLegacy).alias, 'ch***07@example.com');
+  assert.equal(afterUpgrade.quotaWindows.accounts.find((a) => a.id === unconfAgyLegacy).alias, 'ch***07@example.com');
+
+  // Stale un-upgraded client sends legacy hint -> MUST NOT downgrade full-domain hint!
+  assert.equal((await request('/api/ingest', users[1], {
+    ...payload('mask-dev-old', 100),
+    agyAccounts: {
+      version: 1,
+      accounts: { [unconfAgyLegacy]: { hint: 'c***7@e***', lastSeen: '2026-12-10T07:00:00Z' } },
+      daily: []
+    }
+  })).status, 200);
+  const afterStale = await (await request('/api/public/stats')).json();
+  assert.equal(afterStale.accounts.find((a) => a.id === unconfAgyLegacy).alias, 'ch***07@example.com');
+  assert.equal(afterStale.quotaWindows.accounts.find((a) => a.id === unconfAgyLegacy).alias, 'ch***07@example.com');
+});
+
+test('exact client version tracking persists, validates headers, exposes v1/v2 public stats, avoids steady writes, and cleans up on DELETE', async (t) => {
+  let now = Date.parse('2026-12-14T06:00:00Z');
+  const releaseDir = fs.mkdtempSync(path.join(os.tmpdir(), 'token-ver-track-rel-'));
+  t.after(() => fs.rmSync(releaseDir, { recursive: true, force: true }));
+
+  const filesV1 = {
+    'run.cjs': "'use strict';\nmodule.exports = { ver: 'v1' };\n",
+    'agy-accounts.cjs': "'use strict';\nmodule.exports = { agy: 'v1' };\n"
+  };
+  const { version: v1 } = writeClientReleaseFixture(releaseDir, filesV1);
+  const vOld = '0123456789abcdef';
+  const vMid = 'fedcba9876543210';
+
+  const { app, request, dir } = await fixture(t, { clientReleaseDir: releaseDir, now: () => now, publicStatsSchema: 1 });
+  const baseUrl = `http://127.0.0.1:${app.server.address().port}`;
+  const versionsPath = path.join(dir, 'client-versions.json');
+
+  const postWithHeaders = (route, user, body, extraHeaders = {}) => fetch(baseUrl + route, {
+    method: 'POST',
+    headers: {
+      Authorization: `Bearer ${user.token}`,
+      'content-type': 'application/json',
+      'x-token-monitor-upload': '1',
+      'x-token-usage-agy-delta': '1',
+      'x-token-monitor-response': 'minimal',
+      ...extraHeaders
+    },
+    body: JSON.stringify(body)
+  });
+
+  // 1. Device A (latest) reports v1 on /api/ingest
+  const pLatest = { ...payload('dev-latest', 100), updatedAt: new Date(now).toISOString(), displayName: 'Latest PC' };
+  const rLatest = await postWithHeaders('/api/ingest', users[0], pLatest, { 'x-token-usage-client-version': v1 });
+  assert.equal(rLatest.status, 200);
+  const revLatest = (await rLatest.json()).upload.revision;
+
+  // client-versions.json persisted atomically with mode 0600
+  assert.equal(fs.statSync(versionsPath).mode & 0o777, 0o600);
+  assert.deepEqual(JSON.parse(fs.readFileSync(versionsPath, 'utf8')), { 'user-a:dev-latest': v1 });
+
+  // Steady-state delta and heartbeat with UNCHANGED version -> 0 disk writes!
+  const past = new Date(Date.now() - 60_000);
+  fs.utimesSync(versionsPath, past, past);
+  const mtimeBefore = fs.statSync(versionsPath).mtimeMs;
+
+  const pLatestNext = structuredClone(pLatest);
+  pLatestNext.today.totalTokens = 150;
+  pLatestNext.month.totalTokens = 150;
+  pLatestNext.allTime.totalTokens = 150;
+  const rLatestDelta = await postWithHeaders('/api/ingest/delta', users[0], {
+    deviceId: 'dev-latest',
+    baseRevision: revLatest,
+    patch: statsPatch(pLatest, pLatestNext)
+  }, { 'x-token-usage-client-version': v1 });
+  assert.equal(rLatestDelta.status, 200);
+  const revLatest2 = (await rLatestDelta.json()).upload.revision;
+  assert.equal(fs.statSync(versionsPath).mtimeMs, mtimeBefore, 'unchanged version on delta must not rewrite client-versions.json');
+
+  const rLatestHb = await postWithHeaders('/api/ingest/heartbeat', users[0], {
+    deviceId: 'dev-latest',
+    baseRevision: revLatest2
+  }, { 'x-token-usage-client-version': v1 });
+  assert.equal(rLatestHb.status, 200);
+  assert.equal(fs.statSync(versionsPath).mtimeMs, mtimeBefore, 'unchanged version on heartbeat must not rewrite client-versions.json');
+
+  // 2. Device B (outdated) reports vOld on /api/ingest, updates to vMid on /api/ingest/delta, then to v1 on /api/ingest/heartbeat
+  const pOut = { ...payload('dev-outdated', 200), updatedAt: new Date(now).toISOString(), displayName: 'Outdated PC' };
+  const rOut = await postWithHeaders('/api/ingest', users[0], pOut, { 'x-token-usage-client-version': vOld });
+  assert.equal(rOut.status, 200);
+  const revOut1 = (await rOut.json()).upload.revision;
+
+  let statsV1 = await (await request('/api/public/stats')).json();
+  assert.equal(statsV1.latestClientVersion, v1);
+  assert.equal(statsV1.users[0].devices.find((d) => d.name === 'Latest PC').clientVersion, v1);
+  assert.equal(statsV1.users[0].devices.find((d) => d.name === 'Outdated PC').clientVersion, vOld);
+
+  const pOut2 = structuredClone(pOut);
+  pOut2.today.totalTokens = 250;
+  const rOutDelta = await postWithHeaders('/api/ingest/delta', users[0], {
+    deviceId: 'dev-outdated',
+    baseRevision: revOut1,
+    patch: statsPatch(pOut, pOut2)
+  }, { 'x-token-usage-client-version': vMid });
+  assert.equal(rOutDelta.status, 200);
+  const revOut2 = (await rOutDelta.json()).upload.revision;
+  statsV1 = await (await request('/api/public/stats')).json();
+  assert.equal(statsV1.users[0].devices.find((d) => d.name === 'Outdated PC').clientVersion, vMid);
+
+  const rOutHb = await postWithHeaders('/api/ingest/heartbeat', users[0], {
+    deviceId: 'dev-outdated',
+    baseRevision: revOut2
+  }, { 'x-token-usage-client-version': v1 });
+  assert.equal(rOutHb.status, 200);
+  statsV1 = await (await request('/api/public/stats')).json();
+  assert.equal(statsV1.users[0].devices.find((d) => d.name === 'Outdated PC').clientVersion, v1);
+
+  // 3. Device C (legacy, no version header) and User B device (different user with same deviceId)
+  assert.equal((await request('/api/ingest', users[0], { ...payload('dev-legacy', 50), displayName: 'Legacy PC' })).status, 200);
+  assert.equal((await postWithHeaders('/api/ingest', users[1], { ...payload('dev-latest', 300), displayName: 'UserB PC' }, {
+    'x-token-usage-client-version': vOld
+  })).status, 200);
+
+  // 4. Malformed header values are ignored without overwriting existing valid versions or assigning legacy devices
+  for (const badHeader of [
+    v1.toUpperCase(),
+    'short123',
+    'zzzzzzzzzzzzzzzz',
+    'a'.repeat(65),
+    '../etc/passwd',
+    '01234567 89abcdef'
+  ]) {
+    assert.equal((await postWithHeaders('/api/ingest', users[0], { ...payload('dev-legacy', 50), displayName: 'Legacy PC' }, {
+      'x-token-usage-client-version': badHeader
+    })).status, 200);
+    assert.equal((await postWithHeaders('/api/ingest', users[0], pLatest, {
+      'x-token-usage-client-version': badHeader
+    })).status, 200);
+  }
+  statsV1 = await (await request('/api/public/stats')).json();
+  const legacyDev = statsV1.users[0].devices.find((d) => d.name === 'Legacy PC');
+  assert.equal(Object.hasOwn(legacyDev, 'clientVersion'), false, 'legacy device must omit clientVersion');
+  assert.equal(statsV1.users[0].devices.find((d) => d.name === 'Latest PC').clientVersion, v1);
+  assert.equal(statsV1.users[1].devices.find((d) => d.name === 'UserB PC').clientVersion, vOld);
+
+  // 5. Schema v2 parity: latestClientVersion + per-device clientVersion present, legacy omits clientVersion
+  const v2Fix = await fixture(t, { clientReleaseDir: releaseDir, now: () => now, publicStatsSchema: 2 });
+  const v2Base = `http://127.0.0.1:${v2Fix.app.server.address().port}`;
+  assert.equal((await fetch(v2Base + '/api/ingest', {
+    method: 'POST',
+    headers: { Authorization: `Bearer ${users[0].token}`, 'content-type': 'application/json', 'x-token-usage-client-version': v1 },
+    body: JSON.stringify({ ...payload('v2-dev', 100), displayName: 'V2 Latest' })
+  })).status, 200);
+  assert.equal((await fetch(v2Base + '/api/ingest', {
+    method: 'POST',
+    headers: { Authorization: `Bearer ${users[0].token}`, 'content-type': 'application/json' },
+    body: JSON.stringify({ ...payload('v2-legacy', 100), displayName: 'V2 Legacy' })
+  })).status, 200);
+  const statsV2 = await (await v2Fix.request('/api/public/stats')).json();
+  assert.equal(statsV2.schemaVersion, 2);
+  assert.equal(statsV2.latestClientVersion, v1);
+  assert.equal(statsV2.users[0].devices.find((d) => d.name === 'V2 Latest').clientVersion, v1);
+  assert.equal(Object.hasOwn(statsV2.users[0].devices.find((d) => d.name === 'V2 Legacy'), 'clientVersion'), false);
+
+  // 6. Hot-reload of client-release invalidates publicCache and updates latestClientVersion + ETag
+  const beforeHotRes = await request('/api/public/stats');
+  const beforeHotEtag = beforeHotRes.headers.get('etag');
+  await beforeHotRes.arrayBuffer();
+  const filesV2 = {
+    'run.cjs': "'use strict';\nmodule.exports = { ver: 'v2' };\n",
+    'agy-accounts.cjs': "'use strict';\nmodule.exports = { agy: 'v2' };\n"
+  };
+  const { version: v2 } = writeClientReleaseFixture(releaseDir, filesV2);
+  assert.notEqual(v2, v1);
+  now += 6000;
+  const afterHotRes = await request('/api/public/stats');
+  assert.notEqual(afterHotRes.headers.get('etag'), beforeHotEtag);
+  const afterHot = await afterHotRes.json();
+  assert.equal(afterHot.latestClientVersion, v2);
+
+  // 7. Persistence across restart
+  const restoredDir = fs.mkdtempSync(path.join(os.tmpdir(), 'token-ver-restore-'));
+  t.after(() => fs.rmSync(restoredDir, { recursive: true, force: true }));
+  for (const fname of ['user-a.json', 'user-b.json', 'device-names.json', 'client-versions.json']) {
+    fs.copyFileSync(path.join(dir, fname), path.join(restoredDir, fname));
+  }
+  app.archive.db.prepare('VACUUM INTO ?').run(path.join(restoredDir, 'history.sqlite'));
+  const restored = await createApp({ users, dataDir: restoredDir, clientReleaseDir: releaseDir, now: () => now });
+  try {
+    const restoredStats = restored.publicSnapshot();
+    assert.equal(restoredStats.latestClientVersion, v2);
+    assert.equal(restoredStats.users[0].devices.find((d) => d.name === 'Latest PC').clientVersion, v1);
+    assert.equal(restoredStats.users[1].devices.find((d) => d.name === 'UserB PC').clientVersion, vOld);
+    assert.equal(Object.hasOwn(restoredStats.users[0].devices.find((d) => d.name === 'Legacy PC'), 'clientVersion'), false);
+  } finally {
+    await restored.stop();
+  }
+
+  // 8. DELETE /api/devices/:id removes only that user's device entry from client-versions.json
+  assert.equal((await request('/api/devices/dev-latest', users[0], null, 'DELETE')).status, 200);
+  const persistedAfterDel = JSON.parse(fs.readFileSync(versionsPath, 'utf8'));
+  assert.equal(Object.hasOwn(persistedAfterDel, 'user-a:dev-latest'), false);
+  assert.equal(persistedAfterDel['user-a:dev-outdated'], v1);
+  assert.equal(persistedAfterDel['user-b:dev-latest'], vOld);
+
+  // 9. Missing client-release omits top-level latestClientVersion cleanly
+  const noRelFix = await fixture(t);
+  const noRelStats = await (await noRelFix.request('/api/public/stats')).json();
+  assert.equal(Object.hasOwn(noRelStats, 'latestClientVersion'), false);
 });

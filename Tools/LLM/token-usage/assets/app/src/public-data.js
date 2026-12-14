@@ -15,8 +15,11 @@ const QUOTA_WINDOW_KINDS = new Set(['5h', '7d']);
 const QUOTA_SOURCES = new Set(['oauth', 'rpc', 'cli', 'log429', 'codex_jsonl']);
 const QUOTA_POOL_RE = /^[a-z0-9_-]{1,32}$/;
 const GROUP_ID_RE = /^[a-z0-9-]{1,40}$/;
+const CLIENT_VERSION_RE = /^[0-9a-f]{16,64}$/;
 const DATE_RE = /^\d{4}-\d{2}-\d{2}$/;
 const MONTH_RE = /^\d{4}-\d{2}$/;
+const MASKED_EMAIL_FULL_RE = /^[a-z0-9._%+-]{0,2}\*{3}[a-z0-9._%+-]{0,2}@[a-z0-9.-]+\.[a-z]{2,}$/;
+const MASKED_EMAIL_LEGACY_RE = /^[a-z0-9._%+-]{1,2}\*{3}[a-z0-9._%+-]{0,2}@[a-z0-9.-]*\*{3}$/;
 const EXPIRED_PERIOD_INPUT = Object.freeze({ capabilities: { tokenComponents: true } });
 const DEFAULT_STALE_AFTER_MS = 2 * 60 * 60 * 1000;
 const MONTH_FORMATTERS = new Map();
@@ -32,6 +35,52 @@ function roundCost(value) {
 
 function cleanLabel(value, maxLen = 80) {
   return Array.from(String(value || '').replace(/[\x00-\x1f\x7f]/g, ' ').trim()).slice(0, maxLen).join('');
+}
+
+function isFullDomainMaskedHint(value) {
+  if (typeof value !== 'string' || !value || value.length > 80) return false;
+  if (!MASKED_EMAIL_FULL_RE.test(value)) return false;
+  const domain = value.slice(value.indexOf('@') + 1);
+  return !domain.startsWith('.') && !domain.includes('..');
+}
+
+function sanitizeMaskedEmailHint(value) {
+  if (typeof value !== 'string') return '';
+  const cleaned = value.trim().toLowerCase();
+  if (!cleaned || cleaned.length > 80) return '';
+  if (isFullDomainMaskedHint(cleaned)) return cleaned;
+  if (MASKED_EMAIL_LEGACY_RE.test(cleaned)) return cleaned;
+  return '';
+}
+
+function mergeMaskedEmailHint(incoming, existing) {
+  const next = sanitizeMaskedEmailHint(incoming);
+  const prev = sanitizeMaskedEmailHint(existing);
+  if (!next) return prev;
+  if (!prev) return next;
+  if (isFullDomainMaskedHint(prev) && !isFullDomainMaskedHint(next)) return prev;
+  return next;
+}
+
+function sortAccountIdsByPriority(ids, configured = {}, privateMeta = {}) {
+  const configuredOrder = new Map();
+  let orderIdx = 0;
+  for (const key of Object.keys(configured || {})) {
+    if (!configuredOrder.has(key)) configuredOrder.set(key, orderIdx++);
+  }
+  return [...ids].sort((a, b) => {
+    const oa = configuredOrder.get(a);
+    const ob = configuredOrder.get(b);
+    if (oa !== undefined && ob !== undefined) return oa - ob;
+    if (oa !== undefined) return -1;
+    if (ob !== undefined) return 1;
+    const fa = privateMeta?.[a]?.firstSeen || '';
+    const fb = privateMeta?.[b]?.firstSeen || '';
+    if (fa && fb && fa !== fb) return fa.localeCompare(fb);
+    if (fa && !fb) return -1;
+    if (!fa && fb) return 1;
+    return a.localeCompare(b);
+  });
 }
 
 function numericMap(value) {
@@ -105,6 +154,7 @@ function publicUser(user, hub, deviceName = () => '', deviceHistory = () => unde
   const now = options.now ?? Date.now();
   const staleAfterMs = options.staleAfterMs ?? DEFAULT_STALE_AFTER_MS;
   const heartbeats = options.heartbeats;
+  const clientVersion = options.clientVersion;
   const onDeviceExpiry = typeof options.onDeviceExpiry === 'function' ? options.onDeviceExpiry : null;
   const records = hub.getDevices().sort((a, b) => String(a.deviceId || '').localeCompare(String(b.deviceId || '')));
   const devices = records.map((record, index) => {
@@ -126,6 +176,12 @@ function publicUser(user, hub, deviceName = () => '', deviceHistory = () => unde
     }
 
     const acctHist = deviceAccountHistory(record.deviceId);
+    const rawClientVersion = typeof clientVersion === 'function'
+      ? clientVersion(record.deviceId)
+      : clientVersion?.get?.(record.deviceId);
+    const cleanClientVersion = typeof rawClientVersion === 'string' && CLIENT_VERSION_RE.test(rawClientVersion)
+      ? rawClientVersion
+      : '';
     let activeDays = 0;
     for (const day of record.history?.daily || []) {
       if (day.tokens > 0) activeDays += 1;
@@ -139,6 +195,7 @@ function publicUser(user, hub, deviceName = () => '', deviceHistory = () => unde
       stale,
       historyAvailable: record?.historyAvailable === true,
       activeDays,
+      ...(cleanClientVersion ? { clientVersion: cleanClientVersion } : {}),
       history: deviceHistory(record.deviceId),
       ...(acctHist && Object.keys(acctHist).length > 0 ? { accountHistory: acctHist } : {}),
       periods
@@ -333,6 +390,9 @@ function projectPublicStats(snapshot, schemaVersion = 1) {
         daily: (dev.history?.daily || []).map((row) => projectHistoryRow(row, 'date', v2)),
         ...(!v2 ? { monthly: (dev.history?.monthly || []).map((row) => projectHistoryRow(row, 'month', false)) } : {})
       };
+      const devClientVersion = typeof dev.clientVersion === 'string' && CLIENT_VERSION_RE.test(dev.clientVersion)
+        ? dev.clientVersion
+        : '';
       const projected = {
         id: dev.id,
         name: dev.name,
@@ -341,6 +401,7 @@ function projectPublicStats(snapshot, schemaVersion = 1) {
         stale: dev.stale,
         historyAvailable: dev.historyAvailable,
         activeDays: dev.activeDays,
+        ...(devClientVersion ? { clientVersion: devClientVersion } : {}),
         history: devHistory,
         periods: projectPeriodsMap(dev.periods)
       };
@@ -361,6 +422,9 @@ function projectPublicStats(snapshot, schemaVersion = 1) {
     };
   }
 
+  const latestClientVersion = typeof snapshot.latestClientVersion === 'string' && CLIENT_VERSION_RE.test(snapshot.latestClientVersion)
+    ? snapshot.latestClientVersion
+    : '';
   const hasQuotaWindows = Boolean(
     snapshot.quotaWindows
     && Array.isArray(snapshot.quotaWindows.series)
@@ -372,6 +436,7 @@ function projectPublicStats(snapshot, schemaVersion = 1) {
       schemaVersion: 2,
       generatedAt: snapshot.generatedAt,
       timeZone: snapshot.timeZone,
+      ...(latestClientVersion ? { latestClientVersion } : {}),
       users,
       accounts: snapshot.accounts,
       groups: snapshot.groups,
@@ -382,6 +447,7 @@ function projectPublicStats(snapshot, schemaVersion = 1) {
   return {
     generatedAt: snapshot.generatedAt,
     timeZone: snapshot.timeZone,
+    ...(latestClientVersion ? { latestClientVersion } : {}),
     users,
     accounts: snapshot.accounts,
     groups: snapshot.groups,
@@ -590,20 +656,14 @@ function buildPublicQuotaWindows(rows, groupsConfig = {}, privateMeta = {}, vali
 
   if (series.length === 0) return null;
 
-  const sortedAccountIds = [...accountInfo.keys()].sort((a, b) => {
-    const fa = privateMeta?.[a]?.firstSeen || '';
-    const fb = privateMeta?.[b]?.firstSeen || '';
-    if (fa && fb && fa !== fb) return fa.localeCompare(fb);
-    if (fa && !fb) return -1;
-    if (!fa && fb) return 1;
-    return a.localeCompare(b);
-  });
+  const sortedAccountIds = sortAccountIdsByPriority(accountInfo.keys(), configured, privateMeta);
 
   const usedAliases = new Set();
   for (const id of sortedAccountIds) {
     const rawAlias = typeof configured[id] === 'string' ? configured[id] : configured[id]?.alias;
     const configuredAlias = cleanLabel(rawAlias, 60);
-    const known = configuredAlias || existingAliasMap.get(id) || '';
+    const maskedHint = sanitizeMaskedEmailHint(privateMeta?.[id]?.hint);
+    const known = configuredAlias || maskedHint || existingAliasMap.get(id) || '';
     if (known) usedAliases.add(known);
   }
 
@@ -613,7 +673,8 @@ function buildPublicQuotaWindows(rows, groupsConfig = {}, privateMeta = {}, vali
     const info = accountInfo.get(id);
     const rawAlias = typeof configured[id] === 'string' ? configured[id] : configured[id]?.alias;
     const configuredAlias = cleanLabel(rawAlias, 60);
-    let alias = configuredAlias || existingAliasMap.get(id) || '';
+    const maskedHint = sanitizeMaskedEmailHint(privateMeta?.[id]?.hint);
+    let alias = configuredAlias || maskedHint || existingAliasMap.get(id) || '';
     if (!alias) {
       if (info.provider === 'codex') {
         do {
@@ -647,19 +708,29 @@ function buildPublicAccounts(observedKeys, groupsConfig = {}, privateMeta = {}) 
   for (const k of observedKeys || []) if (ACCOUNT_KEY_RE.test(k)) keySet.add(k);
   for (const k of Object.keys(configured)) if (ACCOUNT_KEY_RE.test(k)) keySet.add(k);
 
-  const sorted = [...keySet].sort((a, b) => {
-    const fa = privateMeta?.[a]?.firstSeen || '';
-    const fb = privateMeta?.[b]?.firstSeen || '';
-    if (fa && fb && fa !== fb) return fa.localeCompare(fb);
-    if (fa && !fb) return -1;
-    if (!fa && fb) return 1;
-    return a.localeCompare(b);
-  });
+  const sorted = sortAccountIdsByPriority(keySet, configured, privateMeta);
+
+  const usedAliases = new Set();
+  for (const id of sorted) {
+    const rawAlias = typeof configured[id] === 'string' ? configured[id] : configured[id]?.alias;
+    const configuredAlias = cleanLabel(rawAlias, 60);
+    const maskedHint = sanitizeMaskedEmailHint(privateMeta?.[id]?.hint);
+    const known = configuredAlias || maskedHint || '';
+    if (known) usedAliases.add(known);
+  }
 
   let autoIndex = 1;
   return sorted.map((id) => {
     const rawAlias = typeof configured[id] === 'string' ? configured[id] : configured[id]?.alias;
-    const alias = cleanLabel(rawAlias, 60) || `AGY 账号 #${autoIndex++}`;
+    const configuredAlias = cleanLabel(rawAlias, 60);
+    const maskedHint = sanitizeMaskedEmailHint(privateMeta?.[id]?.hint);
+    let alias = configuredAlias || maskedHint || '';
+    if (!alias) {
+      do {
+        alias = `AGY 账号 #${autoIndex++}`;
+      } while (usedAliases.has(alias));
+      usedAliases.add(alias);
+    }
     return { id, alias };
   });
 }
@@ -993,9 +1064,13 @@ module.exports = {
   QUOTA_WINDOW_KINDS,
   QUOTA_SOURCES,
   QUOTA_POOL_RE,
+  CLIENT_VERSION_RE,
   number,
   roundCost,
   cleanLabel,
+  isFullDomainMaskedHint,
+  sanitizeMaskedEmailHint,
+  mergeMaskedEmailHint,
   publicPeriod,
   publicUser,
   publicDeviceId,

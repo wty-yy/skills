@@ -7,6 +7,8 @@ const crypto = require('node:crypto');
 
 const HASH_SALT = 'token-usage-agy-v1:';
 const ACCOUNT_KEY_RE = /^agy_[0-9a-f]{12}$/;
+const FULL_DOMAIN_MASK_RE = /^[a-z0-9._%+-]{0,2}\*{3}[a-z0-9._%+-]{0,2}@[a-z0-9.-]+\.[a-z]{2,}$/;
+const LEGACY_MASKED_HINT_RE = /@[^\s@]*\*{3}$/;
 const UUID_RE = /[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}/i;
 const CLI_LOG_FILE_RE = /^cli-(\d{4})(\d{2})(\d{2})_(\d{2})(\d{2})(\d{2})\.log$/;
 const AUTH_EMAIL_RE = /(?:applyAuthResult:\s*email=|authenticated successfully as\s+)([^\s,;"'<>]+)/;
@@ -61,17 +63,41 @@ function accountKeyForEmail(email) {
   return 'agy_' + crypto.createHash('sha256').update(HASH_SALT + normalized).digest('hex').slice(0, 12);
 }
 
+function isLegacyMaskedHint(hint) {
+  return typeof hint === 'string' && LEGACY_MASKED_HINT_RE.test(hint);
+}
+
+function isFullDomainMaskedHint(hint) {
+  if (typeof hint !== 'string' || !hint || hint.length > 80) return false;
+  if (!FULL_DOMAIN_MASK_RE.test(hint)) return false;
+  const domain = hint.slice(hint.indexOf('@') + 1);
+  return !domain.startsWith('.') && !domain.includes('..');
+}
+
+function preferBetterHint(incoming, existing) {
+  if (!incoming) return existing || '';
+  if (!existing) return incoming;
+  if (isFullDomainMaskedHint(existing) && !isFullDomainMaskedHint(incoming)) return existing;
+  return incoming;
+}
+
 function maskEmailHint(email) {
   const normalized = normalizeEmail(email);
   if (!normalized) return '';
   const at = normalized.indexOf('@');
   const local = normalized.slice(0, at);
   const domain = normalized.slice(at + 1);
-  const maskedLocal = local.length <= 1 ? '*'
-    : local.length === 2 ? local[0] + '***'
-      : local[0] + '***' + local[local.length - 1];
-  const maskedDomain = domain ? domain[0] + '***' : '***';
-  return `${maskedLocal}@${maskedDomain}`;
+  let maskedLocal;
+  if (local.length >= 6) {
+    maskedLocal = local.slice(0, 2) + '***' + local.slice(-2);
+  } else if (local.length >= 4) {
+    maskedLocal = local[0] + '***' + local[local.length - 1];
+  } else if (local.length >= 2) {
+    maskedLocal = local[0] + '***';
+  } else {
+    maskedLocal = '***';
+  }
+  return `${maskedLocal}@${domain}`;
 }
 
 function compactRespId(respId) {
@@ -192,12 +218,16 @@ function ideStatePaths({ homeDir, env, platform }) {
   if (platform === 'win32') {
     const appData = env.APPDATA || path.join(homeDir, 'AppData', 'Roaming');
     candidates.push(path.join(appData, 'Antigravity', 'User', 'globalStorage', 'state.vscdb'));
+    candidates.push(path.join(appData, 'Antigravity', 'app_storage.json'));
   } else if (platform === 'darwin') {
-    candidates.push(path.join(homeDir, 'Library', 'Application Support', 'Antigravity', 'User', 'globalStorage', 'state.vscdb'));
+    const appSupport = path.join(homeDir, 'Library', 'Application Support', 'Antigravity');
+    candidates.push(path.join(appSupport, 'User', 'globalStorage', 'state.vscdb'));
+    candidates.push(path.join(appSupport, 'app_storage.json'));
   } else {
     const xdg = typeof env.XDG_CONFIG_HOME === 'string' && path.isAbsolute(env.XDG_CONFIG_HOME)
       ? env.XDG_CONFIG_HOME : path.join(homeDir, '.config');
     candidates.push(path.join(xdg, 'Antigravity', 'User', 'globalStorage', 'state.vscdb'));
+    candidates.push(path.join(xdg, 'Antigravity', 'app_storage.json'));
   }
   return uniqueExistingFiles(candidates);
 }
@@ -291,6 +321,25 @@ function readOauthEmail(file) {
 }
 
 function readIdeStateEmail(file) {
+  if (typeof file === 'string' && file.toLowerCase().endsWith('.json')) {
+    try {
+      const parsed = JSON.parse(fs.readFileSync(file, 'utf8'));
+      if (!parsed || typeof parsed !== 'object') return '';
+      let authStatusEmail = '';
+      if (typeof parsed.antigravityAuthStatus === 'string') {
+        try { authStatusEmail = JSON.parse(parsed.antigravityAuthStatus)?.email || ''; } catch {}
+      } else if (parsed.antigravityAuthStatus && typeof parsed.antigravityAuthStatus === 'object') {
+        authStatusEmail = parsed.antigravityAuthStatus.email || '';
+      }
+      const raw = parsed['agy.onboarding.lastLoginUsername']
+        || authStatusEmail
+        || parsed.email
+        || '';
+      return normalizeEmail(raw);
+    } catch {
+      return '';
+    }
+  }
   const sqlite = loadSqlite();
   if (!sqlite) return '';
   let db;
@@ -353,7 +402,7 @@ function sourceStatWithWal(kind, filePath) {
   let mtimeMs = mainStat.mtimeMs;
   let size = mainStat.size;
   let stamp = `${mainStat.size}:${mainStat.mtimeMs}`;
-  if (kind === 'ide') {
+  if (kind === 'ide' && !String(filePath).toLowerCase().endsWith('.json')) {
     try {
       const walStat = fs.statSync(`${filePath}-wal`);
       if (walStat.size > 0) {
@@ -365,14 +414,18 @@ function sourceStatWithWal(kind, filePath) {
   return { mtimeMs, size, stamp };
 }
 
-function sampleAuthSources(options = {}) {
-  const nowMs = options.nowMs ?? Date.now();
-  const sources = options.sources || discoverAgySources(options);
-  const stateDir = defaultStateDir(options);
-  const mem = getMemState(stateDir);
+function latestIdeEvent(timeline) {
+  const events = Array.isArray(timeline?.events) ? timeline.events : [];
+  for (let i = events.length - 1; i >= 0; i -= 1) {
+    const ev = events[i];
+    if (ev && ev.kind === 'ide' && ACCOUNT_KEY_RE.test(ev.accountKey || '')) return ev;
+  }
+  return null;
+}
+
+function loadOrInitTimeline(stateDir, mem, nowMs) {
   const timelineFile = path.join(stateDir, 'agy-auth-timeline.json');
   const diskStamp = fileStamp(timelineFile);
-
   let timeline = mem.timeline;
   if (!timeline || mem.timelineFileStamp !== diskStamp) {
     timeline = diskStamp ? readJsonSafe(timelineFile, null) : null;
@@ -384,39 +437,147 @@ function sampleAuthSources(options = {}) {
         events: []
       };
     }
+    if (!timeline.sources || typeof timeline.sources !== 'object') {
+      timeline.sources = {};
+    }
     mem.timeline = timeline;
     mem.timelineFileStamp = diskStamp;
   }
+  return { timeline, timelineFile, diskStamp };
+}
+
+function upgradeTimelineLegacyHints(timeline, accountKey, hint) {
+  if (!accountKey || !hint || !isFullDomainMaskedHint(hint)) return false;
+  let upgraded = false;
+  for (const ev of timeline.events || []) {
+    if (ev && ev.accountKey === accountKey && isLegacyMaskedHint(ev.hint)) {
+      ev.hint = hint;
+      upgraded = true;
+    }
+  }
+  for (const src of Object.values(timeline.sources || {})) {
+    if (src && src.accountKey === accountKey && isLegacyMaskedHint(src.hint)) {
+      src.hint = hint;
+      upgraded = true;
+    }
+  }
+  return upgraded;
+}
+
+function sampleAuthSources(options = {}) {
+  const nowMs = options.nowMs ?? Date.now();
+  const sources = options.sources || discoverAgySources(options);
+  const stateDir = defaultStateDir(options);
+  const mem = getMemState(stateDir);
+  const { timeline, timelineFile, diskStamp } = loadOrInitTimeline(stateDir, mem, nowMs);
 
   let persistDirty = !diskStamp;
 
-  const checkSource = (kind, filePath, reader) => {
-    const info = sourceStatWithWal(kind, filePath);
+  // Prioritize IDE state files by freshest mtimeMs descending (preferring .json on equal mtime)
+  // so Antigravity 2.0 app_storage.json wins over stale legacy 1.x state.vscdb.
+  const ideCandidates = [];
+  for (const filePath of sources.ideStates || []) {
+    const info = sourceStatWithWal('ide', filePath);
+    if (!info) continue;
+    ideCandidates.push({
+      filePath,
+      info,
+      isJson: String(filePath).toLowerCase().endsWith('.json') ? 1 : 0
+    });
+  }
+  if (ideCandidates.length > 1) {
+    ideCandidates.sort((a, b) => (b.info.mtimeMs - a.info.mtimeMs) || (b.isJson - a.isJson));
+  }
+
+  for (let i = 0; i < ideCandidates.length; i += 1) {
+    const { filePath, info } = ideCandidates[i];
+    const prev = timeline.sources[filePath];
+    const needsHintUpgrade = Boolean(prev && isLegacyMaskedHint(prev.hint));
+    const stampUnchanged = Boolean(
+      prev && (prev.stamp ? prev.stamp === info.stamp : (prev.mtimeMs === info.mtimeMs && prev.size === info.size))
+    );
+
+    if (stampUnchanged && !needsHintUpgrade) {
+      if (prev.accountKey && ACCOUNT_KEY_RE.test(prev.accountKey)) {
+        break;
+      }
+      continue;
+    }
+
+    const email = readIdeStateEmail(filePath);
+    const accountKey = accountKeyForEmail(email);
+    if (!accountKey) {
+      if (prev?.accountKey && ACCOUNT_KEY_RE.test(prev.accountKey)) {
+        // Keep previous valid state on transient mid-write truncation without falling back to stale files.
+        break;
+      }
+      continue;
+    }
+
+    const hint = maskEmailHint(email);
+    const changed = Boolean(!prev || prev.accountKey !== accountKey);
+    const resolvedHint = preferBetterHint(hint, prev?.hint || '');
+    const hintChanged = Boolean(resolvedHint && prev && prev.accountKey === accountKey && prev.hint !== resolvedHint);
+    timeline.sources[filePath] = {
+      kind: 'ide',
+      mtimeMs: info.mtimeMs,
+      size: info.size,
+      stamp: info.stamp,
+      accountKey,
+      hint: resolvedHint,
+      observedAtMs: nowMs
+    };
+    if (upgradeTimelineLegacyHints(timeline, accountKey, hint)) {
+      persistDirty = true;
+    }
+    if (changed) {
+      persistDirty = true;
+      const latestIde = latestIdeEvent(timeline);
+      if (!latestIde || latestIde.accountKey !== accountKey) {
+        const eventTs = prev ? Math.min(nowMs, Math.max(info.mtimeMs, prev.observedAtMs || 0)) : nowMs;
+        timeline.events.push({ tsMs: eventTs, kind: 'ide', source: path.basename(filePath), accountKey, hint: resolvedHint });
+        if (timeline.events.length > MAX_TIMELINE_EVENTS) {
+          timeline.events = timeline.events.slice(-MAX_TIMELINE_EVENTS);
+        }
+      }
+    } else if (hintChanged) {
+      persistDirty = true;
+    }
+    break;
+  }
+
+  const checkCliSource = (filePath) => {
+    const info = sourceStatWithWal('cli', filePath);
     if (!info) return;
     const prev = timeline.sources[filePath];
-    if (prev) {
+    const needsHintUpgrade = Boolean(prev && isLegacyMaskedHint(prev.hint));
+    if (prev && !needsHintUpgrade) {
       if (prev.stamp ? prev.stamp === info.stamp : (prev.mtimeMs === info.mtimeMs && prev.size === info.size)) {
         return;
       }
     }
-    const email = reader(filePath);
+    const email = readOauthEmail(filePath);
     const accountKey = accountKeyForEmail(email);
     const hint = maskEmailHint(email);
     const changed = Boolean(accountKey && (!prev || prev.accountKey !== accountKey));
-    const hintChanged = Boolean(hint && prev && prev.accountKey === accountKey && prev.hint !== hint);
+    const resolvedHint = preferBetterHint(hint, prev?.hint || '');
+    const hintChanged = Boolean(resolvedHint && prev && prev.accountKey === accountKey && prev.hint !== resolvedHint);
     timeline.sources[filePath] = {
-      kind,
+      kind: 'cli',
       mtimeMs: info.mtimeMs,
       size: info.size,
       stamp: info.stamp,
       accountKey: accountKey || prev?.accountKey || '',
-      hint: hint || prev?.hint || '',
+      hint: resolvedHint,
       observedAtMs: nowMs
     };
+    if (upgradeTimelineLegacyHints(timeline, accountKey, hint)) {
+      persistDirty = true;
+    }
     if (changed) {
       persistDirty = true;
       const eventTs = prev ? Math.min(nowMs, Math.max(info.mtimeMs, prev.observedAtMs || 0)) : nowMs;
-      timeline.events.push({ tsMs: eventTs, kind, source: path.basename(filePath), accountKey, hint });
+      timeline.events.push({ tsMs: eventTs, kind: 'cli', source: path.basename(filePath), accountKey, hint: resolvedHint });
       if (timeline.events.length > MAX_TIMELINE_EVENTS) {
         timeline.events = timeline.events.slice(-MAX_TIMELINE_EVENTS);
       }
@@ -425,8 +586,7 @@ function sampleAuthSources(options = {}) {
     }
   };
 
-  for (const file of sources.ideStates) checkSource('ide', file, readIdeStateEmail);
-  for (const file of sources.cliOauthFiles) checkSource('cli', file, readOauthEmail);
+  for (const file of sources.cliOauthFiles || []) checkCliSource(file);
 
   if (persistDirty && options.persist !== false) {
     try {
@@ -435,6 +595,68 @@ function sampleAuthSources(options = {}) {
     } catch {}
   }
   return timeline;
+}
+
+function recordObservedIdeAccount(options = {}) {
+  const normalized = normalizeEmail(options.email || '');
+  const accountKey = accountKeyForEmail(normalized);
+  if (!accountKey) return null;
+
+  const nowMs = options.nowMs ?? Date.now();
+  const sourceLabel = String(options.source || 'rpc').trim() || 'rpc';
+  const stateDir = defaultStateDir(options);
+  const mem = getMemState(stateDir);
+  const { timeline, timelineFile, diskStamp } = loadOrInitTimeline(stateDir, mem, nowMs);
+
+  let persistDirty = !diskStamp;
+  const sourceKey = 'rpc:antigravity';
+  const prev = timeline.sources[sourceKey];
+  const hint = maskEmailHint(normalized);
+  const resolvedHint = preferBetterHint(hint, prev?.hint || '');
+  const sourceChanged = !prev || prev.accountKey !== accountKey || prev.hint !== resolvedHint;
+  const latestIde = latestIdeEvent(timeline);
+  const eventNeeded = !latestIde || latestIde.accountKey !== accountKey;
+
+  if (sourceChanged || eventNeeded) {
+    persistDirty = true;
+  }
+
+  timeline.sources[sourceKey] = {
+    kind: 'ide',
+    mtimeMs: nowMs,
+    size: 0,
+    stamp: `${sourceLabel}:${accountKey}`,
+    accountKey,
+    hint: resolvedHint,
+    observedAtMs: nowMs
+  };
+
+  if (upgradeTimelineLegacyHints(timeline, accountKey, hint)) {
+    persistDirty = true;
+  }
+
+  if (eventNeeded) {
+    timeline.events.push({
+      tsMs: nowMs,
+      kind: 'ide',
+      source: sourceLabel,
+      accountKey,
+      hint: resolvedHint
+    });
+    if (timeline.events.length > MAX_TIMELINE_EVENTS) {
+      timeline.events = timeline.events.slice(-MAX_TIMELINE_EVENTS);
+    }
+  }
+
+  const persisted = Boolean(persistDirty && options.persist !== false);
+  if (persisted) {
+    try {
+      writeJsonAtomic(timelineFile, timeline);
+      mem.timelineFileStamp = fileStamp(timelineFile);
+    } catch {}
+  }
+
+  return { accountKey, hint: resolvedHint, changed: eventNeeded, persisted, timeline };
 }
 
 // --- Zero-alloc numeric varint protobuf scanner (matches tokscale & sessionDetail.js) ---
@@ -1184,7 +1406,11 @@ function scanAgyAccounts(options = {}) {
       try { stat = fs.statSync(fp); } catch { continue; }
       liveLogs.add(fp);
       let cached = cache.logs[fp];
-      if (!cached || cached.mtimeMs !== stat.mtimeMs || cached.size !== stat.size) {
+      const hasLegacyLogHint = Boolean(
+        cached?.accounts
+        && Object.values(cached.accounts).some((m) => isLegacyMaskedHint(m?.hint))
+      );
+      if (!cached || cached.mtimeMs !== stat.mtimeMs || cached.size !== stat.size || hasLegacyLogHint) {
         const parsed = parseCliLogFile(fp);
         cached = { mtimeMs: stat.mtimeMs, size: stat.size, ...parsed };
         cache.logs[fp] = cached;
@@ -1296,7 +1522,7 @@ function scanAgyAccounts(options = {}) {
     if (!ACCOUNT_KEY_RE.test(key || '')) return;
     const prev = accountsMeta[key];
     accountsMeta[key] = {
-      hint: hint || prev?.hint || '',
+      hint: preferBetterHint(hint, prev?.hint || ''),
       lastSeenMs: Math.max(prev?.lastSeenMs || 0, tsMs || 0)
     };
   };
@@ -1805,9 +2031,11 @@ module.exports = {
   discoverAgySources,
   readIdeStateEmail,
   readOauthEmail,
+  sourceStatWithWal,
   parseGlogTs,
   weightedUnits,
   sampleAuthSources,
+  recordObservedIdeAccount,
   parseCliLogFile,
   parseConversationDb,
   parseIdeCacheFile,

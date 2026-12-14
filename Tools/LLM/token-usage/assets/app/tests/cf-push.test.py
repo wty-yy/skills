@@ -53,9 +53,51 @@ class PublishTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, 'credential'):
             push.assert_public({'name': 'th_' + 'x' * 43})
         with self.assertRaisesRegex(ValueError, 'Private field'):
-            push.assert_public({'accounts': [{'hint': 'a***b@g***'}]})
+            push.assert_public({'accounts': [{'hint': 'al***th@example.com'}]})
+        with self.assertRaisesRegex(ValueError, 'Private field'):
+            push.assert_public({'accounts': [{'email': 'al***th@example.com'}]})
         with self.assertRaisesRegex(ValueError, 'Email address'):
             push.assert_public({'alias': 'leak@gmail.com'})
+
+    def test_masked_email_aliases_pass_while_raw_and_weak_masks_are_blocked(self):
+        # Strictly masked full-domain email labels and legacy transition labels pass in public aliases
+        for safe_alias in [
+            'al***th@example.com',
+            'j***n@example.com',
+            'a***@example.com',
+            '***@example.com',
+            '共享账号 al***th@example.com',
+            'a***b@g***',
+        ]:
+            push.assert_public({'accounts': [{'id': 'agy_a1b2c3d4e5f6', 'alias': safe_alias}]})
+
+        # Any unmasked or under-masked email address is still hard-blocked
+        for unsafe_value in [
+            'alice@example.com',
+            'john.doe@example.com',
+            'foo@bar.co',
+            'ali***ce@example.com',
+            'al***ice@example.com',
+            'a*e@example.com',
+            'al***th@example.com and leak@example.com',
+            '***alice@example.com',
+        ]:
+            with self.assertRaisesRegex(ValueError, 'Email address', msg=unsafe_value):
+                push.assert_public({'alias': unsafe_value})
+
+        # Private keys remain strictly blocked even with safely masked values
+        for private_obj in [
+            {'hint': 'al***th@example.com'},
+            {'email': 'al***th@example.com'},
+            {'token': 'safe-looking'},
+            {'hostname': 'workstation-1'},
+        ]:
+            with self.assertRaisesRegex(ValueError, 'Private field'):
+                push.assert_public(private_obj)
+
+        # Credentials remain hard-blocked
+        with self.assertRaisesRegex(ValueError, 'credential'):
+            push.assert_public({'alias': 'th_' + 'A' * 40})
 
     def test_quota_windows_snapshot_passes_public_guard_and_rejects_leaks(self):
         snapshot = {
@@ -70,7 +112,9 @@ class PublishTests(unittest.TestCase):
                 'v': 1,
                 'accounts': [
                     {'id': 'agy_a1b2c3d4e5f6', 'alias': '共享账号 Alpha', 'provider': 'antigravity', 'plan': 'Google AI Ultra'},
-                    {'id': 'codex_112233445566', 'alias': 'Codex 账号 #1', 'provider': 'codex', 'plan': 'Pro'},
+                    {'id': 'agy_223344556677', 'alias': 'al***th@example.com', 'provider': 'antigravity', 'plan': 'Google AI Ultra'},
+                    {'id': 'codex_112233445566', 'alias': 'j***n@example.com', 'provider': 'codex', 'plan': 'Pro'},
+                    {'id': 'codex_6677889900aa', 'alias': 'Codex 账号 #1', 'provider': 'codex', 'plan': 'Plus'},
                 ],
                 'series': [
                     {
@@ -122,7 +166,7 @@ class PublishTests(unittest.TestCase):
         }
         push.assert_public(snapshot)
         with self.assertRaisesRegex(ValueError, 'Private field'):
-            push.assert_public({'quotaWindows': {'accounts': [{'id': 'codex_112233445566', 'hint': 'a***1@e***'}]}})
+            push.assert_public({'quotaWindows': {'accounts': [{'id': 'codex_112233445566', 'hint': 'al***th@example.com'}]}})
         with self.assertRaisesRegex(ValueError, 'Email address'):
             push.assert_public({'quotaWindows': {'accounts': [{'id': 'codex_112233445566', 'alias': 'raw@example.com'}]}})
 

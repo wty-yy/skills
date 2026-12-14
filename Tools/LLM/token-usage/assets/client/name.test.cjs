@@ -784,3 +784,182 @@ test('fetch interceptor attaches quotaWindows on /api/ingest and capability-gate
   assert.equal(result.status, 0, result.stderr);
   assert.match(result.stdout, /quota wire verified/);
 });
+
+test('fetch interceptor attaches x-token-usage-client-version on /api/ingest, /api/ingest/delta, and /api/ingest/heartbeat', (t) => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'token-client-ver-test-'));
+  const home = path.join(root, 'home');
+  fs.mkdirSync(home, { recursive: true });
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+
+  fs.copyFileSync(path.join(__dirname, 'run.cjs'), path.join(root, 'run.cjs'));
+  fs.copyFileSync(path.join(__dirname, 'agy-accounts.cjs'), path.join(root, 'agy-accounts.cjs'));
+  fs.copyFileSync(path.join(__dirname, 'updater.cjs'), path.join(root, 'updater.cjs'));
+
+  const updater = require(path.join(root, 'updater.cjs'));
+  const expectedVersion = updater.computeLocalClientVersion(root);
+  assert.match(expectedVersion, /^[0-9a-f]{16}$/);
+
+  const script = `
+    const http = require('node:http');
+    const zlib = require('node:zlib');
+    const assert = require('node:assert/strict');
+    const expected = ${JSON.stringify(expectedVersion)};
+    const received = [];
+    const server = http.createServer((req, res) => {
+      const chunks = [];
+      req.on('data', (c) => chunks.push(c));
+      req.on('end', () => {
+        const raw = Buffer.concat(chunks);
+        const enc = req.headers['content-encoding'] || '';
+        const body = JSON.parse((enc === 'gzip' ? zlib.gunzipSync(raw) : raw).toString('utf8'));
+        received.push({
+          url: req.url,
+          enc,
+          clientVersion: req.headers['x-token-usage-client-version']
+        });
+        res.writeHead(200, { 'content-type': 'application/json' });
+        res.end(JSON.stringify({
+          ok: true,
+          deviceId: body.deviceId || 'dev-ver',
+          upload: { version: 1, revision: 'rev-1' },
+          capabilities: { gzip: 1, heartbeat: 1, agyDelta: 1 }
+        }));
+      });
+    });
+    server.listen(0, '127.0.0.1', async () => {
+      const base = 'http://127.0.0.1:' + server.address().port;
+      try {
+        // 1. POST /api/ingest
+        const r1 = await fetch(base + '/api/ingest', {
+          method: 'POST',
+          headers: { 'content-type': 'application/json' },
+          body: JSON.stringify({ deviceId: 'dev-ver', total: 100 })
+        });
+        assert.equal(r1.status, 200);
+        await r1.json();
+
+        // 2. Non-idle POST /api/ingest/delta (large enough to also exercise gzip header preservation)
+        const r2 = await fetch(base + '/api/ingest/delta', {
+          method: 'POST',
+          headers: { 'content-type': 'application/json' },
+          body: JSON.stringify({
+            deviceId: 'dev-ver',
+            baseRevision: 'rev-1',
+            patch: [{ op: 'replace', path: '/today/totalTokens', value: 200, pad: 'p'.repeat(1400) }]
+          })
+        });
+        assert.equal(r2.status, 200);
+        await r2.json();
+
+        // 3. Idle POST /api/ingest/delta -> converted to /api/ingest/heartbeat
+        const r3 = await fetch(base + '/api/ingest/delta', {
+          method: 'POST',
+          headers: { 'content-type': 'application/json' },
+          body: JSON.stringify({
+            deviceId: 'dev-ver',
+            baseRevision: 'rev-1',
+            patch: [{ op: 'replace', path: '/updatedAt', value: '2026-12-14T00:00:00Z' }]
+          })
+        });
+        assert.equal(r3.status, 200);
+        await r3.json();
+
+        // 4. Direct POST /api/ingest/heartbeat
+        const r4 = await fetch(base + '/api/ingest/heartbeat', {
+          method: 'POST',
+          headers: { 'content-type': 'application/json' },
+          body: JSON.stringify({ deviceId: 'dev-ver', baseRevision: 'rev-1' })
+        });
+        assert.equal(r4.status, 200);
+        await r4.json();
+
+        // 5. Unrelated endpoint must NOT receive client version header
+        const r5 = await fetch(base + '/unrelated', {
+          method: 'POST',
+          headers: { 'content-type': 'application/json' },
+          body: JSON.stringify({ hello: 'world' })
+        });
+        assert.equal(r5.status, 200);
+        await r5.json();
+
+        assert.equal(received.length, 5);
+        assert.equal(received[0].url, '/api/ingest');
+        assert.equal(received[0].clientVersion, expected);
+        assert.equal(received[1].url, '/api/ingest/delta');
+        assert.equal(received[1].enc, 'gzip');
+        assert.equal(received[1].clientVersion, expected);
+        assert.equal(received[2].url, '/api/ingest/heartbeat');
+        assert.equal(received[2].clientVersion, expected);
+        assert.equal(received[3].url, '/api/ingest/heartbeat');
+        assert.equal(received[3].clientVersion, expected);
+        assert.equal(received[4].url, '/unrelated');
+        assert.equal(received[4].clientVersion, undefined);
+        console.log('client version header verified');
+      } catch (e) {
+        console.error(e);
+        process.exitCode = 1;
+      } finally {
+        server.close();
+      }
+    });
+  `;
+
+  const result = spawnSync(process.execPath, ['--require', path.join(root, 'run.cjs'), '-e', script], {
+    cwd: root,
+    env: isolatedHomeEnv(home, { TOKEN_MONITOR_AGY_ACCOUNTS_ENABLED: '0', TOKEN_MONITOR_QUOTA_WINDOWS_ENABLED: '0' }),
+    encoding: 'utf8',
+    timeout: 10000
+  });
+  assert.equal(result.status, 0, result.stderr);
+  assert.match(result.stdout, /client version header verified/);
+
+  // Also verify single-process run.cjs --once sends the version header even when TOKEN_MONITOR_AUTO_UPDATE=0
+  const mockPkg = path.join(root, 'node_modules/token-monitor');
+  fs.mkdirSync(path.join(mockPkg, 'scripts'), { recursive: true });
+  fs.mkdirSync(path.join(mockPkg, 'src/agent'), { recursive: true });
+  fs.writeFileSync(path.join(mockPkg, 'package.json'), '{"name":"token-monitor","version":"0.0.0"}\n');
+  fs.writeFileSync(path.join(mockPkg, 'scripts/ensure-vendored-tokscale.js'), 'module.exports = { ensureVendoredTokscale: async () => ({ status: "ok" }) };\n');
+  fs.writeFileSync(path.join(mockPkg, 'src/agent/agent.js'), `
+    const http = require('node:http');
+    const assert = require('node:assert/strict');
+    const seen = [];
+    const srv = http.createServer((req, res) => {
+      req.resume();
+      req.on('end', () => {
+        seen.push({ url: req.url, ver: req.headers['x-token-usage-client-version'] });
+        res.writeHead(200, { 'content-type': 'application/json' });
+        res.end(JSON.stringify({ ok: true, deviceId: 'sp-dev', upload: { version: 1, revision: 'r1' }, capabilities: { heartbeat: 1 } }));
+      });
+    });
+    srv.listen(0, '127.0.0.1', async () => {
+      const base = 'http://127.0.0.1:' + srv.address().port;
+      try {
+        await (await fetch(base + '/api/ingest', { method: 'POST', body: JSON.stringify({ deviceId: 'sp-dev' }) })).json();
+        await (await fetch(base + '/api/ingest/delta', { method: 'POST', body: JSON.stringify({ deviceId: 'sp-dev', baseRevision: 'r1', patch: [] }) })).json();
+        console.log(JSON.stringify(seen));
+      } catch (e) {
+        console.error(e);
+        process.exitCode = 1;
+      } finally {
+        srv.close();
+      }
+    });
+  `);
+
+  const spRes = spawnSync(process.execPath, [path.join(root, 'run.cjs'), '--once'], {
+    cwd: root,
+    env: isolatedHomeEnv(home, {
+      TOKEN_MONITOR_AUTO_UPDATE: '0',
+      TOKEN_MONITOR_AGY_ACCOUNTS_ENABLED: '0',
+      TOKEN_MONITOR_QUOTA_WINDOWS_ENABLED: '0'
+    }),
+    encoding: 'utf8',
+    timeout: 10000
+  });
+  assert.equal(spRes.status, 0, spRes.stderr);
+  const spSeen = JSON.parse(spRes.stdout.trim());
+  assert.deepEqual(spSeen, [
+    { url: '/api/ingest', ver: expectedVersion },
+    { url: '/api/ingest/heartbeat', ver: expectedVersion }
+  ]);
+});

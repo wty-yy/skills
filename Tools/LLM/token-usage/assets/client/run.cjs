@@ -62,6 +62,7 @@ const MAX_JSON_BODY_BYTES = 2 * 1024 * 1024;
 const AGY_BUDGET_MARGIN_BYTES = 16 * 1024;
 const GZIP_MIN_BYTES = 1024;
 const AGY_DELTA_HEADER = 'x-token-usage-agy-delta';
+const CLIENT_VERSION_HEADER = 'x-token-usage-client-version';
 const GC_THRESHOLD_BYTES = 64 * 1024 * 1024;
 const GC_MIN_INTERVAL_MS = 10_000;
 const CATALOG_FILES = ['pricing-litellm.json', 'pricing-openrouter.json', 'pricing-models-dev.json'];
@@ -556,7 +557,17 @@ function patchGlobalFetch({ autoUpdateEnabled = false, isOnce = false, isDryRun 
 
     const isFullIngest = parsedUrl.pathname === '/api/ingest';
     const isDeltaIngest = parsedUrl.pathname === '/api/ingest/delta';
-    if (!isFullIngest && !isDeltaIngest) {
+    const isHeartbeatIngest = parsedUrl.pathname === '/api/ingest/heartbeat';
+    if (!isFullIngest && !isDeltaIngest && !isHeartbeatIngest) {
+      return originalFetch(input, options);
+    }
+
+    if (isHeartbeatIngest) {
+      if (typeof localClientVersion === 'string' && localClientVersion) {
+        const hbDirectHeaders = new Headers(options.headers || {});
+        hbDirectHeaders.set(CLIENT_VERSION_HEADER, localClientVersion);
+        return originalFetch(input, { ...options, headers: hbDirectHeaders });
+      }
       return originalFetch(input, options);
     }
 
@@ -572,6 +583,9 @@ function patchGlobalFetch({ autoUpdateEnabled = false, isOnce = false, isDryRun 
 
     const headers = new Headers(options.headers || {});
     headers.set(AGY_DELTA_HEADER, '1');
+    if (typeof localClientVersion === 'string' && localClientVersion) {
+      headers.set(CLIENT_VERSION_HEADER, localClientVersion);
+    }
     const authIdentity = headers.get('authorization') || headers.get('x-token-monitor-secret') || '';
     const baseEndpoint = parsedUrl.pathname.replace(/\/delta$/, '');
     const nextTargetKey = `${parsedUrl.origin}${baseEndpoint}\0${authIdentity}`;
@@ -770,17 +784,25 @@ function patchGlobalFetch({ autoUpdateEnabled = false, isOnce = false, isDryRun 
   };
 }
 
-function applyPreloadPatches(explicitRoot, { autoUpdateEnabled = false, isOnce = false, localClientVersion = null } = {}) {
+function applyPreloadPatches(explicitRoot, { autoUpdateEnabled = false, isOnce = false, localClientVersion = undefined } = {}) {
   if (patchesApplied) return;
   patchesApplied = true;
 
   const isDryRun = process.argv.includes('--dry-run') || process.argv.includes('--dryRun');
+  let resolvedClientVersion = localClientVersion;
+  if (resolvedClientVersion === undefined && updater) {
+    try {
+      resolvedClientVersion = updater.computeLocalClientVersion(agentDir);
+    } catch {
+      resolvedClientVersion = null;
+    }
+  }
   const agy = getAgyAccounts();
   if (!isDryRun && agy && String(process.env.TOKEN_MONITOR_AGY_ACCOUNTS_ENABLED ?? '1') !== '0') {
     try { agy.startAuthWatcher({ stateDir }); } catch {}
   }
 
-  patchGlobalFetch({ autoUpdateEnabled, isOnce, isDryRun, localClientVersion });
+  patchGlobalFetch({ autoUpdateEnabled, isOnce, isDryRun, localClientVersion: resolvedClientVersion || null });
 
   const tmRoot = resolveTokenMonitorRoot(explicitRoot);
   if (tmRoot) {
@@ -839,7 +861,7 @@ async function runSingleProcess() {
   }
 
   let localClientVersion = null;
-  if (autoUpdateEnabled) {
+  if (updater) {
     try {
       localClientVersion = updater.computeLocalClientVersion(agentDir);
     } catch {}

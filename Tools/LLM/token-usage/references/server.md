@@ -39,7 +39,8 @@ TZ=Asia/Shanghai runtime/bin/node --test tests/*.test.js
 | `vendor/token-monitor/` | 裁剪后的固定版本上游源码 |
 | `data/` | 原始快照、SQLite（含 `history`、`account_history` 与 60 天保留的 `quota_windows`）与 WAL |
 | `data/device-names.json` | 客户端上传的设备展示名称，按用户和设备 ID 隔离 |
-| `data/agy-accounts-private.json` | 仅服务端本地可见的 AGY/Codex 账号强脱敏提示与活跃记录（权限 `600`，绝不公开） |
+| `data/client-versions.json` | 按用户与设备记录客户端经 `x-token-usage-client-version` 上报的版本哈希（权限 `600`，稳态零磁盘写，设备删除时清理） |
+| `data/agy-accounts-private.json` | 仅服务端本地可见的 AGY/Codex 账号脱敏提示与活跃记录（权限 `600`，私有 `hint` 字段绝不直接公开，仅在未设别名时经脱敏校验后投影为公开 `alias`） |
 | `client-release/` | 供客户端自动更新拉取的 `.cjs` 脚本与规范 `manifest.json`（目录 `755`、文件 `644`，服务端按 5 秒 stat 缓存热加载） |
 | `deploy/` | 单元文件（含 `*-update.{service,timer}`）、证书重载、验证、备份、Cloudflare 推送及自动更新脚本（`auto-update.py`） |
 | `backups/` | 最近 30 份每日备份（包含用户密钥）与单槽自动更新回滚快照 `backups/auto-rollback/` |
@@ -109,13 +110,13 @@ runtime/bin/node deploy/verify.js
 
 | 接口 | 行为 |
 | --- | --- |
-| `GET /api/public/stats` | 无需密钥，按白名单公开用量、工具、模型、设备别名、脱敏 AGY/Codex 账号别名、家庭分组、趋势与紧凑型官方 5h/7d `quotaWindows` 投影（~4 KB gz）；生成服务默认启用 `PUBLIC_STATS_SCHEMA=2` 紧凑结构（去重用户级冗余历史，体积约降 66%，前端兼容 v1/v2），返回稳定 `ETag` 支持 304 与 gzip 压缩 |
+| `GET /api/public/stats` | 无需密钥，按白名单公开用量、工具、模型、设备别名、`latestClientVersion` 与设备级 `clientVersion`、脱敏 AGY/Codex 账号别名（优先使用 `config/groups.json` 别名，否则回退为经严格校验的完整域名脱敏邮箱 `aa***aa@domain.tld` 及短前缀降级）、家庭分组、趋势与紧凑型官方 5h/7d `quotaWindows` 投影（~4 KB gz）；生成服务默认启用 `PUBLIC_STATS_SCHEMA=2` 紧凑结构（去重用户级冗余历史，体积约降 66%，前端兼容 v1/v2），返回稳定 `ETag` 支持 304 与 gzip 压缩；`cf-push.py` 严格拦截任何未脱敏邮箱 |
 | `GET /api/public/monthly-share` | 无需密钥，按月返回家庭组、脱敏共享 AGY 账号或指定用户/工具的月度用量与费用占比（支持 `?group=`、`?account=`、`?users=`、`?clients=`、`?month=YYYY-MM`） |
 | `GET /api/public/uploads` | 无需密钥，返回全站、用户及匿名设备的今日、本月、累计上传请求体字节 |
 | `GET /api/health` | 无需密钥，兼容原生客户端的 Hub 版本探测 |
-| `POST /api/ingest` | 用户密钥，全量更新该用户的一台设备快照（支持 `Content-Encoding: gzip` 并校验 2 MiB 解压上限防 zip-bomb）；响应返回 `capabilities: { gzip, heartbeat, agyDelta, quotaWindows: 1, clientVersion }` 供新版客户端协商能力与版本 |
-| `POST /api/ingest/delta` | 用户密钥，按 `baseRevision` 应用增量补丁并支持 `agyAccounts` 增量日、`quotaWindows` 增量窗口与 `displayName` 变更（仅向声明 `x-token-usage-agy-delta: 1` 的新版客户端或无侧车字段的原生客户端下发增量基线，保证旧版客户端无缝回退全量） |
-| `POST /api/ingest/heartbeat` | 用户密钥，无数据变化时 ~78 B 心跳续期并回显 `upload.revision` 与 `capabilities`（遇换日或基线失效返回 `409`，客户端自动全量恢复） |
+| `POST /api/ingest` | 用户密钥，全量更新该用户的一台设备快照（支持 `Content-Encoding: gzip` 并校验 2 MiB 解压上限防 zip-bomb）；解析 `x-token-usage-client-version` 记录至 `data/client-versions.json`，响应返回 `capabilities: { gzip, heartbeat, agyDelta, quotaWindows: 1, clientVersion }` 供新版客户端协商能力与版本 |
+| `POST /api/ingest/delta` | 用户密钥，按 `baseRevision` 应用增量补丁并支持 `agyAccounts` 增量日、`quotaWindows` 增量窗口、`displayName` 变更与 `x-token-usage-client-version` 记录（仅向声明 `x-token-usage-agy-delta: 1` 的新版客户端或无侧车字段的原生客户端下发增量基线，保证旧版客户端无缝回退全量） |
+| `POST /api/ingest/heartbeat` | 用户密钥，无数据变化时 ~78 B 心跳续期，同步记录 `x-token-usage-client-version` 并回显 `upload.revision` 与 `capabilities`（遇换日或基线失效返回 `409`，客户端自动全量恢复） |
 | `GET /api/client-update` | 用户密钥，返回经 SHA-256 与规范版本校验的客户端 `.cjs` 发布包（`Cache-Control: no-store`、`ETag: W/"<version>"` 支持 304 与 gzip）；未配置有效 `client-release/` 时返回 `404` |
 | `GET /api/stats`、`/api/devices`、`/api/history` | 用户密钥，仅返回该用户数据区 |
 | 其他原生 Hub `/api/*` | 同一鉴权分流，包括同步设置、SSE、订阅与设备删除（未支持的写入路由返回 `404`） |
@@ -124,9 +125,9 @@ runtime/bin/node deploy/verify.js
 
 `POST /api/ingest` 可携带 `displayName`，服务端保留不超过 80 个字符的展示名称。改名不改变设备 ID；未携带该字段的后续上传保留已有名称。展示优先级为管理员 `devices` 别名、客户端名称、匿名设备编号。设备删除也清除对应名称。
 
-网页参考 Tokscale 资料页，提供 Usage（用量）/ Models（模型）/ Monthly share（月度占比，仅总览）三个页签、时间范围、2D/3D 贡献图、单日明细、曲线与 Token mix（旧链接 `?tab=quota` 自动回退至有效页签并清理冗余查询参数）。前端同时兼容 `schemaVersion` v1/v2 公开统计数据，采用零空闲重绘设计（2D 模式下完全停止 `requestAnimationFrame` 且延迟构建 `#heat-3d` SVG，交互时按需增量 diff，结合 `content-visibility: auto` 降低空闲 CPU/GPU 占用）。SQLite `quota_windows`（60 天保留 + 抗时钟抖动单调合并）与 `public-data.js` 紧凑投影提供的 AGY / Codex 5h 与 7d 官方配额信息直接内联呈现于「用量」趋势图（支持 Codex/AGY 自动或按账号叠加）与「月度占比」视图中：包括 7 天官方重置周期色带标注、周期/日期悬浮提示以及紧凑内联实时 `5h / 7d` 配额状态胶囊（仅展示当前未过期窗口的用量百分比与重置时间，按阈值区分正常/预警/告急色标）。月度占比页签支持切换预设家庭组（按共享/多 Gmail AGY 账号或按指定用户+工具筛选）、自动发现的脱敏 AGY 账号以及前端临时自由勾选任意成员，展示汇总卡片、堆叠占比条、成员占比明细表与一键复制月度账单。单用户趋势图在检测到该用户有 AGY 账号拆分记录时，额外提供「AGY 账号」分组选项。2D 贡献图在窄屏/手机端默认自动滚动至最右侧最新日期并吸顶显示左侧星期栏；3D 贡献图使用透视轨道相机，支持拖拽旋转、滚轮/双指缩放、平移与双击/按钮复位。历史中未提供的 Token 拆分标为未分类，不补造数值。Figtree 字体随附 OFL 许可证。
+网页参考 Tokscale 资料页，提供 Usage（用量）/ Models（模型）/ Monthly share（月度占比，仅总览）三个页签、统一自定义 `.ui-select` 下拉菜单（覆盖全部筛选器、热力图色板色块与月度占比分组选项）、时间范围、2D/3D 贡献图、单日明细、曲线与 Token mix（旧链接 `?tab=quota` 自动回退至有效页签并清理冗余查询参数）。前端同时兼容 `schemaVersion` v1/v2 公开统计数据，采用零空闲重绘设计（2D 模式下完全停止 `requestAnimationFrame` 且延迟构建 `#heat-3d` SVG，交互时按需增量 diff，结合 `content-visibility: auto` 降低空闲 CPU/GPU 占用）。SQLite `quota_windows`（60 天保留 + 抗时钟抖动单调合并）与 `public-data.js` 紧凑投影提供的 AGY / Codex 5h 与 7d 官方配额信息直接内联呈现于顶部 `.profile-card`（按 `groups.json` 优先顺序最多内联展示 3 枚配额胶囊，超出项收敛至 `+N 更多` 浮层弹窗）、「用量」趋势图（支持 Codex/AGY 自动或按账号叠加）与「月度占比」视图中：包括 7 天官方重置周期色带标注、周期/日期悬浮提示以及紧凑内联实时 `5h / 7d` 配额状态胶囊（仅展示当前未过期窗口的用量百分比与重置时间，按阈值区分正常/预警/告急色标）。月度占比页签支持切换预设家庭组（按共享/多邮箱 AGY 账号或按指定用户+工具筛选）、自动发现的脱敏 AGY 账号以及前端临时自由勾选任意成员，展示汇总卡片、堆叠占比条、成员占比明细表与一键复制月度账单。单用户趋势图在检测到该用户有 AGY 账号拆分记录时，额外提供「AGY 账号」分组选项。2D 贡献图在窄屏/手机端默认自动滚动至最右侧最新日期并吸顶显示左侧星期栏；3D 贡献图使用透视轨道相机，支持拖拽旋转、滚轮/双指缩放、平移与双击/按钮复位。历史中未提供的 Token 拆分标为未分类，不补造数值。Figtree 字体随附 OFL 许可证。
 
-设备筛选默认全部设备，选择后汇总、历史图表和模型列表均限定到该设备；公开设备历史来自按用户和设备隔离的归档。分享链接保留筛选。趋势图 Token 坐标和提示默认用 K/M/B。页面默认选择近30天，趋势图默认显示每日用量。总览按用户绘制独立曲线，每条曲线的高度对应该用户用量，颜色在曲线、图例、悬浮提示和单日明细中保持一致，悬浮提示列出当天总量与各用户用量；单用户页面支持按模型、按设备或按工具分组展示趋势曲线，并可叠加工具筛选。趋势图下方图例支持点击切换各系列（用户、设备、模型或工具）的当前显示状态，隐藏系列时自动重算纵轴刻度、范围合计与悬浮提示，并提供「全部显示」一键恢复。费用模式显示对应费用。总览单日明细在「工具与模型」上方列出各用户当天的 Token 用量。手机可点按趋势图查看该日期的提示及单日明细，抬手后提示保留，点按图表外部关闭；纵向滑动仍用于页面滚动。模型表默认按 Token 降序，点击表头切换字段与升降序。
+设备筛选默认全部设备，选择后汇总、历史图表和模型列表均限定到该设备；公开设备历史来自按用户和设备隔离的归档。设备列表 `#devices-list` 依据 `/api/public/stats` 返回的 `latestClientVersion` 与设备 `clientVersion` 展示版本状态徽标（最新为 `v<8位hex>`，落后时附带 `待更新`，未上报版本头的旧采集器标记 `旧版`）。分享链接保留筛选。趋势图 Token 坐标和提示默认用 K/M/B。页面默认选择近30天，趋势图默认显示每日用量。总览趋势图提供 `#chart-group` 分组选择器支持在「用户」与「账号」视图间切换（本地持久化并支持图例单项切换、`全不选`/`全部显示` 一键切换，单账号视图同步联动 7 天官方重置色带）；按用户绘制独立曲线时，每条曲线的高度对应该用户用量，颜色在曲线、图例、悬浮提示和单日明细中保持一致，悬浮提示列出当天总量与各用户用量；单用户页面支持按模型、按设备或按工具分组展示趋势曲线，并可叠加工具筛选。趋势图下方图例支持点击切换各系列（用户、账号、设备、模型或工具）的当前显示状态，隐藏系列时自动重算纵轴刻度、范围合计与悬浮提示，并提供「全部显示」一键恢复。费用模式显示对应费用。总览单日明细在「工具与模型」上方列出各用户当天的 Token 用量。手机可点按趋势图查看该日期的提示及单日明细，抬手后提示保留，点按图表外部关闭；纵向滑动仍用于页面滚动。模型表默认按 Token 降序，点击表头切换字段与升降序。
 
 中英文首次根据浏览器语言选择，手动语言和黑白主题选择保存在浏览器本地。单日明细和模型表显示缓存命中率，口径为缓存读取 Token ÷ 总输入 Token；总输入包含未缓存输入、缓存读取和缓存写入，不含输出。拆分不完整或总输入为零时显示「—」。
 

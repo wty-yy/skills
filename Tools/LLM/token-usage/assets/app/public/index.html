@@ -200,10 +200,11 @@
               <label class="group-label" id="chart-group-wrap">
                 <span data-i18n="Group">Group</span>
                 <select aria-label="Usage grouping" id="chart-group">
-                  <option data-i18n="Model" selected="" value="model">Model</option>
-                  <option data-i18n="Device" value="device">Device</option>
-                  <option data-i18n="Tool" value="client">Tool</option>
-                  <option data-i18n="AGY account" hidden="" id="chart-group-account" value="account">AGY account</option>
+                  <option data-i18n="User" hidden="" id="chart-group-user" value="user">User</option>
+                  <option data-i18n="Model" selected="" id="chart-group-model" value="model">Model</option>
+                  <option data-i18n="Device" id="chart-group-device" value="device">Device</option>
+                  <option data-i18n="Tool" id="chart-group-client" value="client">Tool</option>
+                  <option data-i18n="Account" hidden="" id="chart-group-account" value="account">Account</option>
                 </select>
               </label>
               <label class="provider-label">
@@ -436,5 +437,7 @@
       </div>
     </footer>
   </main>
+  <div class="ui-popover ui-select-menu" hidden="" id="ui-select-menu" role="listbox"></div>
+  <div class="ui-popover quota-more-menu" hidden="" id="quota-more-menu" role="menu"></div>
 </body>
 </html>

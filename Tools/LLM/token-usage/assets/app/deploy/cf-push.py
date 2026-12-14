@@ -19,7 +19,8 @@ PRIVATE_KEYS = frozenset({
     'sessiontext', 'projectpath', 'hostname', 'email', 'hint'
 })
 CREDENTIAL_RE = re.compile(r'\bth_[A-Za-z0-9_-]{35,}')
-EMAIL_RE = re.compile(r'[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}')
+EMAIL_RE = re.compile(r'[A-Za-z0-9._%*+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}')
+MASKED_EMAIL_RE = re.compile(r'^[A-Za-z0-9._%+-]{0,2}\*{3}[A-Za-z0-9._%+-]{0,2}@[A-Za-z0-9.-]+\.[A-Za-z]{2,}$')
 
 _ORIGIN_CACHE = (None, None)
 
@@ -38,11 +39,12 @@ def assert_public(value):
         for item in value:
             assert_public(item)
     elif isinstance(value, str):
-        if '@' in value or 'th_' in value:
-            if CREDENTIAL_RE.search(value):
-                raise ValueError('Hub credential in public snapshot')
-            if EMAIL_RE.search(value):
-                raise ValueError('Email address in public snapshot')
+        if 'th_' in value and CREDENTIAL_RE.search(value):
+            raise ValueError('Hub credential in public snapshot')
+        if '@' in value:
+            for match in EMAIL_RE.finditer(value):
+                if not MASKED_EMAIL_RE.fullmatch(match.group(0)):
+                    raise ValueError('Email address in public snapshot')
 
 
 def _get_origin():

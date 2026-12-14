@@ -96,6 +96,20 @@ test('Codex window classification, pool normalization, deterministic hashing, an
   assert.equal(k1, k2);
   assert.match(k1, /^codex_[0-9a-f]{12}$/);
 
+  // Masked email hint matches agy-accounts.cjs across every prefix length
+  for (const [raw, expected] of [
+    ['x@example.com', '***@example.com'],
+    ['ab@example.com', 'a***@example.com'],
+    ['abc@example.com', 'a***@example.com'],
+    ['john@example.com', 'j***n@example.com'],
+    ['alice@example.com', 'a***e@example.com'],
+    ['abcdef@example.com', 'ab***ef@example.com'],
+    ['alice.smith@example.com', 'al***th@example.com']
+  ]) {
+    assert.equal(qw.maskEmailHint(raw), expected);
+    assert.equal(qw.maskEmailHint(raw), agy.maskEmailHint(raw));
+  }
+
   // Monotonic upper envelope + thinning <= 20 for 5h and <= 36 for 7d
   const dense5h = [];
   for (let m = 0; m <= 300; m += 5) {
@@ -274,14 +288,14 @@ test('Codex incremental scanner handles 5h+7d, 7d-only, DST 10081, jitter cluste
     historyDaily
   });
 
-  // Zero raw email/UUID anywhere!
+  // Zero raw email/UUID/local-part anywhere!
   const serialized = JSON.stringify(res1);
   assert.equal(serialized.includes(acctMainUuid), false);
   assert.equal(serialized.includes(acctOldUuid), false);
   assert.equal(serialized.includes(mainEmail), false);
-  assert.equal(serialized.includes('example.com'), false);
+  assert.equal(serialized.includes('codex.owner'), false);
 
-  assert.equal(res1.accounts[mainKey].hint, 'c***r@e***');
+  assert.equal(res1.accounts[mainKey].hint, 'co***er@example.com');
   assert.equal(res1.accounts[oldKey].hint, '', 'historical account must NOT inherit current auth.json hint');
   assert.equal(res1.accounts[oldKey].plan, 'Pro Lite');
 
@@ -581,7 +595,7 @@ test('TOKEN_MONITOR_QUOTA_WINDOWS_ENABLED=0 disables collector and maxBytes/128-
     windows.push(w);
     collectHashes.set(qw.windowIdentityKey(w), qw.hashWindowEntry(w));
   }
-  const accounts = { [acctKey]: { provider: 'codex', hint: 'b***t@e***', plan: 'Pro' } };
+  const accounts = { [acctKey]: { provider: 'codex', hint: 'bu***ct@example.com', plan: 'Pro' } };
 
   // Test 128 hard cap
   const hashesCap = new Map(collectHashes);
@@ -598,4 +612,411 @@ test('TOKEN_MONITOR_QUOTA_WINDOWS_ENABLED=0 disables collector and maxBytes/128-
   assert.ok(Buffer.byteLength(JSON.stringify(trimmed), 'utf8') <= tightBudget);
   assert.equal(trimmed.windows.at(-1).resetSec, windows.at(-1).resetSec, 'newest window must always be kept');
   assert.equal(hashesTight.size, trimmed.windows.length);
+});
+
+test('auto-upgrades legacy ***-domain hints in quota-windows-state.json (live, log429, offline fallback) and Codex auth', async (t) => {
+  const home = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'qw-hint-upgrade-')));
+  const stateDir = path.join(home, 'state');
+  const codexHome = path.join(home, '.codex');
+  const codexSessDir = path.join(codexHome, 'sessions', '2026', '12');
+  const oauthDir = path.join(home, '.gemini', 'antigravity-cli');
+  const logDir = path.join(oauthDir, 'log');
+  fs.mkdirSync(codexSessDir, { recursive: true });
+  fs.mkdirSync(logDir, { recursive: true });
+  fs.mkdirSync(stateDir, { recursive: true });
+  t.after(() => {
+    qw.resetMemoryCaches(stateDir);
+    agy.resetMemoryCaches(stateDir);
+    fs.rmSync(home, { recursive: true, force: true });
+  });
+
+  const agyEmail = 'oauth.upgrade@gmail.com';
+  const agyKey = qw.agyAccountKey(agyEmail);
+  const logEmail = 'log429.owner@example.com';
+  const logKey = qw.agyAccountKey(logEmail);
+  const codexUuid = '55555555-4444-4333-8222-111111111111';
+  const codexKey = qw.codexAccountKey(codexUuid);
+
+  const oauthFile = path.join(oauthDir, 'antigravity-oauth-token');
+  fs.writeFileSync(oauthFile, JSON.stringify({
+    token: { access_token: 'tok-a', refresh_token: 'tok-r', expiry: '2026-12-12T00:00:00Z' },
+    id_token_email: agyEmail
+  }));
+
+  const logFile = path.join(logDir, 'cli-20261210_180000.log');
+  fs.writeFileSync(logFile, [
+    `I1210 18:00:01.000 1 auth.go:1] applyAuthResult: email=${logEmail}`,
+    'E1210 18:05:00.000 1 err.go:1] transport error (ResourceExhausted, HTTP 429): Gemini model quota reached. Resets in 2h0m0s.'
+  ].join('\n'));
+  const logStat = fs.statSync(logFile);
+
+  const nowSec = Math.floor(Date.UTC(2026, 11, 11, 10, 0, 0) / 1000);
+  const reset5h = nowSec + 3 * 3600;
+  const start5h = reset5h - 300 * 60;
+  const resetLog = Math.floor(new Date(2026, 11, 10, 20, 5, 0).getTime() / 1000);
+  const startLog = resetLog - 300 * 60;
+
+  // Seed persisted quota-windows-state.json with OLD legacy ***-domain hints & matching log429Cache stamp
+  const stateFile = path.join(stateDir, 'quota-windows-state.json');
+  const seedLegacyState = () => {
+    fs.writeFileSync(stateFile, JSON.stringify({
+      version: 1,
+      accounts: {
+        [agyKey]: { provider: 'antigravity', hint: 'o***e@g***', plan: 'Google AI Ultra', lastSeenSec: nowSec - 60 },
+        [logKey]: { provider: 'antigravity', hint: 'l***r@e***', plan: '', lastSeenSec: resetLog - 7200 }
+      },
+      windows: [
+        {
+          provider: 'antigravity',
+          accountKey: agyKey,
+          pool: 'gemini',
+          poolLabel: 'Gemini',
+          kind: '5h',
+          windowMin: 300,
+          startSec: start5h,
+          resetSec: reset5h,
+          plan: 'Google AI Ultra',
+          source: 'oauth',
+          observedAtSec: nowSec - 60,
+          pts: [[120, 200]],
+          pendingFlatDtMin: null
+        },
+        {
+          provider: 'antigravity',
+          accountKey: logKey,
+          pool: 'gemini',
+          poolLabel: 'Gemini',
+          kind: '5h',
+          windowMin: 300,
+          startSec: startLog,
+          resetSec: resetLog,
+          plan: '',
+          source: 'log429',
+          observedAtSec: resetLog - 7200,
+          pts: [[180, 1000]],
+          pendingFlatDtMin: null
+        }
+      ],
+      log429Cache: {
+        [logFile]: {
+          mtimeMs: logStat.mtimeMs,
+          size: logStat.size,
+          anchors: [{
+            accountKey: logKey,
+            hint: 'l***r@e***',
+            pool: 'gemini',
+            poolLabel: 'Gemini',
+            kind: '5h',
+            windowMin: 300,
+            startSec: startLog,
+            resetSec: resetLog,
+            dtMin: 180,
+            usedTenths: 1000,
+            observedAtSec: resetLog - 7200,
+            source: 'log429'
+          }]
+        }
+      }
+    }));
+  };
+  seedLegacyState();
+
+  // Seed Codex session + auth.json
+  const codexAuthFile = path.join(codexHome, 'auth.json');
+  fs.writeFileSync(codexAuthFile, JSON.stringify({
+    auth_mode: 'chatgpt',
+    tokens: {
+      account_id: codexUuid,
+      id_token: makeJwt({
+        email: 'codex.one@example.com',
+        'https://api.openai.com/auth': { chatgpt_account_id: codexUuid, chatgpt_plan_type: 'pro' }
+      })
+    }
+  }));
+  fs.writeFileSync(path.join(codexSessDir, 'rollout-upgrade.jsonl'), [
+    JSON.stringify({ type: 'session_meta', timestamp: new Date((nowSec - 600) * 1000).toISOString(), payload: { creator_account_id: codexUuid } }),
+    JSON.stringify({
+      type: 'event_msg',
+      timestamp: new Date((nowSec - 600) * 1000).toISOString(),
+      payload: {
+        type: 'token_count',
+        info: { total_token_usage: { input_tokens: 1000, output_tokens: 200, total_tokens: 1200 } },
+        rate_limits: {
+          limit_id: 'codex',
+          primary: { used_percent: 25, window_minutes: 300, resets_at: reset5h },
+          plan_type: 'pro'
+        }
+      }
+    })
+  ].join('\n') + '\n');
+
+  const env = makeIsolatedEnv(home);
+  const mockOauthMod = {
+    _officialOAuthClient: () => ({ clientId: 'cid', clientSecret: 'csec' }),
+    async fetchRemoteSnapshot(account) {
+      return {
+        accountEmail: account.accountEmail,
+        accountPlan: 'Google AI Ultra',
+        windows: [{ kind: 'session', name: 'Gemini 5-hour', remainingFraction: 0.80, resetTime: new Date(reset5h * 1000).toISOString() }]
+      };
+    }
+  };
+
+  // Pre-seed ackedWindowHashes with the OLD legacy hint hash to verify hint upgrade busts delta filter!
+  const legacyAgyWin = {
+    provider: 'antigravity', accountKey: agyKey, pool: 'gemini', poolLabel: 'Gemini', kind: '5h',
+    windowMin: 300, startSec: start5h, resetSec: reset5h, plan: 'Google AI Ultra', source: 'oauth',
+    observedAtSec: nowSec - 60, pts: [[120, 200]], tokens: 0, cost: 0, messages: 0
+  };
+  const legacyLogWin = {
+    provider: 'antigravity', accountKey: logKey, pool: 'gemini', poolLabel: 'Gemini', kind: '5h',
+    windowMin: 300, startSec: startLog, resetSec: resetLog, plan: '', source: 'log429',
+    observedAtSec: resetLog - 7200, pts: [[180, 1000]], tokens: 0, cost: 0, messages: 0
+  };
+  const ackedWithLegacy = new Map([
+    [qw.windowIdentityKey(legacyAgyWin), qw.hashWindowEntry(legacyAgyWin, 'o***e@g***')],
+    [qw.windowIdentityKey(legacyLogWin), qw.hashWindowEntry(legacyLogWin, 'l***r@e***')]
+  ]);
+
+  const collectedHashes = new Map();
+  const res = await qw.collectQuotaWindowsPayload({
+    homeDir: home,
+    codexHome,
+    stateDir,
+    env,
+    platform: 'linux',
+    timeZone: 'Asia/Shanghai',
+    nowMs: nowSec * 1000,
+    oauthMod: mockOauthMod,
+    ackedWindowHashes: ackedWithLegacy,
+    collectWindowHashes: collectedHashes
+  });
+  assert.ok(res, 'upgraded hints must emit windows even when usage points are unchanged');
+  assert.equal(res.accounts[agyKey].hint, 'oa***de@gmail.com');
+  assert.equal(res.accounts[logKey].hint, 'lo***er@example.com');
+  assert.equal(res.accounts[codexKey].hint, 'co***ne@example.com');
+
+  // Persisted state must now hold full-domain hints
+  const persisted = JSON.parse(fs.readFileSync(stateFile, 'utf8'));
+  assert.equal(persisted.accounts[agyKey].hint, 'oa***de@gmail.com');
+  assert.equal(persisted.accounts[logKey].hint, 'lo***er@example.com');
+
+  // Next idle tick with updated hashes returns null
+  const idleRes = await qw.collectQuotaWindowsPayload({
+    homeDir: home,
+    codexHome,
+    stateDir,
+    env,
+    platform: 'linux',
+    timeZone: 'Asia/Shanghai',
+    nowMs: (nowSec + 120) * 1000,
+    oauthMod: mockOauthMod,
+    ackedWindowHashes: collectedHashes
+  });
+  assert.equal(idleRes, null);
+
+  // Codex auth.json email change emits upgraded hint without modifying session JSONL
+  fs.writeFileSync(codexAuthFile, JSON.stringify({
+    auth_mode: 'chatgpt',
+    tokens: {
+      account_id: codexUuid,
+      id_token: makeJwt({
+        email: 'codex.two@example.org',
+        'https://api.openai.com/auth': { chatgpt_account_id: codexUuid, chatgpt_plan_type: 'pro' }
+      })
+    }
+  }));
+  const codexHintChanged = await qw.collectQuotaWindowsPayload({
+    homeDir: home,
+    codexHome,
+    stateDir,
+    env,
+    platform: 'linux',
+    timeZone: 'Asia/Shanghai',
+    nowMs: (nowSec + 180) * 1000,
+    oauthMod: mockOauthMod,
+    ackedWindowHashes: collectedHashes
+  });
+  assert.ok(codexHintChanged);
+  assert.equal(codexHintChanged.accounts[codexKey].hint, 'co***wo@example.org');
+
+  // Offline skipLiveProbes fallback also upgrades legacy hint in quota-windows-state.json from local OAuth file
+  qw.resetMemoryCaches(stateDir);
+  seedLegacyState();
+  const offlineRes = await qw.collectAgyQuotaWindows({
+    homeDir: home,
+    stateDir,
+    env,
+    platform: 'linux',
+    timeZone: 'Asia/Shanghai',
+    nowMs: nowSec * 1000,
+    skipLiveProbes: true
+  });
+  assert.equal(offlineRes.accounts[agyKey].hint, 'oa***de@gmail.com');
+  assert.equal(offlineRes.accounts[logKey].hint, 'lo***er@example.com');
+});
+
+test('AGY IDE fallback prefers freshest app_storage.json over stale state.vscdb and Tier 2 RPC feeds recordObservedIdeAccount', async (t) => {
+  const home = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'qw-agy2-test-')));
+  const stateDir = path.join(home, 'state');
+  t.after(() => {
+    qw.resetMemoryCaches(stateDir);
+    agy.resetMemoryCaches(stateDir);
+    fs.rmSync(home, { recursive: true, force: true });
+  });
+
+  const staleEmail = 'stale.v1@example.com';
+  const freshEmail = 'fresh.v2@example.org';
+  const staleKey = qw.agyAccountKey(staleEmail);
+  const freshKey = qw.agyAccountKey(freshEmail);
+
+  const stateDb = path.join(home, '.config', 'Antigravity', 'User', 'globalStorage', 'state.vscdb');
+  const appStorage = path.join(home, '.config', 'Antigravity', 'app_storage.json');
+  fs.mkdirSync(path.dirname(stateDb), { recursive: true });
+  const db = new DatabaseSync(stateDb);
+  db.exec('CREATE TABLE IF NOT EXISTS ItemTable (key TEXT PRIMARY KEY, value TEXT);');
+  db.prepare("INSERT OR REPLACE INTO ItemTable (key, value) VALUES ('antigravityAuthStatus', ?)")
+    .run(JSON.stringify({ name: 'Stale User', email: staleEmail }));
+  db.close();
+
+  const nowSec = Math.floor(Date.UTC(2026, 11, 13, 12, 0, 0) / 1000);
+  const reset5hSec = nowSec + 3 * 3600;
+  const tOldSec = Math.floor(Date.UTC(2026, 3, 10, 9, 0, 0) / 1000);
+  const tNewSec = nowSec - 600;
+  fs.utimesSync(stateDb, tOldSec, tOldSec);
+  fs.writeFileSync(appStorage, JSON.stringify({ 'agy.onboarding.lastLoginUsername': freshEmail }));
+  fs.utimesSync(appStorage, tNewSec, tNewSec);
+
+  const env = makeIsolatedEnv(home);
+  const sources = agy.discoverAgySources({ homeDir: home, env, platform: 'linux' });
+  assert.equal(sources.ideStates.length, 2);
+  assert.equal(qw.resolveIdeFallbackEmail(sources), freshEmail);
+
+  // 1. Tier 2 RPC snapshot WITHOUT accountEmail falls back to freshest app_storage.json (NOT stale state.vscdb)
+  const fallbackRes = await qw.collectAgyQuotaWindows({
+    homeDir: home,
+    stateDir,
+    env,
+    platform: 'linux',
+    timeZone: 'Asia/Shanghai',
+    nowMs: nowSec * 1000,
+    probeMod: {
+      async probe() {
+        return {
+          accountEmail: '',
+          accountPlan: 'Google AI Pro',
+          windows: [
+            { kind: 'session', name: 'Gemini 5-hour', remainingFraction: 0.70, resetTime: new Date(reset5hSec * 1000).toISOString() }
+          ]
+        };
+      }
+    }
+  });
+  assert.ok(fallbackRes.accounts[freshKey], 'freshest app_storage.json account must win in RPC fallback');
+  assert.equal(fallbackRes.accounts[freshKey].hint, 'fr***v2@example.org');
+  assert.equal(Object.hasOwn(fallbackRes.accounts, staleKey), false, 'stale state.vscdb must not be used');
+
+  // 2. Tier 3 CLI fallback with coexisting state.vscdb + app_storage.json also picks freshest app_storage.json
+  const cliStateDir = path.join(home, 'state-cli');
+  t.after(() => qw.resetMemoryCaches(cliStateDir));
+  const cliRes = await qw.collectAgyQuotaWindows({
+    homeDir: home,
+    stateDir: cliStateDir,
+    env: makeIsolatedEnv(home, { TOKEN_MONITOR_QUOTA_CLI_FALLBACK: '1' }),
+    platform: 'linux',
+    timeZone: 'Asia/Shanghai',
+    nowMs: nowSec * 1000,
+    cliQuotaMod: {
+      async readAntigravityCliQuota() {
+        return {
+          accountPlan: 'Google AI Pro',
+          windows: [
+            { kind: 'session', name: 'Gemini 5-hour', remainingFraction: 0.60, resetTime: new Date(reset5hSec * 1000).toISOString() }
+          ]
+        };
+      }
+    }
+  });
+  assert.ok(cliRes.accounts[freshKey]);
+  assert.equal(Object.hasOwn(cliRes.accounts, staleKey), false);
+
+  // 3. Tier 2 RPC snapshot WITH valid accountEmail feeds recordObservedIdeAccount() even with ZERO IDE state files
+  const rpcHome = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'qw-rpc-feed-')));
+  const rpcStateDir = path.join(rpcHome, 'state');
+  t.after(() => {
+    qw.resetMemoryCaches(rpcStateDir);
+    agy.resetMemoryCaches(rpcStateDir);
+    fs.rmSync(rpcHome, { recursive: true, force: true });
+  });
+
+  const rpcEmail = 'rpc.desktop@example.com';
+  const rpcKey = qw.agyAccountKey(rpcEmail);
+  const rpcEnv = makeIsolatedEnv(rpcHome);
+
+  // Pre-populate tokscale IDE session cache (no state.vscdb and no app_storage.json exist!)
+  const ideCacheDir = path.join(rpcHome, '.config', 'tokscale', 'antigravity-cache', 'sessions');
+  fs.mkdirSync(ideCacheDir, { recursive: true });
+  fs.writeFileSync(path.join(ideCacheDir, '56565656-5656-4565-8565-565656565656-rpc.jsonl'), [
+    JSON.stringify({
+      responseId: 'rpc-attr-1',
+      modelId: 'gemini-4-neon',
+      input: 12000,
+      output: 3000,
+      cacheRead: 5000,
+      cacheWrite: 0,
+      timestamp: new Date((nowSec - 120) * 1000).toISOString()
+    })
+  ].join('\n'));
+
+  // Warm agy-accounts v2 cache before RPC runs (like run.cjs does when no IDE state file exists)
+  agy.scanAgyAccounts({ homeDir: rpcHome, stateDir: rpcStateDir, env: rpcEnv, platform: 'linux', timeZone: 'Asia/Shanghai', nowMs: (nowSec - 60) * 1000 });
+
+  const rpcProbeMod = {
+    async probe() {
+      return {
+        accountEmail: rpcEmail,
+        accountPlan: 'Google AI Ultra',
+        windows: [
+          { kind: 'session', name: 'Gemini 5-hour', remainingFraction: 0.75, resetTime: new Date(reset5hSec * 1000).toISOString() }
+        ]
+      };
+    }
+  };
+
+  const rpcRes = await qw.collectAgyQuotaWindows({
+    homeDir: rpcHome,
+    stateDir: rpcStateDir,
+    env: rpcEnv,
+    platform: 'linux',
+    timeZone: 'Asia/Shanghai',
+    nowMs: nowSec * 1000,
+    probeMod: rpcProbeMod
+  });
+
+  const timelineFile = path.join(rpcStateDir, 'agy-auth-timeline.json');
+  const persistedTl = JSON.parse(fs.readFileSync(timelineFile, 'utf8'));
+  assert.equal(persistedTl.sources['rpc:antigravity'].accountKey, rpcKey);
+  assert.equal(persistedTl.sources['rpc:antigravity'].hint, 'rp***op@example.com');
+  assert.equal(persistedTl.events.some((e) => e.kind === 'ide' && e.source === 'rpc' && e.accountKey === rpcKey), true);
+
+  // Window usage attribution immediately picks up the RPC-recorded IDE account!
+  const rpcWin = rpcRes.windows.find((w) => w.accountKey === rpcKey && w.pool === 'gemini' && w.kind === '5h');
+  assert.ok(rpcWin);
+  assert.equal(rpcWin.tokens, 20000);
+  assert.equal(rpcWin.messages, 1);
+
+  // Subsequent steady RPC tick causes ZERO rewrites to agy-auth-timeline.json
+  const pinned = new Date((nowSec - 300) * 1000);
+  fs.utimesSync(timelineFile, pinned, pinned);
+  const tlMtimeBefore = fs.statSync(timelineFile).mtimeMs;
+  await qw.collectAgyQuotaWindows({
+    homeDir: rpcHome,
+    stateDir: rpcStateDir,
+    env: rpcEnv,
+    platform: 'linux',
+    timeZone: 'Asia/Shanghai',
+    nowMs: (nowSec + 120) * 1000,
+    probeMod: rpcProbeMod
+  });
+  assert.equal(fs.statSync(timelineFile).mtimeMs, tlMtimeBefore, 'repeat RPC snapshot with same email must not rewrite agy-auth-timeline.json');
 });
