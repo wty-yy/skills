@@ -3245,6 +3245,40 @@ tbody tr:hover {
   color: var(--accent-text);
 }
 
+.share-quota-rem {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  font-size: 11px;
+  font-weight: 600;
+  line-height: 1;
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+  flex-shrink: 0;
+}
+
+.share-quota-rem::before {
+  content: "";
+  width: 5px;
+  height: 5px;
+  border-radius: 50%;
+  background: currentColor;
+  opacity: 0.85;
+  flex-shrink: 0;
+}
+
+.share-scope-pill .share-quota-rem.quota-tone-ok {
+  color: var(--success-text);
+}
+
+.share-scope-pill .share-quota-rem.quota-tone-warn {
+  color: var(--warning-text);
+}
+
+.share-scope-pill .share-quota-rem.quota-tone-danger {
+  color: var(--danger-text);
+}
+
 .share-scope-pill.active .share-plan-tag.tier-pro {
   background: rgba(59, 130, 246, 0.22);
   border-color: rgba(96, 165, 250, 0.42);

@@ -2891,7 +2891,7 @@ function syncShareSegmentedIndicators(immediate = false) {
   if (items.length) syncIndicators(items);
 }
 
-function renderShareScopePills(groups, accounts) {
+function renderShareScopePills(groups, accounts, nowSec = Math.floor(Date.now() / 1000)) {
   const pillsEl = $('share-scope-pills');
   if (!pillsEl) return;
   const agyAccounts = [];
@@ -2907,9 +2907,19 @@ function renderShareScopePills(groups, accounts) {
     const planHtml = planTag
       ? `<span class="share-plan-tag ${planTierClass(planTag)}">${esc(planTag)}</span>`
       : '';
+    const liveBadge = primaryLiveQuotaBadge(a.id, nowSec);
+    const remHtml = liveBadge
+      ? `<span class="share-quota-rem quota-tone-${liveBadge.tone}">${liveBadge.remPct.toFixed(1)}%</span>`
+      : '';
     const provTag = quotaProviderBadge(accountProvider(a));
-    const titleText = [a.alias, provTag, planTag].filter(Boolean).join(' · ');
-    return `<button type="button" class="share-scope-pill${active ? ' active' : ''}" data-share-scope="${esc(val)}" aria-pressed="${active}" title="${esc(titleText)}"><span class="share-scope-pill-name">${esc(a.alias)}</span>${planHtml}</button>`;
+    const titleParts = [a.alias, provTag, planTag];
+    if (liveBadge) {
+      titleParts.push(state.lang === 'zh'
+        ? `${liveBadge.kind} ${t('Remaining')} ${liveBadge.remPct.toFixed(1)}% / ${t('Used')} ${liveBadge.pct.toFixed(1)}% (${liveBadge.countdownStr}后重置)`
+        : `${liveBadge.kind} ${liveBadge.remPct.toFixed(1)}% ${t('Remaining').toLowerCase()} / ${t('Used')} ${liveBadge.pct.toFixed(1)}% (resets in ${liveBadge.countdownStr})`);
+    }
+    const titleText = titleParts.filter(Boolean).join(' · ');
+    return `<button type="button" class="share-scope-pill${active ? ' active' : ''}" data-share-scope="${esc(val)}" aria-pressed="${active}" title="${esc(titleText)}"><span class="share-scope-pill-name">${esc(a.alias)}</span>${planHtml}${remHtml}</button>`;
   };
 
   const rows = [];
@@ -3374,9 +3384,12 @@ function renderMonthlyShare() {
     if (accountProvider(a) === 'codex') codexAccounts.push(a);
     else agyAccounts.push(a);
   }
+  const nowSec = Math.floor(Date.now() / 1000);
   const formatAccountOpt = (a) => {
     const planTag = accountPlanTag(a);
-    const label = planTag ? `${a.alias} · ${planTag}` : a.alias;
+    const liveBadge = primaryLiveQuotaBadge(a.id, nowSec);
+    const remStr = liveBadge ? `${liveBadge.remPct.toFixed(1)}%` : '';
+    const label = [a.alias, planTag, remStr].filter(Boolean).join(' · ');
     return `<option value="account:${esc(a.id)}">${esc(label)}</option>`;
   };
   let scopeHtml = '';
@@ -3393,7 +3406,7 @@ function renderMonthlyShare() {
   $('share-scope').innerHTML = scopeHtml;
   $('share-scope').value = state.shareScope;
   syncCustomSelect($('share-scope'));
-  renderShareScopePills(groups, accounts);
+  renderShareScopePills(groups, accounts, nowSec);
 
   const allClients = Object.keys(state.data?.periods?.allTime?.clients || {}).sort();
   const clientOpts = [
@@ -4474,9 +4487,7 @@ function renderQuotaBandsSvg(bands, selectedKey, bandTop, bottom, plotLeft = 50,
   const placedLabels = [];
   for (const { b, isSel } of labelCandidates) {
     const options = b.remPct !== null
-      ? (state.lang === 'zh'
-        ? [`${b.rangeLabel} · 剩 ${Math.round(b.remPct)}%`, `${b.rangeLabel} · ${Math.round(b.remPct)}%`, b.rangeLabel]
-        : [`${b.rangeLabel} · ${Math.round(b.remPct)}% left`, `${b.rangeLabel} · ${Math.round(b.remPct)}%`, b.rangeLabel])
+      ? [`${b.rangeLabel} · ${Math.round(b.remPct)}%`, b.rangeLabel]
       : [b.rangeLabel];
     const cx = b.xStart + b.xWidth / 2;
     for (const text of options) {
@@ -4508,7 +4519,7 @@ function buildCycleDetailHtml(band, kind, metric, seriesLabelFn, seriesColorFn) 
   const dataAttr = kind === 'share' ? 'data-share-cycle' : 'data-usage-cycle';
   const resetPart = `(${t('Reset at')} ${band.resetLabel})`;
   const remLabel = band.remPct !== null
-    ? (state.lang === 'zh' ? `${t('Official')} ${t('Remaining')} ${Math.round(band.remPct)}%` : `${t('Official')} ${Math.round(band.remPct)}% left`)
+    ? `${t('Official')} ${Math.round(band.remPct)}%`
     : '';
   const remTitle = band.remPct !== null
     ? (state.lang === 'zh'
@@ -4592,9 +4603,7 @@ function liveAccountQuotaBadges(accountId, nowSec = Math.floor(Date.now() / 1000
     const resetStr = remainingSec < 86400
       ? formatQuotaClock(win.r)
       : `${formatQuotaShortDate(win.r)} ${formatQuotaClock(win.r)}`;
-    const valPart = state.lang === 'zh'
-      ? `${kind} 剩 ${remPct.toFixed(1)}%`
-      : `${kind} ${remPct.toFixed(1)}% left`;
+    const valPart = `${kind} ${remPct.toFixed(1)}%`;
     const resetPart = state.lang === 'zh'
       ? `· ${countdownStr}后重置 (${resetStr})`
       : `· resets in ${countdownStr} (${resetStr})`;
@@ -4623,6 +4632,11 @@ function liveAccountQuotaBadges(accountId, nowSec = Math.floor(Date.now() / 1000
     });
   }
   return badges;
+}
+
+function primaryLiveQuotaBadge(accountId, nowSec = Math.floor(Date.now() / 1000)) {
+  const badges = liveAccountQuotaBadges(accountId, nowSec);
+  return badges.find((b) => b.kind === '7d') || badges[0] || null;
 }
 
 function renderLiveQuotaPillsHtml(badges) {
@@ -4946,11 +4960,9 @@ function renderQuotaCyclesStrip({ containerEl, kind, series, bands, selectedKey,
     const statusText = b.observed && b.remPct !== null
       ? (state.lang === 'zh'
         ? `${t('Official')} ${t('Remaining')} ${b.remPct.toFixed(1)}% (${t('Used')} ${b.peakPct.toFixed(1)}%)`
-        : `${t('Official')} ${b.remPct.toFixed(1)}% left (${b.peakPct.toFixed(1)}% used)`)
+        : `${t('Official')} ${b.remPct.toFixed(1)}% ${t('Remaining').toLowerCase()} (${b.peakPct.toFixed(1)}% used)`)
       : t('Projected');
-    const remBadgeText = b.remPct !== null
-      ? (state.lang === 'zh' ? `剩 ${Math.round(b.remPct)}%` : `${Math.round(b.remPct)}% left`)
-      : '';
+    const remBadgeText = b.remPct !== null ? `${Math.round(b.remPct)}%` : '';
     const tip = `${t('Reset at')}: ${b.resetFullLabel} · ${statusText} · ${compact(b.tokens)} Tokens (${money(b.cost)})`;
     return `<button type="button" class="quota-cycle-chip${b.isCurrent ? ' is-current' : ''}${isSel ? ' is-selected' : ''}${b.observed ? ' is-observed' : ' is-projected'}" ${dataAttr}="${esc(b.cycleKey)}" aria-pressed="${isSel}" title="${esc(tip)}">`
       + (b.isCurrent ? '<i class="quota-cycle-dot" aria-hidden="true"></i>' : '')
@@ -5053,9 +5065,7 @@ function findBandForDate(bands, dateStr) {
 function tooltipCycleRowHtml(bands, dateStr) {
   const b = findBandForDate(bands, dateStr);
   if (!b) return '';
-  const pctPart = b.remPct !== null
-    ? (state.lang === 'zh' ? ` (${t('Remaining')} ${Math.round(b.remPct)}%)` : ` (${Math.round(b.remPct)}% left)`)
-    : '';
+  const pctPart = b.remPct !== null ? ` (${Math.round(b.remPct)}%)` : '';
   return `<div class="chart-tooltip-cycle"><span>${esc(t('Reset cycle'))} ${esc(b.rangeLabel)}${esc(pctPart)}</span></div>`;
 }
 
