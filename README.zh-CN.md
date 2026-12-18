@@ -41,6 +41,7 @@
 ### Writing
 
 - [no-ai-slop](Writing/no-ai-slop/)：润色中英文稿件，去除 AI 腔并保留个人语气。
+- [ppt-design](Writing/ppt-design/)：从粗思路或框架直接构思并绘制高品味 16:9 中文项目申报与立项答辩 PPT（零依赖 HTML+SVG 矢量稿或可编辑 `.pptx`）。
 - [write-paper](Writing/write-paper/)：在保持科学原意与证据边界的前提下撰写、润色、翻译和去除学术论文中的 AI 腔。
 - [writing-a-project-proposal](Writing/writing-a-project-proposal/)：撰写中文项目申报材料。
 - [wty-markdown-standards](Writing/wty-markdown-standards/)：规范简洁的 Markdown 文档、双语 README 和更新日志。
