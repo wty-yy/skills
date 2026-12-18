@@ -796,10 +796,14 @@ h1 {
   color: var(--tier-default-text);
 }
 
-.quota-more-plan-tag {
+.quota-more-plan-tag,
+.profile-quota-plan-tag,
+.quota-cycles-plan-tag,
+.chart-legend-plan {
   height: 15px;
   padding: 0 4px;
   font-size: 9.5px;
+  flex-shrink: 0;
 }
 
 .chart-tooltip-plan {
@@ -2017,7 +2021,7 @@ h1 {
 
 .quota-overlay-label select,
 .quota-overlay-label .ui-select-trigger {
-  max-width: 164px;
+  max-width: 184px;
 }
 
 .cycles-toggle {
@@ -2163,6 +2167,23 @@ h1 {
   font-weight: 600;
 }
 
+.quota-band-hit {
+  fill: transparent;
+  pointer-events: all;
+  cursor: pointer;
+  transition: fill var(--transition-fast);
+}
+
+.quota-band-hit:hover {
+  fill: var(--accent-soft);
+}
+
+@media (hover: hover) {
+  #share-daily-chart.has-bands {
+    cursor: pointer;
+  }
+}
+
 /* Interactive 7-day cycle summary strip */
 .quota-cycles-wrap {
   margin: 8px 16px 0;
@@ -2195,7 +2216,7 @@ h1 {
 .quota-cycles-title {
   display: inline-flex;
   align-items: center;
-  gap: 8px;
+  gap: 6px;
   min-width: 0;
   max-width: 100%;
 }
@@ -2706,10 +2727,11 @@ h1 {
   transition: background-color var(--transition-fast), border-color var(--transition-fast), color var(--transition-fast), opacity var(--transition-fast), transform var(--transition-fast);
 }
 
-.legend-item span {
+.legend-item .legend-item-name {
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
+  min-width: 0;
 }
 
 .legend-item:hover {
@@ -2739,9 +2761,13 @@ h1 {
   opacity: 0.82;
 }
 
-.legend-item.is-hidden span {
+.legend-item.is-hidden .legend-item-name {
   text-decoration: line-through;
   text-decoration-thickness: 1px;
+}
+
+.legend-item.is-hidden .chart-legend-plan {
+  opacity: 0.65;
 }
 
 .legend-item.is-hidden .color-dot {
@@ -3354,6 +3380,56 @@ tbody tr:hover {
   font-weight: 600;
 }
 
+.share-unattr-links {
+  display: inline-flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 4px;
+  vertical-align: middle;
+  margin: 0 2px;
+}
+
+.share-unattr-link {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  height: 20px;
+  padding: 0 7px;
+  border-radius: 999px;
+  border: 1px solid var(--border-default);
+  background: var(--bg-panel);
+  color: var(--text-primary);
+  font-size: 11px;
+  font-weight: 500;
+  line-height: 1;
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+  cursor: pointer;
+  transition: border-color var(--transition-fast), background-color var(--transition-fast), color var(--transition-fast), transform var(--transition-fast);
+}
+
+.share-unattr-link-name {
+  font-weight: 600;
+}
+
+.share-unattr-link-val {
+  color: var(--text-secondary);
+}
+
+.share-unattr-link:hover {
+  border-color: var(--accent-border);
+  background: var(--accent-soft);
+  color: var(--accent-text);
+}
+
+.share-unattr-link:hover .share-unattr-link-val {
+  color: var(--accent-text);
+}
+
+.share-unattr-link:active {
+  transform: scale(0.97);
+}
+
 .share-member-picker {
   display: flex;
   align-items: center;
@@ -3532,6 +3608,65 @@ tbody tr:hover {
   color: var(--text-muted);
   font-variant-numeric: tabular-nums;
   white-space: nowrap;
+}
+
+.share-submeta.is-cycle-active {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+
+.share-donut-cycle-pill {
+  display: inline-flex;
+  align-items: center;
+  height: 20px;
+  padding: 0 7px;
+  border-radius: var(--radius-control);
+  border: 1px solid var(--accent-border);
+  background: var(--accent-soft);
+  color: var(--accent-text);
+  font-size: 11px;
+  font-weight: 600;
+  line-height: 1;
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+
+.share-donut-cycle-reset {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  height: 20px;
+  padding: 0 7px;
+  border-radius: var(--radius-control);
+  border: 1px solid var(--border-default);
+  background: var(--bg-elevated);
+  color: var(--text-secondary);
+  font-size: 11px;
+  font-weight: 500;
+  line-height: 1;
+  white-space: nowrap;
+  cursor: pointer;
+  transition: background-color var(--transition-fast), border-color var(--transition-fast), color var(--transition-fast), transform var(--transition-fast);
+}
+
+.share-donut-cycle-reset:hover {
+  background: var(--bg-hover-strong);
+  border-color: var(--border-strong);
+  color: var(--text-primary);
+}
+
+.share-donut-cycle-reset:active {
+  transform: scale(0.97);
+}
+
+.share-donut-empty {
+  width: 100%;
+  padding: 8px 0;
+  text-align: center;
+  font-size: 12px;
+  color: var(--text-muted);
 }
 
 .share-trend-controls {
@@ -4206,6 +4341,15 @@ footer > div {
   }
 }
 
+@media (max-width: 640px) {
+  .quota-live-pill-acct {
+    flex-shrink: 1;
+    min-width: 0;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+}
+
 @media (max-width: 600px) {
   .top-nav {
     max-width: calc(100% - 24px);
@@ -4759,6 +4903,9 @@ html.theme-transitioning .quota-cycle-chip,
 html.theme-transitioning .quota-cycle-detail,
 html.theme-transitioning .quota-cycle-detail-unattr,
 html.theme-transitioning .share-unattributed-note,
+html.theme-transitioning .share-unattr-link,
+html.theme-transitioning .share-donut-cycle-pill,
+html.theme-transitioning .share-donut-cycle-reset,
 html.theme-transitioning .nav-indicator,
 html.theme-transitioning .seg-indicator {
   transition: background-color 180ms ease-out, border-color 180ms ease-out, color 180ms ease-out !important;

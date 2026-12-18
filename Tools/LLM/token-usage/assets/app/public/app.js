@@ -200,7 +200,10 @@ const ZH = {
   "Outdated": "待更新",
   "Legacy": "旧版",
   "Client version": "客户端版本",
-  "Up to date": "最新"
+  "Up to date": "最新",
+  "All month": "全月",
+  "No usage in this cycle": "该周期暂无用量",
+  "Reset to full month": "恢复整月占比"
 };
 const t = (value) => state.lang === 'zh' ? ZH[value] || value : value;
 
@@ -286,7 +289,8 @@ let shareChartRectCache = null;
 let lastShareChartRenderWidth = 0;
 let lastShareHoveredIndex = -1;
 let shareChartMoveRaf = 0;
-let pendingShareChartMoveX = null;
+let pendingShareChartMove = null;
+let lastSharePointerType = '';
 let shareTipShowRaf = 0;
 let lastShareTipX = 0;
 let resizeRaf = 0;
@@ -540,6 +544,11 @@ const rawQueryUser = (query.get('user') || '').trim();
 const hasQueryUser = Boolean(rawQueryUser);
 const rawQueryDevice = (query.get('device') || '').trim();
 const hasQueryDevice = Boolean(rawQueryDevice);
+const rawQueryPeriod = (query.get('period') || '').trim();
+const hasQueryPeriod = VALID_PERIODS.includes(rawQueryPeriod);
+const rawQueryGroup = (query.get('group') || '').trim();
+const hasQueryChartGroup = VALID_CHART_GROUPS.includes(rawQueryGroup);
+const hasQueryOverviewGroup = VALID_OVERVIEW_CHART_GROUPS.includes(rawQueryGroup);
 const rawQueryShareScope = (query.get('shareScope') || '').trim();
 const hasQueryShareScope = Boolean(rawQueryShareScope);
 const rawQueryMonth = (query.get('month') || '').trim();
@@ -576,15 +585,21 @@ const initialDevice = hasQueryDevice
   : ((prefs?.user && initialUser !== prefs.user) || initialTab === 'share')
     ? 'all'
     : (typeof prefs?.device === 'string' && prefs.device ? prefs.device : 'all');
-const initialPeriod = VALID_PERIODS.includes(prefs?.period) ? prefs.period : '30d';
+const initialPeriod = hasQueryPeriod
+  ? rawQueryPeriod
+  : (VALID_PERIODS.includes(prefs?.period) ? prefs.period : '30d');
 const initialHeatView = VALID_HEAT_VIEWS.includes(prefs?.heatView) ? prefs.heatView : '2d';
 const initialYear = (prefs?.year === 'recent' || (typeof prefs?.year === 'string' && /^\d{4}$/.test(prefs.year))) ? prefs.year : 'recent';
 const initialColor = Object.hasOwn(PALETTES, prefs?.color) ? prefs.color : 'Blue';
 const initialMetric = VALID_METRICS.includes(prefs?.metric) ? prefs.metric : 'tokens';
 const initialAverage = typeof prefs?.average === 'boolean' ? prefs.average : false;
 const initialNewest = typeof prefs?.newest === 'boolean' ? prefs.newest : false;
-const initialChartGroup = VALID_CHART_GROUPS.includes(prefs?.chartGroup) ? prefs.chartGroup : 'model';
-const initialOverviewChartGroup = VALID_OVERVIEW_CHART_GROUPS.includes(prefs?.overviewChartGroup) ? prefs.overviewChartGroup : 'user';
+const initialChartGroup = (initialUser !== 'all' && hasQueryChartGroup)
+  ? rawQueryGroup
+  : (VALID_CHART_GROUPS.includes(prefs?.chartGroup) ? prefs.chartGroup : 'model');
+const initialOverviewChartGroup = (initialUser === 'all' && hasQueryOverviewGroup)
+  ? rawQueryGroup
+  : (VALID_OVERVIEW_CHART_GROUPS.includes(prefs?.overviewChartGroup) ? prefs.overviewChartGroup : 'user');
 const initialProvider = typeof prefs?.provider === 'string' && prefs.provider ? prefs.provider : 'all';
 const initialShowAllLegend = typeof prefs?.showAllLegend === 'boolean' ? prefs.showAllLegend : false;
 const initialModelSort = VALID_MODEL_SORTS.includes(prefs?.modelSort) ? prefs.modelSort : 'tokens';
@@ -667,7 +682,7 @@ const state = {
   shareChartVisibleOrder: [],
   shareChartVisibleSet: new Set(),
   shareChartOrder: [],
-  shareChartPlot: { left: 50, width: 1 },
+  shareChartPlot: { left: 50, width: 1, top: 16, bandTop: 6 },
   shareChartVbWidth: 700
 };
 lastTab = state.tab;
@@ -736,7 +751,94 @@ function savePrefs() {
   } catch {}
 }
 
-function syncUrl() {
+const HISTORY_STATE_VERSION = 1;
+let isHandlingPopState = false;
+
+function buildHistoryState() {
+  return {
+    v: HISTORY_STATE_VERSION,
+    user: state.user,
+    device: state.device,
+    tab: state.tab,
+    period: state.period,
+    chartGroup: state.chartGroup,
+    overviewChartGroup: state.overviewChartGroup,
+    provider: state.provider,
+    shareScope: state.shareScope,
+    shareMonth: state.shareMonth,
+    shareClient: state.shareClient,
+    shareSelectedUsers: [...state.shareSelectedUsers].sort(),
+    shareUsersSaved: Boolean(state.shareUsersSaved)
+  };
+}
+
+function sameHistoryState(a, b) {
+  if (!a || !b || typeof a !== 'object' || typeof b !== 'object') return false;
+  if (a.v !== HISTORY_STATE_VERSION || b.v !== HISTORY_STATE_VERSION) return false;
+  if (
+    a.user !== b.user
+    || a.device !== b.device
+    || a.tab !== b.tab
+    || a.period !== b.period
+    || a.chartGroup !== b.chartGroup
+    || a.overviewChartGroup !== b.overviewChartGroup
+    || a.provider !== b.provider
+    || a.shareScope !== b.shareScope
+    || a.shareMonth !== b.shareMonth
+    || a.shareClient !== b.shareClient
+    || Boolean(a.shareUsersSaved) !== Boolean(b.shareUsersSaved)
+  ) {
+    return false;
+  }
+  const au = Array.isArray(a.shareSelectedUsers) ? a.shareSelectedUsers : [];
+  const bu = Array.isArray(b.shareSelectedUsers) ? b.shareSelectedUsers : [];
+  if (au.length !== bu.length) return false;
+  for (let i = 0; i < au.length; i++) {
+    if (au[i] !== bu[i]) return false;
+  }
+  return true;
+}
+
+function restoreStateFromUrlParams(searchStr) {
+  const params = new URLSearchParams(searchStr || '');
+  const qUser = (params.get('user') || '').trim();
+  const qTab = (params.get('tab') || '').trim();
+  const qDevice = (params.get('device') || '').trim();
+  const qPeriod = (params.get('period') || '').trim();
+  const qGroup = (params.get('group') || '').trim();
+  const qScope = (params.get('shareScope') || '').trim();
+  const qMonth = (params.get('month') || '').trim();
+  const qClients = (params.get('clients') || '').trim();
+  const qUsers = (params.get('users') || '').split(',').map((s) => s.trim()).filter(Boolean);
+
+  const user = qUser || 'all';
+  let tab = VALID_TABS.includes(qTab) ? qTab : 'usage';
+  if (user !== 'all' && tab === 'share') tab = 'usage';
+  const device = tab === 'share' ? 'all' : (qDevice || 'all');
+  const period = VALID_PERIODS.includes(qPeriod) ? qPeriod : '30d';
+  const chartGroup = (user !== 'all' && VALID_CHART_GROUPS.includes(qGroup)) ? qGroup : 'model';
+  const overviewChartGroup = (user === 'all' && VALID_OVERVIEW_CHART_GROUPS.includes(qGroup)) ? qGroup : 'user';
+  const shareScope = qScope || (qUsers.length > 0 ? 'custom' : '');
+  const shareMonth = /^\d{4}-\d{2}$/.test(qMonth) ? qMonth : '';
+  const shareClient = qClients || 'all';
+  return {
+    user,
+    device,
+    tab,
+    period,
+    chartGroup,
+    overviewChartGroup,
+    provider: 'all',
+    shareScope,
+    shareMonth,
+    shareClient,
+    shareSelectedUsers: qUsers,
+    shareUsersSaved: qUsers.length > 0
+  };
+}
+
+function syncUrl({ push = false } = {}) {
+  if (isHandlingPopState) push = false;
   const url = new URL(location.href);
   const isShareMode = state.tab === 'share' && state.user === 'all';
   if (state.user === 'all') url.searchParams.delete('user');
@@ -749,14 +851,16 @@ function syncUrl() {
   else url.searchParams.set('tab', state.tab);
 
   if (isShareMode) {
+    url.searchParams.delete('period');
+    url.searchParams.delete('group');
+
     if (state.shareScope) url.searchParams.set('shareScope', state.shareScope);
     else url.searchParams.delete('shareScope');
 
     if (state.shareMonth) url.searchParams.set('month', state.shareMonth);
     else url.searchParams.delete('month');
 
-    const isAcctMode = latestMonthlyShare?.mode === 'accounts'
-      || state.shareScope.startsWith('account:')
+    const isAcctMode = state.shareScope.startsWith('account:')
       || (state.shareScope.startsWith('group:') && (state.data?.groups || []).find((g) => g.id === state.shareScope.slice(6))?.mode === 'accounts');
     if (!isAcctMode && state.shareClient && state.shareClient !== 'all') {
       url.searchParams.set('clients', state.shareClient);
@@ -774,6 +878,17 @@ function syncUrl() {
     url.searchParams.delete('month');
     url.searchParams.delete('clients');
     url.searchParams.delete('users');
+
+    if (state.period && state.period !== '30d') url.searchParams.set('period', state.period);
+    else url.searchParams.delete('period');
+
+    const activeGroup = state.user === 'all' ? state.overviewChartGroup : state.chartGroup;
+    const defaultGroup = state.user === 'all' ? 'user' : 'model';
+    if (state.tab === 'usage' && activeGroup && activeGroup !== defaultGroup) {
+      url.searchParams.set('group', activeGroup);
+    } else {
+      url.searchParams.delete('group');
+    }
   }
 
   url.searchParams.delete('qprov');
@@ -784,7 +899,12 @@ function syncUrl() {
   const nextSearch = url.search.replace(/%3A/gi, ':').replace(/%2C/gi, ',');
   const nextHref = url.pathname + nextSearch + url.hash;
   const curHref = location.pathname + location.search + location.hash;
-  if (nextHref !== curHref) history.replaceState(null, '', nextHref);
+  const nextState = buildHistoryState();
+  const curState = history.state;
+  const hasValidState = Boolean(curState && curState.v === HISTORY_STATE_VERSION);
+  if (hasValidState && nextHref === curHref && sameHistoryState(curState, nextState)) return;
+  if (push) history.pushState(nextState, '', nextHref);
+  else history.replaceState(nextState, '', nextHref);
 }
 
 function syncFormInputsFromState() {
@@ -2299,7 +2419,11 @@ function renderChart({ animate = true } = {}) {
   $('chart-legend').innerHTML = shown.map((label) => {
     const hidden = state.hiddenSeries.has(label);
     const titleAttr = anyAccountMode ? ` title="${esc(accountTooltipTitle(label))}"` : '';
-    return `<button type="button" class="legend-item${hidden ? ' is-hidden' : ''}" data-series="${esc(label)}" aria-pressed="${!hidden}"${titleAttr}><i class="color-dot" style="background:${chartColor(label)}"></i><span>${esc(chartLabel(label))}</span></button>`;
+    const planTag = anyAccountMode ? accountPlanTag(label) : '';
+    const planHtml = planTag
+      ? `<span class="share-plan-tag chart-legend-plan ${planTierClass(planTag)}">${esc(planTag)}</span>`
+      : '';
+    return `<button type="button" class="legend-item${hidden ? ' is-hidden' : ''}" data-series="${esc(label)}" aria-pressed="${!hidden}"${titleAttr}><i class="color-dot" style="background:${chartColor(label)}"></i><span class="legend-item-name">${esc(chartLabel(label))}</span>${planHtml}</button>`;
   }).join('')
     + (order.length > legendLimit ? `<button type="button" class="legend-more" id="legend-more">${state.showAllLegend ? t('Show less') : '+ ' + (order.length - legendLimit) + ' ' + t('more')}</button>` : '')
     + (order.length > 0 && hasVisible ? `<button type="button" class="legend-action" id="legend-hide-all">${esc(t('Deselect all'))}</button>` : '')
@@ -2648,7 +2772,8 @@ function computeMonthlyShareReport(scope, month, clientFilter) {
         accountIds = group.accounts || [];
         const provSet = new Set(accountIds.map((id) => accountProvider(id)));
         accountProviderVal = provSet.size === 1 ? [...provSet][0] : 'mixed';
-        planTag = accountIds.length === 1 ? accountPlanTag(accountIds[0]) : '';
+        const nonEmptyPlans = new Set(accountIds.map((id) => accountPlanTag(id)).filter(Boolean));
+        planTag = nonEmptyPlans.size === 1 ? [...nonEmptyPlans][0] : '';
         badge = accountProviderVal === 'codex'
           ? t('Shared Codex')
           : accountProviderVal === 'antigravity'
@@ -3077,12 +3202,56 @@ function renderShareKpisAndBar(report) {
   $('share-bar-legend').innerHTML = ranked.map((m) => `<span><i class="color-dot" style="background:${m.color}"></i>${esc(m.name)} <strong>${(metricShare(m) * 100).toFixed(1)}%</strong></span>`).join('');
 }
 
+function computeShareCycleSlice(report, band) {
+  if (!report || !band) return null;
+  const tz = timezone();
+  const byMember = new Map();
+  for (const m of report.members || []) {
+    byMember.set(m.id, { ...m, tokens: 0, costUsd: 0 });
+  }
+  let totalTokens = 0;
+  let totalCostUsd = 0;
+  let firstDate = '';
+  let lastDate = '';
+  let dayCount = 0;
+  for (const dRow of report.dailyRows || []) {
+    if (!dRow?.date) continue;
+    const ds = dayStartSecInTz(dRow.date, tz);
+    const de = dayStartSecInTz(shift(dRow.date, 1), tz);
+    const mid = (ds + de) / 2;
+    if (mid < band.startSec || mid >= band.resetSec) continue;
+    dayCount++;
+    if (!firstDate || dRow.date < firstDate) firstDate = dRow.date;
+    if (!lastDate || dRow.date > lastDate) lastDate = dRow.date;
+    for (const [uid, entry] of byMember.entries()) {
+      const tok = dRow.tokens?.[uid] || 0;
+      const cost = dRow.cost?.[uid] || 0;
+      if (tok > 0 || cost > 0) {
+        entry.tokens += tok;
+        entry.costUsd += cost;
+        totalTokens += tok;
+        totalCostUsd += cost;
+      }
+    }
+  }
+  const members = [...byMember.values()].filter((m) => m.tokens > 0 || m.costUsd > 0);
+  return { totalTokens, totalCostUsd, members, dayCount, firstDate, lastDate };
+}
+
 function renderShareDonut(report, { animate = true } = {}) {
   const isCost = state.shareMetric === 'cost';
-  const total = isCost ? report.totalCostUsd : report.totalTokens;
-  const ranked = report.members
-    .filter((m) => m.tokens > 0)
+  const selBand = state.shareSelectedCycleKey
+    ? (state.shareActiveBands || []).find((b) => b.cycleKey === state.shareSelectedCycleKey) || null
+    : null;
+  const slice = selBand ? computeShareCycleSlice(report, selBand) : null;
+  const sourceTotal = slice
+    ? (isCost ? slice.totalCostUsd : slice.totalTokens)
+    : (isCost ? report.totalCostUsd : report.totalTokens);
+  const sourceMembers = slice ? slice.members : report.members;
+  const ranked = sourceMembers
+    .filter((m) => m.tokens > 0 || (isCost && m.costUsd > 0))
     .sort((a, b) => (isCost ? (b.costUsd - a.costUsd) : (b.tokens - a.tokens)) || (b.tokens - a.tokens) || a.name.localeCompare(b.name));
+  const total = sourceTotal;
   let start = 0;
   const donut = $('share-donut');
   if (donut) {
@@ -3099,7 +3268,7 @@ function renderShareDonut(report, { animate = true } = {}) {
     } else {
       donut.style.background = state.theme === 'light' ? '#e5e9f0' : '#1b2029';
     }
-    const donutKey = `${state.shareScope}|${report.month}|${state.shareClient}|${state.shareMetric}|${total}`;
+    const donutKey = `${state.shareScope}|${report.month}|${state.shareClient}|${state.shareMetric}|${selBand ? selBand.cycleKey : 'month'}|${total}`;
     if (animate && donutKey !== lastShareDonutKey && !reducedMotion() && total > 0) {
       if (donut.classList.contains('is-animating')) {
         donut.classList.remove('is-animating');
@@ -3117,12 +3286,35 @@ function renderShareDonut(report, { animate = true } = {}) {
   $('share-donut-total').textContent = isCost ? money(total) : compact(total);
   $('share-donut-total').title = isCost ? money(total) : exact(total);
   $('share-donut-unit').textContent = isCost ? 'USD' : 'TOKENS';
-  $('share-donut-meta').textContent = t(isCost ? 'Share (cost)' : 'Share (tokens)');
-  $('share-donut-legend').innerHTML = ranked.map((m) => {
-    const val = isCost ? m.costUsd : m.tokens;
-    const pct = total > 0 ? (val / total * 100).toFixed(1) : '0.0';
-    return `<div title="${esc(m.name)}: ${isCost ? money(val) : exact(val) + ' tokens'} (${pct}%)"><dt><i class="color-dot" style="background:${m.color}"></i><span>${esc(m.name)}</span></dt><dd>${isCost ? money(val) : compact(val)}<small>${pct}%</small></dd></div>`;
-  }).join('');
+  const metaEl = $('share-donut-meta');
+  if (metaEl) {
+    if (selBand && slice) {
+      const fmtMd = (d) => d ? d.slice(5).replace('-', '/') : '';
+      const clampedRange = slice.firstDate && slice.lastDate
+        ? (slice.firstDate === slice.lastDate ? fmtMd(slice.firstDate) : `${fmtMd(slice.firstDate)}–${fmtMd(slice.lastDate)}`)
+        : '';
+      const cycleTip = state.lang === 'zh'
+        ? `重置周期 ${selBand.rangeLabel}（${clampedRange ? `月内 ${clampedRange} · ${slice.dayCount}天` : '月内 0 天'} · ${t('Reset at')} ${selBand.resetLabel}）`
+        : `Reset cycle ${selBand.rangeLabel} (${clampedRange ? `in month ${clampedRange} · ${slice.dayCount}d` : '0 days in month'} · ${t('Reset at')} ${selBand.resetLabel})`;
+      metaEl.classList.add('is-cycle-active');
+      metaEl.removeAttribute('title');
+      metaEl.innerHTML = `<span class="share-donut-cycle-pill" title="${esc(cycleTip)}">${esc(selBand.rangeLabel)}</span>`
+        + `<button type="button" class="share-donut-cycle-reset" data-share-cycle="" title="${esc(t('Reset to full month'))}">${esc(t('All month'))} <span aria-hidden="true">×</span></button>`;
+    } else {
+      metaEl.classList.remove('is-cycle-active');
+      metaEl.textContent = t(isCost ? 'Share (cost)' : 'Share (tokens)');
+      metaEl.removeAttribute('title');
+    }
+  }
+  if (selBand && (total <= 0 || ranked.length === 0)) {
+    $('share-donut-legend').innerHTML = `<div class="share-donut-empty">${esc(t('No usage in this cycle'))}</div>`;
+  } else {
+    $('share-donut-legend').innerHTML = ranked.map((m) => {
+      const val = isCost ? m.costUsd : m.tokens;
+      const pct = total > 0 ? (val / total * 100).toFixed(1) : '0.0';
+      return `<div title="${esc(m.name)}: ${isCost ? money(val) : exact(val) + ' tokens'} (${pct}%)"><dt><i class="color-dot" style="background:${m.color}"></i><span>${esc(m.name)}</span></dt><dd>${isCost ? money(val) : compact(val)}<small>${pct}%</small></dd></div>`;
+    }).join('');
+  }
 }
 
 function measureShareChartRect() {
@@ -3135,20 +3327,42 @@ function measureShareChartRect() {
   const vbW = state.shareChartVbWidth || Math.max(220, svgRect.width);
   const scale = Math.min(svgRect.width / vbW, svgRect.height / 240);
   const offsetX = (svgRect.width - vbW * scale) / 2;
+  const offsetY = (svgRect.height - 240 * scale) / 2;
   shareChartRectCache = {
     left: svgRect.left,
+    top: svgRect.top,
     width: svgRect.width,
     height: svgRect.height,
     containerWidth: cRect.width,
     scale,
-    offsetX
+    offsetX,
+    offsetY
   };
   return shareChartRectCache;
 }
 
+function shareChartLocalCoords(clientX, clientY) {
+  const rect = shareChartRectCache || measureShareChartRect();
+  if (!rect) return null;
+  const scale = rect.scale || 1;
+  return {
+    x: (clientX - rect.left - rect.offsetX) / scale,
+    y: (clientY - rect.top - rect.offsetY) / scale
+  };
+}
+
+function findShareBandAtLocalX(localX) {
+  const bands = state.shareActiveBands;
+  if (!bands || bands.length === 0) return null;
+  for (const b of bands) {
+    if (localX >= b.xStart && localX <= b.xStart + b.xWidth) return b;
+  }
+  return null;
+}
+
 function hideShareChartTooltip() {
   if (shareChartMoveRaf) { cancelAnimationFrame(shareChartMoveRaf); shareChartMoveRaf = 0; }
-  pendingShareChartMoveX = null;
+  pendingShareChartMove = null;
   if (shareTipShowRaf) { cancelAnimationFrame(shareTipShowRaf); shareTipShowRaf = 0; }
   lastShareHoveredIndex = -1;
   const tooltip = $('share-chart-tooltip');
@@ -3177,11 +3391,13 @@ function renderShareChart({ animate = true } = {}) {
     const scale = Math.min(svgRect.width / width, svgRect.height / height);
     shareChartRectCache = {
       left: svgRect.left,
+      top: svgRect.top,
       width: svgRect.width,
       height: svgRect.height,
       containerWidth: cRect.width,
       scale,
-      offsetX: (svgRect.width - width * scale) / 2
+      offsetX: (svgRect.width - width * scale) / 2,
+      offsetY: (svgRect.height - height * scale) / 2
     };
   } else {
     shareChartRectCache = null;
@@ -3213,7 +3429,7 @@ function renderShareChart({ animate = true } = {}) {
     return { date: dRow.date, values, total };
   });
   state.shareChartRows = rows;
-  state.shareChartPlot = { left, width: Math.max(1, right - left) };
+  state.shareChartPlot = { left, width: Math.max(1, right - left), top: 16, bandTop: 6 };
 
   const matchedShareSeries = resolveShareQuotaSeries();
   const toggleWrap = $('share-show-cycles-wrap');
@@ -3241,12 +3457,33 @@ function renderShareChart({ animate = true } = {}) {
   const hasBands = shareBands.length > 0;
   const bandTop = 6;
   const top = hasBands ? 26 : 16;
+  state.shareChartPlot.top = top;
+  state.shareChartPlot.bandTop = bandTop;
 
-  let visibleMonthTotal = 0;
+  let visibleMonthTokens = 0;
+  let visibleMonthCost = 0;
   for (const id of visibleOrder) {
     const m = memberById.get(id);
-    if (m) visibleMonthTotal += isCost ? m.costUsd : m.tokens;
+    if (m) {
+      visibleMonthTokens += m.tokens || 0;
+      visibleMonthCost += m.costUsd || 0;
+    }
   }
+  const visibleMonthTotal = isCost ? visibleMonthCost : visibleMonthTokens;
+  const todayStr = today();
+  const isCurrentMonth = report.month === todayStr.slice(0, 7);
+  let visibleTodayTokens = 0;
+  let visibleTodayCost = 0;
+  if (isCurrentMonth && visibleOrder.length > 0) {
+    const todayRow = report.dailyRows.find((r) => r.date === todayStr);
+    if (todayRow) {
+      for (const id of visibleOrder) {
+        visibleTodayTokens += todayRow.tokens?.[id] || 0;
+        visibleTodayCost += todayRow.cost?.[id] || 0;
+      }
+    }
+  }
+  const visibleTodayVal = isCost ? visibleTodayCost : visibleTodayTokens;
 
   let peakVal = 0;
   if (visibleOrder.length > 0) {
@@ -3271,7 +3508,12 @@ function renderShareChart({ animate = true } = {}) {
   });
 
   let svg = `<title>${esc(t('Daily trend'))}</title><defs>${defs}</defs>`;
-  if (hasBands) svg += renderQuotaBandsSvg(shareBands, state.shareSelectedCycleKey, bandTop, bottom, state.shareChartPlot.left, state.shareChartPlot.width);
+  if (hasBands) {
+    svg += renderQuotaBandsSvg(shareBands, state.shareSelectedCycleKey, bandTop, bottom, state.shareChartPlot.left, state.shareChartPlot.width, {
+      interactiveKind: 'share',
+      headerBottom: top
+    });
+  }
   for (let i = 0; i < 5; i++) {
     const y = top + (bottom - top) * i / 4;
     const value = maximum * (1 - i / 4);
@@ -3301,6 +3543,7 @@ function renderShareChart({ animate = true } = {}) {
   svg += `<g clip-path="url(#share-chart-clip)">${areas}${lines}</g>`;
   svg += `<line id="share-chart-cursor" class="chart-cursor" y1="${hasBands ? bandTop : top}" y2="${bottom}" style="display:none"/>`;
   svgEl.innerHTML = svg;
+  svgEl.classList.toggle('has-bands', hasBands);
   svgEl.setAttribute('tabindex', '0');
   svgEl.removeAttribute('data-index');
   renderQuotaCyclesStrip({
@@ -3321,9 +3564,35 @@ function renderShareChart({ animate = true } = {}) {
   $('share-chart-empty').textContent = allHidden ? t('All members hidden') : (report.totalTokens > 0 && !hasAnyData ? t('No data yet') : t('No daily data for this month.'));
   $('share-chart-empty').hidden = !allHidden && hasAnyData;
 
-  $('share-trend-meta').textContent = visibleOrder.length > 0
-    ? (isCost ? money(visibleMonthTotal) : compact(visibleMonthTotal) + ' Tokens')
-    : '—';
+  const trendMetaEl = $('share-trend-meta');
+  if (visibleOrder.length === 0) {
+    trendMetaEl.textContent = '—';
+    trendMetaEl.title = '';
+  } else if (isCurrentMonth) {
+    const todayShort = isCost ? money(visibleTodayVal) : compact(visibleTodayVal);
+    const todayWithUnit = isCost ? money(visibleTodayVal) : `${compact(visibleTodayVal)} Tokens`;
+    const monthShort = isCost ? money(visibleMonthTotal) : compact(visibleMonthTotal);
+    if (isCum) {
+      trendMetaEl.textContent = state.lang === 'zh'
+        ? `累计 ${monthShort} · 今日 ${todayShort}`
+        : `Cum. ${monthShort} · Today ${todayShort}`;
+    } else {
+      trendMetaEl.textContent = state.lang === 'zh'
+        ? `今日 ${todayWithUnit}`
+        : `Today ${todayWithUnit}`;
+    }
+    trendMetaEl.title = state.lang === 'zh'
+      ? `今日（${todayStr}）：${exact(visibleTodayTokens)} tokens (${money(visibleTodayCost)}) · 本月可见累计：${exact(visibleMonthTokens)} tokens (${money(visibleMonthCost)})`
+      : `Today (${todayStr}): ${exact(visibleTodayTokens)} tokens (${money(visibleTodayCost)}) · Visible month total: ${exact(visibleMonthTokens)} tokens (${money(visibleMonthCost)})`;
+  } else {
+    const monthWithUnit = isCost ? money(visibleMonthTotal) : `${compact(visibleMonthTotal)} Tokens`;
+    trendMetaEl.textContent = state.lang === 'zh'
+      ? `本月 ${monthWithUnit}`
+      : `Month ${monthWithUnit}`;
+    trendMetaEl.title = state.lang === 'zh'
+      ? `${report.month} 可见累计：${exact(visibleMonthTokens)} tokens (${money(visibleMonthCost)})`
+      : `${report.month} visible total: ${exact(visibleMonthTokens)} tokens (${money(visibleMonthCost)})`;
+  }
 
   $('share-chart-start').textContent = n > 0 ? monthDayLabel(rows[0].date) : '';
   $('share-chart-mid').textContent = n >= 5 ? monthDayLabel(rows[Math.floor((n - 1) / 2)].date) : '';
@@ -3333,7 +3602,7 @@ function renderShareChart({ animate = true } = {}) {
   const hasHidden = order.some((id) => state.shareHiddenUsers.has(id));
   $('share-chart-legend').innerHTML = activeMembers.map((m) => {
     const hidden = state.shareHiddenUsers.has(m.id);
-    return `<button type="button" class="legend-item${hidden ? ' is-hidden' : ''}" data-share-series="${esc(m.id)}" aria-pressed="${!hidden}"><i class="color-dot" style="background:${m.color}"></i><span>${esc(m.name)}</span></button>`;
+    return `<button type="button" class="legend-item${hidden ? ' is-hidden' : ''}" data-share-series="${esc(m.id)}" aria-pressed="${!hidden}"><i class="color-dot" style="background:${m.color}"></i><span class="legend-item-name">${esc(m.name)}</span></button>`;
   }).join('')
     + (order.length > 0 && hasVisible ? `<button type="button" class="legend-action" id="share-legend-hide-all">${esc(t('Deselect all'))}</button>` : '')
     + (hasHidden ? `<button type="button" class="legend-reset" id="share-legend-reset">${esc(t('Show all'))}</button>` : '');
@@ -3424,7 +3693,7 @@ function inspectShareChart(index) {
   $('share-daily-chart').dataset.index = index;
 }
 
-function renderMonthlyShare() {
+function renderMonthlyShare({ pushHistory = false } = {}) {
   if (!state.data) return;
   if (state.tab !== 'share' || state.user !== 'all') {
     dirtyViews.share = true;
@@ -3497,7 +3766,7 @@ function renderMonthlyShare() {
   latestMonthlyShare = report;
 
   applyShareProfile(report);
-  syncUrl();
+  syncUrl({ push: pushHistory });
 
   $('share-badge').hidden = !report.badge;
   if (report.badge) $('share-badge').textContent = report.badge;
@@ -3510,16 +3779,20 @@ function renderMonthlyShare() {
     const showUnattr = Boolean(uSum && uSum.tokens > 0);
     unattrEl.hidden = !showUnattr;
     if (showUnattr) {
-      const topUsers = uSum.users.slice(0, 3).map((u) => `${u.name} ${compact(u.tokens)}`).join(' · ')
-        + (uSum.users.length > 3 ? ` +${uSum.users.length - 3}` : '');
       const tokText = compact(uSum.tokens);
       const costText = money(uSum.costUsd);
       const fullUsersTitle = uSum.users.map((u) => `${u.name}: ${exact(u.tokens)} tokens (${money(u.costUsd)})`).join(' · ');
+      const userLinksHtml = uSum.users.map((u) => {
+        const tip = state.lang === 'zh'
+          ? `点击前往 ${u.name} 个人页「用量趋势 → 分组：账号」查看未归属：${exact(u.tokens)} tokens (${money(u.costUsd)})`
+          : `Open ${u.name}'s Usage over time → Group: Account: ${exact(u.tokens)} tokens (${money(u.costUsd)})`;
+        return `<button type="button" class="share-unattr-link" data-unattr-user="${esc(u.id)}" data-unattr-month="${esc(report.month)}" title="${esc(tip)}"><span class="share-unattr-link-name">${esc(u.name)}</span> <span class="share-unattr-link-val">${esc(compact(u.tokens))}</span></button>`;
+      }).join('');
       const noteHtml = state.lang === 'zh'
-        ? `仅含启用账号追踪后的已归属用量；成员本月另有 <strong>${esc(tokText)}</strong> (${esc(costText)}) 追踪前未归属数据（${esc(topUsers)}），可前往对应个人页「用量趋势 → 按账号」查看「未归属」。`
-        : `Includes only attributed usage after account tracking started; members also have <strong>${esc(tokText)}</strong> (${esc(costText)}) pre-tracking unattributed usage this month (${esc(topUsers)}) — view under each user's Usage → Group by Account.`;
+        ? `仅含启用账号追踪后的已归属用量；成员本月另有 <strong title="${esc(fullUsersTitle)}">${esc(tokText)}</strong> (${esc(costText)}) 追踪前未归属数据：<span class="share-unattr-links">${userLinksHtml}</span> — 点击成员前往个人页「用量趋势 → 分组：账号」查看「未归属」。`
+        : `Includes only attributed usage after account tracking started; members also have <strong title="${esc(fullUsersTitle)}">${esc(tokText)}</strong> (${esc(costText)}) pre-tracking unattributed usage this month: <span class="share-unattr-links">${userLinksHtml}</span> — click a member to open Usage over time → Group: Account.`;
       unattrEl.innerHTML = `<svg aria-hidden="true" class="share-unattributed-note-icon" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><circle cx="8" cy="8" r="6.25"/><path d="M8 7.2v3.6"/><circle cx="8" cy="4.9" r="0.6" fill="currentColor" stroke="none"/></svg><span class="share-unattributed-note-text">${noteHtml}</span>`;
-      unattrEl.title = fullUsersTitle;
+      unattrEl.removeAttribute('title');
     } else {
       unattrEl.innerHTML = '';
       unattrEl.removeAttribute('title');
@@ -3547,10 +3820,11 @@ function renderMonthlyShare() {
   const wasVisualsHidden = visualsEl.hidden;
   visualsEl.hidden = activeMembers.length === 0;
   if (activeMembers.length > 0) {
-    renderShareDonut(report);
     renderShareChart();
+    renderShareDonut(report);
     syncShareSegmentedIndicators(wasVisualsHidden);
   } else {
+    state.shareSelectedCycleKey = '';
     state.shareActiveBands = [];
     state.shareActiveBandSeries = null;
     if ($('share-show-cycles-wrap')) $('share-show-cycles-wrap').hidden = true;
@@ -3971,7 +4245,7 @@ function buildQuotaMoreMenuHtml(overflowEntries) {
     const isActive = isProfileQuotaEntryActive({ accountId, meta });
     const tip = buildCompactQuotaChipTooltip(meta, badges, isShareAccount);
     const provTag = quotaProviderBadge(meta.provider);
-    const planTag = formatCompactQuotaPlan(meta.plan || primary.plan || accountPlanTag(accountId));
+    const planTag = accountPlanTag(accountId) || formatCompactQuotaPlan(meta.plan || primary.plan);
     const planHtml = planTag
       ? `<span class="share-plan-tag quota-more-plan-tag ${planTierClass(planTag)}">${esc(planTag)}</span>`
       : '';
@@ -4037,21 +4311,27 @@ function activateProfileQuotaAccount(accountId) {
   const isShareAccount = accountById.has(accountId);
   if (isShareAccount) {
     const months = availableShareMonths();
-    const targetMonth = (state.shareMonth && months.includes(state.shareMonth)) ? state.shareMonth : months[0];
-    if (!activeAccountIdsForMonth(targetMonth).has(accountId)) {
+    let nextMonth = (state.shareMonth && months.includes(state.shareMonth)) ? state.shareMonth : months[0];
+    if (!activeAccountIdsForMonth(nextMonth).has(accountId)) {
       const latestMonth = latestActiveMonthForAccount(accountId);
-      if (latestMonth) state.shareMonth = latestMonth;
+      if (latestMonth) nextMonth = latestMonth;
+    }
+    const nextScope = 'account:' + accountId;
+    if (state.tab === 'share' && state.user === 'all' && state.shareScope === nextScope && state.shareMonth === nextMonth) {
+      return;
     }
     state.user = 'all';
     state.device = 'all';
     state.tab = 'share';
-    state.shareScope = 'account:' + accountId;
+    state.shareMonth = nextMonth;
+    state.shareScope = nextScope;
     state.shareSelectedCycleKey = '';
     restoreHiddenSeriesForContext();
     savePrefs();
-    syncUrl();
+    syncUrl({ push: true });
     render();
   } else {
+    if (state.tab === 'usage' && state.chartQuotaOverlay === accountId) return;
     state.chartQuotaOverlay = accountId;
     state.usageSelectedCycleKey = '';
     if (state.tab !== 'usage') {
@@ -4059,7 +4339,7 @@ function activateProfileQuotaAccount(accountId) {
       if (prevTab === 'share') hideShareChartTooltip();
       state.tab = 'usage';
       savePrefs();
-      syncUrl();
+      syncUrl({ push: true });
       if (prevTab === 'share') {
         renderProfile({ syncNav: false });
         renderDevices();
@@ -4152,21 +4432,48 @@ function pick7dSeriesForAccount(accountId, seriesList = getAll7dQuotaSeries()) {
   return candidates[0];
 }
 
-function getAvailable7dAccounts() {
+function getUserQuotaAccountIds(userId) {
+  if (!userId || userId === 'all') return null;
+  const allowed = new Set();
+  for (const s of getQuotaSeriesForUser(userId)) {
+    if (s?.a) allowed.add(s.a);
+  }
+  const userAcctDaily = state.data?.history?.[userId]?.accounts?.daily;
+  if (userAcctDaily && typeof userAcctDaily === 'object') {
+    for (const acctId of Object.keys(userAcctDaily)) {
+      if (acctId && acctId !== 'unattributed') allowed.add(acctId);
+    }
+  }
+  const userObj = userById.get(userId);
+  for (const dev of userObj?.devices || []) {
+    const acctHist = dev.accountHistory;
+    if (!acctHist || typeof acctHist !== 'object') continue;
+    for (const [acctId, rows] of Object.entries(acctHist)) {
+      if (acctId && acctId !== 'unattributed' && Array.isArray(rows) && rows.length > 0) {
+        allowed.add(acctId);
+      }
+    }
+  }
+  return allowed;
+}
+
+function getAvailable7dAccounts(userId = state.user) {
   const all7d = getAll7dQuotaSeries();
   if (!all7d.length) return [];
+  const allowedIds = (userId && userId !== 'all') ? getUserQuotaAccountIds(userId) : null;
+  if (allowedIds && allowedIds.size === 0) return [];
   const byAcct = new Map();
   const order = [];
   const seen = new Set();
   const has7dSet = new Set(all7d.map((s) => s.a));
   for (const a of state.data?.quotaWindows?.accounts || []) {
-    if (a?.id && has7dSet.has(a.id) && !seen.has(a.id)) {
+    if (a?.id && has7dSet.has(a.id) && (!allowedIds || allowedIds.has(a.id)) && !seen.has(a.id)) {
       seen.add(a.id);
       order.push(a.id);
     }
   }
   for (const s of all7d) {
-    if (s.a && !seen.has(s.a)) {
+    if (s.a && (!allowedIds || allowedIds.has(s.a)) && !seen.has(s.a)) {
       seen.add(s.a);
       order.push(s.a);
     }
@@ -4180,13 +4487,26 @@ function getAvailable7dAccounts() {
   return [...byAcct.values()];
 }
 
+function ensureValidChartQuotaOverlay() {
+  if (state.chartQuotaOverlay === 'auto' || state.chartQuotaOverlay === 'off') return false;
+  if (getAll7dQuotaSeries().length === 0) return false;
+  const avail7d = getAvailable7dAccounts(state.user);
+  if (!avail7d.some((a) => a.id === state.chartQuotaOverlay)) {
+    state.chartQuotaOverlay = 'auto';
+    return true;
+  }
+  return false;
+}
+
 function pickPrimary7dSeriesByProvider(provider, userId = state.user, seriesList = getAll7dQuotaSeries()) {
   const provAll = seriesList.filter((s) => s.pr === provider);
   if (!provAll.length) return null;
   let pool = provAll;
   if (userId && userId !== 'all') {
-    const userScoped = getQuotaSeriesForUser(userId).filter((s) => s.k === '7d' && s.pr === provider);
-    if (userScoped.length > 0) pool = userScoped;
+    const allowedIds = getUserQuotaAccountIds(userId);
+    if (!allowedIds || allowedIds.size === 0) return null;
+    pool = provAll.filter((s) => allowedIds.has(s.a));
+    if (pool.length === 0) return null;
   }
   const acctIds = [...new Set(pool.map((s) => s.a))];
   const acctOrderMap = new Map((state.data?.quotaWindows?.accounts || []).map((a, idx) => [a.id, idx]));
@@ -4223,31 +4543,28 @@ function syncUsageQuotaOverlayControl() {
   const wrap = $('chart-quota-wrap');
   const select = $('chart-quota-overlay');
   if (!wrap || !select) return;
-  const avail = getAvailable7dAccounts();
+  const avail = getAvailable7dAccounts(state.user);
   if (avail.length === 0) {
+    if (state.chartQuotaOverlay !== 'auto' && state.chartQuotaOverlay !== 'off') {
+      state.chartQuotaOverlay = 'auto';
+    }
     wrap.hidden = true;
     return;
   }
   wrap.hidden = false;
-  const selectKey = `${state.lang}|${avail.map((a) => `${a.id}:${a.alias}:${a.provider || ''}`).join('\0')}`;
+  const items = avail.map((acct) => {
+    const cleanAlias = String(acct.alias || '').replace(/\s*\(7d\)\s*$/i, '').trim() || acct.id;
+    const provTag = quotaProviderBadge(acct.provider);
+    const planTag = accountPlanTag(acct.id) || normalizePlanTag(acct.plan);
+    const label = [cleanAlias, provTag, planTag].filter(Boolean).join(' · ');
+    return { id: acct.id, label };
+  });
+  const selectKey = `${state.lang}|${state.user}|${items.map((it) => `${it.id}:${it.label}`).join('\0')}`;
   if (selectKey !== lastQuotaOverlaySelectKey) {
     lastQuotaOverlaySelectKey = selectKey;
-    const aliasCounts = new Map();
-    for (const acct of avail) {
-      aliasCounts.set(acct.alias, (aliasCounts.get(acct.alias) || 0) + 1);
-    }
     const opts = [`<option value="auto">${esc(t('Auto'))}</option>`];
-    for (const acct of avail) {
-      const provTag = ((aliasCounts.get(acct.alias) || 0) > 1 || duplicateAccountAliases.has(acct.alias))
-        ? quotaProviderBadge(acct.provider)
-        : '';
-      let label;
-      if (/\(7d\)\s*$/i.test(acct.alias)) {
-        label = provTag ? acct.alias.replace(/\s*\(7d\)\s*$/i, ` · ${provTag} (7d)`) : acct.alias;
-      } else {
-        label = provTag ? `${acct.alias} · ${provTag} (7d)` : `${acct.alias} (7d)`;
-      }
-      opts.push(`<option value="${esc(acct.id)}">${esc(label)}</option>`);
+    for (const it of items) {
+      opts.push(`<option value="${esc(it.id)}">${esc(it.label)}</option>`);
     }
     opts.push(`<option value="off">${esc(t('Off'))}</option>`);
     select.innerHTML = opts.join('');
@@ -4255,7 +4572,8 @@ function syncUsageQuotaOverlayControl() {
   const validVal = state.chartQuotaOverlay === 'auto'
     || state.chartQuotaOverlay === 'off'
     || avail.some((a) => a.id === state.chartQuotaOverlay);
-  select.value = validVal ? state.chartQuotaOverlay : 'auto';
+  if (!validVal) state.chartQuotaOverlay = 'auto';
+  select.value = state.chartQuotaOverlay;
   select.setAttribute('aria-label', t('Reset cycle bands'));
   syncCustomSelect(select);
 }
@@ -4282,9 +4600,12 @@ function resolveShareQuotaSeries() {
 function resolveUsageQuotaSeries(visibleOrder = []) {
   const all7d = getAll7dQuotaSeries();
   if (!all7d.length || state.chartQuotaOverlay === 'off') return null;
+  const userAllowed = state.user !== 'all' ? getUserQuotaAccountIds(state.user) : null;
   if (state.chartQuotaOverlay && state.chartQuotaOverlay !== 'auto') {
-    const explicit = pick7dSeriesForAccount(state.chartQuotaOverlay, all7d);
-    if (explicit) return explicit;
+    if (!userAllowed || userAllowed.has(state.chartQuotaOverlay)) {
+      const explicit = pick7dSeriesForAccount(state.chartQuotaOverlay, all7d);
+      if (explicit) return explicit;
+    }
   }
   if (isOverviewAccountMode() || (state.user !== 'all' && state.chartGroup === 'account')) {
     const visibleAccts = (visibleOrder || []).filter((id) => id && id !== 'unattributed');
@@ -4552,13 +4873,15 @@ function estimateBandLabelWidth(text) {
   return w;
 }
 
-function renderQuotaBandsSvg(bands, selectedKey, bandTop, bottom, plotLeft = 50, plotWidth = 600) {
+function renderQuotaBandsSvg(bands, selectedKey, bandTop, bottom, plotLeft = 50, plotWidth = 600, { interactiveKind = '', headerBottom = 26 } = {}) {
   if (!bands || bands.length === 0) return '';
   const bandH = Math.max(1, bottom - bandTop);
+  const headerH = Math.max(1, headerBottom - bandTop);
   const plotRight = plotLeft + Math.max(1, plotWidth);
   const LABEL_CLEARANCE = 10;
   let rects = '';
   let dividers = '';
+  let hitRects = '';
   const seenDividers = new Set();
   const labelCandidates = [];
 
@@ -4576,6 +4899,13 @@ function renderQuotaBandsSvg(bands, selectedKey, bandTop, bottom, plotLeft = 50,
     }
     if (b.xWidth >= 72) {
       labelCandidates.push({ b, isSel });
+    }
+    if (interactiveKind === 'share' && b.xWidth >= 6) {
+      const remPart = b.remPct !== null
+        ? (state.lang === 'zh' ? ` · 剩 ${Math.round(b.remPct)}%` : ` · ${Math.round(b.remPct)}% left`)
+        : '';
+      const tip = `${b.rangeLabel}${remPart} · ${state.lang === 'zh' ? '点击筛选该周期占比分布' : 'Click to filter share breakdown'}`;
+      hitRects += `<rect class="quota-band-hit${isSel ? ' is-selected' : ''}" data-share-band="${esc(b.cycleKey)}" x="${b.xStart.toFixed(1)}" y="${bandTop}" width="${b.xWidth.toFixed(1)}" height="${headerH}"><title>${esc(tip)}</title></rect>`;
     }
   }
 
@@ -4615,7 +4945,7 @@ function renderQuotaBandsSvg(bands, selectedKey, bandTop, bottom, plotLeft = 50,
     labels += `<text class="${lblCls}" data-cycle-label="${esc(b.cycleKey)}" x="${cx.toFixed(1)}" y="${bandTop + 12}" text-anchor="middle">${esc(text)}</text>`;
   }
 
-  return `<g class="quota-bands-layer">${rects}${dividers}${labels}</g>`;
+  return `<g class="quota-bands-layer">${rects}${dividers}${labels}${hitRects}</g>`;
 }
 
 function buildCycleDetailHtml(band, kind, metric, seriesLabelFn, seriesColorFn) {
@@ -4751,7 +5081,7 @@ function liveAccountQuotaBadges(accountId, nowSec = Math.floor(Date.now() / 1000
     const tone = quotaTone(pct);
     const meta = quotaAccountMeta(accountId, series);
     const poolLabel = series.lb || series.pl || '';
-    const plan = series.plan || meta.plan || '';
+    const plan = accountPlanTag(accountId) || normalizePlanTag(meta.plan || series.plan);
     const remainingSec = Math.max(0, win.r - nowSec);
     const countdownStr = formatResetCountdown(remainingSec);
     const resetStr = remainingSec < 86400
@@ -4875,20 +5205,8 @@ function pickLiveQuotaAccountByProvider(provider, userFilterSet = null, nowSec =
 function getProfileLiveQuotaEntries(userId = state.user, nowSec = Math.floor(Date.now() / 1000)) {
   const ordered = getOrderedQuotaAccountIds();
   if (ordered.length === 0) return [];
-  let allowedIds = null;
-  if (userId && userId !== 'all') {
-    allowedIds = new Set();
-    for (const s of getQuotaSeriesForUser(userId)) {
-      if (s?.a) allowedIds.add(s.a);
-    }
-    const userAcctDaily = state.data?.history?.[userId]?.accounts?.daily;
-    if (userAcctDaily && typeof userAcctDaily === 'object') {
-      for (const acctId of Object.keys(userAcctDaily)) {
-        if (acctId && acctId !== 'unattributed') allowedIds.add(acctId);
-      }
-    }
-    if (allowedIds.size === 0) return [];
-  }
+  const allowedIds = (userId && userId !== 'all') ? getUserQuotaAccountIds(userId) : null;
+  if (allowedIds && allowedIds.size === 0) return [];
   const entries = [];
   for (const acctId of ordered) {
     if (allowedIds && !allowedIds.has(acctId)) continue;
@@ -4902,7 +5220,7 @@ function getProfileLiveQuotaEntries(userId = state.user, nowSec = Math.floor(Dat
 function buildCompactQuotaChipTooltip(meta, badges, isShareAccount) {
   const lines = [];
   const provTag = quotaProviderBadge(meta.provider);
-  const plan = normalizePlanTag(meta.plan || badges.find((b) => b.plan)?.plan || accountPlanTag(meta.id));
+  const plan = accountPlanTag(meta.id) || normalizePlanTag(meta.plan || badges.find((b) => b.plan)?.plan);
   lines.push([meta.alias, provTag, plan].filter(Boolean).join(' · '));
   for (const b of badges) {
     const dt = formatQuotaIsoDateTime(b.resetSec);
@@ -4951,7 +5269,11 @@ function renderProfileQuotaRow(nowSec = Math.floor(Date.now() / 1000)) {
           if (badges.length > 0) {
             const meta = quotaAccountMeta(codexAcctId);
             const shortAlias = formatCompactQuotaAlias(meta.alias);
-            html = `<span class="profile-quota-label" title="${esc(meta.alias)}">${esc(shortAlias)}</span> `
+            const planTag = accountPlanTag(codexAcctId) || normalizePlanTag(meta.plan);
+            const planHtml = planTag
+              ? `<span class="share-plan-tag profile-quota-plan-tag ${planTierClass(planTag)}">${esc(planTag)}</span>`
+              : '';
+            html = `<span class="profile-quota-label" title="${esc(meta.alias)}">${esc(shortAlias)}</span>${planHtml}`
               + renderLiveQuotaPillsHtml(badges);
           }
         }
@@ -4966,15 +5288,21 @@ function renderProfileQuotaRow(nowSec = Math.floor(Date.now() / 1000)) {
         const primary = badges.find((b) => b.kind === '7d') || badges[0];
         const shortAlias = formatCompactQuotaAlias(meta.alias);
         const provTag = quotaProviderBadge(meta.provider);
+        const planTag = accountPlanTag(accountId) || normalizePlanTag(meta.plan || primary.plan);
+        const planHtml = planTag
+          ? `<span class="share-plan-tag profile-quota-plan-tag ${planTierClass(planTag)}">${esc(planTag)}</span>`
+          : '';
         const isShareAccount = accountById.has(accountId);
         const isActive = isProfileQuotaEntryActive({ accountId, meta });
         const tip = buildCompactQuotaChipTooltip(meta, badges, isShareAccount);
+        const acctSuffix = planTag ? '' : ':';
         const acctHtml = provTag
-          ? `${esc(shortAlias)}<span class="quota-live-pill-provider-sep" aria-hidden="true"> · </span><span class="quota-live-pill-provider">${esc(provTag)}</span>:`
-          : `${esc(shortAlias)}:`;
+          ? `${esc(shortAlias)}<span class="quota-live-pill-provider-sep" aria-hidden="true"> · </span><span class="quota-live-pill-provider">${esc(provTag)}</span>${acctSuffix}`
+          : `${esc(shortAlias)}${acctSuffix}`;
         return `<button type="button" class="quota-live-pill is-clickable tone-${primary.tone}${isActive ? ' is-active' : ''}" data-profile-quota-account="${esc(accountId)}" data-profile-quota-provider="${esc(meta.provider)}" title="${esc(tip)}">`
           + `<i class="quota-live-pill-dot" aria-hidden="true"></i>`
           + `<span class="quota-live-pill-acct">${acctHtml}</span> `
+          + (planHtml ? planHtml + ' ' : '')
           + `<strong class="quota-live-pill-val">${esc(primary.valPart)}</strong> `
           + `<span class="quota-live-pill-reset">· ${esc(primary.countdownStr)}</span>`
           + `</button>`;
@@ -5082,11 +5410,15 @@ function renderQuotaCyclesStrip({ containerEl, kind, series, bands, selectedKey,
     const provTag = duplicateAccountAliases.has(meta.alias) ? quotaProviderBadge(meta.provider) : '';
     return provTag ? `${meta.alias} · ${provTag}` : meta.alias;
   };
+  const cyclePlanBadgeHtml = (acctId, metaObj) => {
+    const pt = accountPlanTag(acctId) || normalizePlanTag(metaObj?.plan);
+    return pt ? `<span class="share-plan-tag quota-cycles-plan-tag ${planTierClass(pt)}">${esc(pt)}</span>` : '';
+  };
   if (!hasBands) {
     const meta = quotaAccountMeta(liveAcctId);
     containerEl.hidden = false;
     containerEl.innerHTML = `<div class="quota-cycles-head is-live-only">`
-      + `<div class="quota-cycles-title"><span class="quota-cycles-label">${esc(formatCycleStripAlias(meta))}</span></div>`
+      + `<div class="quota-cycles-title"><span class="quota-cycles-label">${esc(formatCycleStripAlias(meta))}</span>${cyclePlanBadgeHtml(liveAcctId, meta)}</div>`
       + liveBadgesHtml
       + `</div>`;
     return;
@@ -5099,7 +5431,10 @@ function renderQuotaCyclesStrip({ containerEl, kind, series, bands, selectedKey,
   const dataAttr = kind === 'share' ? 'data-share-cycle' : 'data-usage-cycle';
   const isCost = metric === 'cost';
 
-  const chipsHtml = shown.map((b) => {
+  const allMonthChipHtml = kind === 'share'
+    ? `<button type="button" class="quota-cycle-chip is-all-month${!selectedKey ? ' is-selected' : ''}" data-share-cycle="" aria-pressed="${!selectedKey}" title="${esc(state.lang === 'zh' ? '查看整月成员占比分布' : 'View full-month member breakdown')}"><span class="quota-cycle-range">${esc(t('All month'))}</span></button>`
+    : '';
+  const chipsHtml = allMonthChipHtml + shown.map((b) => {
     const isSel = Boolean(selectedKey && b.cycleKey === selectedKey);
     const valText = isCost ? money(b.cost) : compact(b.tokens);
     const statusText = b.observed && b.remPct !== null
@@ -5130,6 +5465,7 @@ function renderQuotaCyclesStrip({ containerEl, kind, series, bands, selectedKey,
   containerEl.innerHTML = `<div class="quota-cycles-head">`
     + `<div class="quota-cycles-title">`
     + `<span class="quota-cycles-label">${esc(t('Reset cycles'))} · ${esc(formatCycleStripAlias(meta))} (7d)</span>`
+    + cyclePlanBadgeHtml(series.a, meta)
     + (countHint ? `<span class="quota-cycles-count">${esc(countHint)}</span>` : '')
     + `</div>`
     + liveBadgesHtml
@@ -5166,15 +5502,18 @@ function toggleQuotaCycleSelection(kind, cycleKey) {
     svgEl.querySelectorAll('.quota-band-label[data-cycle-label]').forEach((el) => {
       el.classList.toggle('is-selected', Boolean(nextKey && el.dataset.cycleLabel === nextKey));
     });
+    svgEl.querySelectorAll('.quota-band-hit[data-share-band]').forEach((el) => {
+      el.classList.toggle('is-selected', Boolean(nextKey && el.dataset.shareBand === nextKey));
+    });
   }
 
   const containerEl = $(isShare ? 'share-quota-cycles' : 'usage-quota-cycles');
   const attrName = isShare ? 'shareCycle' : 'usageCycle';
-  const attrSel = isShare ? 'button[data-share-cycle]' : 'button[data-usage-cycle]';
+  const chipSel = isShare ? '.quota-cycle-chip[data-share-cycle]' : '.quota-cycle-chip[data-usage-cycle]';
   if (containerEl) {
-    containerEl.querySelectorAll(attrSel).forEach((btn) => {
-      if (!btn.dataset[attrName]) return;
-      const active = Boolean(nextKey && btn.dataset[attrName] === nextKey);
+    containerEl.querySelectorAll(chipSel).forEach((btn) => {
+      const btnKey = btn.dataset[attrName] || '';
+      const active = btnKey === '' ? !nextKey : Boolean(nextKey && btnKey === nextKey);
       btn.classList.toggle('is-selected', active);
       btn.setAttribute('aria-pressed', active);
     });
@@ -5194,6 +5533,10 @@ function toggleQuotaCycleSelection(kind, cycleKey) {
       detailEl.hidden = true;
       detailEl.innerHTML = '';
     }
+  }
+
+  if (isShare && latestMonthlyShare) {
+    renderShareDonut(latestMonthlyShare, { animate: false });
   }
 }
 
@@ -5229,7 +5572,7 @@ function quotaAccountMeta(accountId, fallbackSeries = null) {
     id: accountId,
     alias: qMeta?.alias || aMeta?.alias || accountId,
     provider: qMeta?.provider || aMeta?.provider || fallbackSeries?.pr || (String(accountId).startsWith('codex_') ? 'codex' : 'antigravity'),
-    plan: qMeta?.plan || aMeta?.plan || fallbackSeries?.plan || ''
+    plan: aMeta?.plan || qMeta?.plan || fallbackSeries?.plan || ''
   };
 }
 
@@ -5454,12 +5797,7 @@ function validateStateForData() {
       contextChanged = true;
     }
   }
-  if (state.chartQuotaOverlay !== 'auto' && state.chartQuotaOverlay !== 'off') {
-    const avail7d = getAvailable7dAccounts();
-    if (avail7d.length > 0 && !avail7d.some((a) => a.id === state.chartQuotaOverlay)) {
-      state.chartQuotaOverlay = 'auto';
-    }
-  }
+  ensureValidChartQuotaOverlay();
   if (contextChanged) restoreHiddenSeriesForContext();
 
   for (const uid of [...state.shareHiddenUsers]) {
@@ -5502,10 +5840,8 @@ function render({ immediateIndicators = false } = {}) {
     hideShareChartTooltip();
   }
   flushActiveTab();
-  if (hasStaleQuotaQueryParams) {
-    hasStaleQuotaQueryParams = false;
-    syncUrl();
-  }
+  hasStaleQuotaQueryParams = false;
+  syncUrl();
   renderDevices();
   triggerInitialEntrance();
 }
@@ -5570,8 +5906,47 @@ document.addEventListener('click', (event) => {
     else openQuotaMoreMenu('none');
     return;
   }
-  const target = event.target.closest('[data-profile-quota-account],[data-user],[data-tab],[data-period],[data-view],[data-metric],[data-share-metric],[data-share-curve],[data-share-scope],[data-share-series],[data-share-cycle],[data-usage-cycle],[data-day],[data-sort],[data-series],[data-share-user],#share-select-all,#share-deselect-all,#share-legend-hide-all,#share-legend-reset,#legend-more,#legend-hide-all,#legend-reset');
+  const target = event.target.closest('[data-profile-quota-account],[data-unattr-user],[data-user],[data-tab],[data-period],[data-view],[data-metric],[data-share-metric],[data-share-curve],[data-share-scope],[data-share-series],[data-share-cycle],[data-usage-cycle],[data-day],[data-sort],[data-series],[data-share-user],#share-select-all,#share-deselect-all,#share-legend-hide-all,#share-legend-reset,#legend-more,#legend-hide-all,#legend-reset');
   if (!target || target.disabled || !state.data) return;
+  if (target.dataset.unattrUser !== undefined) {
+    const uid = target.dataset.unattrUser;
+    if (!uid || !userById.has(uid)) return;
+    const targetMonth = (target.dataset.unattrMonth || state.shareMonth || '').trim();
+    const nowMonth = today().slice(0, 7);
+    const prevMonth = shift(nowMonth + '-01', -1).slice(0, 7);
+    const nextPeriod = targetMonth === nowMonth
+      ? 'month'
+      : targetMonth === prevMonth
+        ? 'last-month'
+        : 'lifetime';
+    closeAllPopovers({ restoreFocus: false });
+    hideShareChartTooltip();
+    state.user = uid;
+    state.tab = 'usage';
+    state.device = 'all';
+    state.provider = 'all';
+    state.chartGroup = 'account';
+    state.period = nextPeriod;
+    state.showAllLegend = false;
+    state.usageSelectedCycleKey = '';
+    state.day = bounds(nextPeriod)[1];
+    ensureValidChartQuotaOverlay();
+    restoreHiddenSeriesForContext();
+    state.hiddenSeries.delete('unattributed');
+    savePrefs();
+    syncUrl({ push: true });
+    render();
+    const chartPanel = $('usage-chart')?.closest('.chart-panel') || $('usage-chart');
+    if (chartPanel?.scrollIntoView) {
+      requestAnimationFrame(() => {
+        const r = chartPanel.getBoundingClientRect();
+        if (r.top < 0 || r.top > window.innerHeight * 0.65) {
+          chartPanel.scrollIntoView({ behavior: reducedMotion() ? 'auto' : 'smooth', block: 'start' });
+        }
+      });
+    }
+    return;
+  }
   if (target.dataset.profileQuotaAccount !== undefined) {
     const accountId = target.dataset.profileQuotaAccount;
     const provider = target.dataset.profileQuotaProvider || '';
@@ -5594,7 +5969,7 @@ document.addEventListener('click', (event) => {
     state.shareSelectedCycleKey = '';
     syncClientForGroup(state.shareScope);
     savePrefs();
-    renderMonthlyShare();
+    renderMonthlyShare({ pushHistory: true });
     return;
   }
   if (target.dataset.shareMetric !== undefined) {
@@ -5604,8 +5979,8 @@ document.addEventListener('click', (event) => {
     syncShareSegmentedIndicators(false);
     if (latestMonthlyShare) {
       renderShareKpisAndBar(latestMonthlyShare);
-      renderShareDonut(latestMonthlyShare);
       renderShareChart();
+      renderShareDonut(latestMonthlyShare);
     }
     return;
   }
@@ -5745,7 +6120,7 @@ document.addEventListener('click', (event) => {
     }
     state.tab = nextTab;
     savePrefs();
-    syncUrl();
+    syncUrl({ push: true });
     if (prevTab === 'share') renderProfile({ syncNav: false });
     else if (nextTab !== 'share') renderProfileQuotaRow();
     if (prevTab === 'share' || nextTab === 'share') renderDevices();
@@ -5760,6 +6135,7 @@ document.addEventListener('click', (event) => {
     if (state.period === 'month') { state.shareMonth = today().slice(0, 7); dirtyViews.share = true; }
     else if (state.period === 'last-month') { state.shareMonth = shift(today().slice(0, 7) + '-01', -1).slice(0, 7); dirtyViews.share = true; }
     savePrefs();
+    syncUrl({ push: true });
     renderControls();
     if (state.tab === 'usage') {
       if (nextDay !== state.day) {
@@ -5803,10 +6179,11 @@ document.addEventListener('click', (event) => {
     state.showAllLegend = false;
     if (state.user !== 'all' && state.chartGroup === 'account' && !userHasAccounts(state.user)) state.chartGroup = 'model';
     if (state.user === 'all' && state.overviewChartGroup === 'account' && !anyUserHasAccounts()) state.overviewChartGroup = 'user';
+    ensureValidChartQuotaOverlay();
     restoreHiddenSeriesForContext();
     state.day = heatDays().end;
     savePrefs();
-    syncUrl();
+    syncUrl({ push: true });
     render();
   }
 });
@@ -5962,7 +6339,7 @@ $('device-select').addEventListener('change', (event) => {
   state.provider = 'all';
   restoreHiddenSeriesForContext();
   savePrefs();
-  syncUrl();
+  syncUrl({ push: true });
   render();
 });
 $('heat-color').addEventListener('change', (event) => { state.color = event.target.value; savePrefs(); renderHeat(); });
@@ -5980,6 +6357,7 @@ $('chart-group').addEventListener('change', (event) => {
   state.usageSelectedCycleKey = '';
   restoreHiddenSeriesForContext();
   savePrefs();
+  syncUrl();
   renderChart();
 });
 $('chart-provider').addEventListener('change', (event) => {
@@ -5987,6 +6365,7 @@ $('chart-provider').addEventListener('change', (event) => {
   state.usageSelectedCycleKey = '';
   restoreHiddenSeriesForContext();
   savePrefs();
+  syncUrl();
   renderChart();
 });
 $('chart-quota-overlay').addEventListener('change', (event) => {
@@ -6019,16 +6398,27 @@ $('usage-chart').addEventListener('click', (event) => {
   if (row) { inspectChart(index); selectHeatDayInPlace(row.date); renderDay(); }
 });
 $('usage-chart').addEventListener('keydown', (event) => { let index = Number(event.currentTarget.dataset.index || 0); if (event.key === 'ArrowRight') index++; else if (event.key === 'ArrowLeft') index--; else if (event.key === 'Home') index = 0; else if (event.key === 'End') index = state.chartRows.length - 1; else if (event.key === 'Escape') { hideChartTooltip(); return; } else return; event.preventDefault(); inspectChart(Math.max(0, Math.min(state.chartRows.length - 1, index))); });
+$('share-daily-chart').addEventListener('pointerdown', (event) => {
+  lastSharePointerType = event.pointerType || '';
+});
 $('share-daily-chart').addEventListener('pointerenter', (event) => { if (event.pointerType !== 'touch') measureShareChartRect(); });
 $('share-daily-chart').addEventListener('pointermove', (event) => {
   if (event.pointerType === 'touch' || !state.shareChartRows.length) return;
-  pendingShareChartMoveX = event.clientX;
+  pendingShareChartMove = { x: event.clientX, y: event.clientY };
   if (shareChartMoveRaf) return;
   shareChartMoveRaf = requestAnimationFrame(() => {
     shareChartMoveRaf = 0;
-    if (pendingShareChartMoveX === null) return;
-    const x = pendingShareChartMoveX;
-    pendingShareChartMoveX = null;
+    if (!pendingShareChartMove) return;
+    const { x, y } = pendingShareChartMove;
+    pendingShareChartMove = null;
+    if (state.shareActiveBands.length > 0) {
+      const pt = shareChartLocalCoords(x, y);
+      const plotTop = state.shareChartPlot.top || 26;
+      if (pt && pt.y < plotTop) {
+        hideShareChartTooltip();
+        return;
+      }
+    }
     const idx = shareChartIndexFromClientX(x);
     if (idx !== lastShareHoveredIndex) inspectShareChart(idx);
   });
@@ -6036,7 +6426,31 @@ $('share-daily-chart').addEventListener('pointermove', (event) => {
 $('share-daily-chart').addEventListener('pointerleave', (event) => { if (event.pointerType !== 'touch') hideShareChartTooltip(); });
 $('share-daily-chart').addEventListener('pointercancel', hideShareChartTooltip);
 $('share-daily-chart').addEventListener('click', (event) => {
+  const hitEl = event.target.closest?.('rect.quota-band-hit[data-share-band]');
+  if (hitEl && hitEl.dataset.shareBand) {
+    hideShareChartTooltip();
+    toggleQuotaCycleSelection('share', hitEl.dataset.shareBand);
+    return;
+  }
   measureShareChartRect();
+  if (state.shareActiveBands.length > 0 && lastSharePointerType !== 'touch') {
+    const pt = shareChartLocalCoords(event.clientX, event.clientY);
+    const plotTop = state.shareChartPlot.top || 26;
+    const plotLeft = state.shareChartPlot.left ?? 50;
+    const plotRight = plotLeft + (state.shareChartPlot.width || 0);
+    if (pt && pt.x >= plotLeft && pt.x <= plotRight && pt.y >= (state.shareChartPlot.bandTop ?? 6)) {
+      let band = findShareBandAtLocalX(pt.x);
+      if (!band && pt.y >= plotTop) {
+        const idx = shareChartIndexFromClientX(event.clientX);
+        const row = state.shareChartRows[idx];
+        if (row) band = findBandForDate(state.shareActiveBands, row.date);
+      }
+      if (band) {
+        toggleQuotaCycleSelection('share', band.cycleKey);
+        return;
+      }
+    }
+  }
   const index = shareChartIndexFromClientX(event.clientX);
   if (state.shareChartRows[index]) inspectShareChart(index);
 });
@@ -6242,20 +6656,26 @@ $('share-scope').addEventListener('change', (event) => {
   state.shareSelectedCycleKey = '';
   syncClientForGroup(state.shareScope);
   savePrefs();
-  renderMonthlyShare();
+  renderMonthlyShare({ pushHistory: true });
 });
 $('share-month').addEventListener('change', (event) => {
   state.shareMonth = event.target.value;
   state.shareSelectedCycleKey = '';
-  renderMonthlyShare();
+  renderMonthlyShare({ pushHistory: true });
   savePrefs();
 });
-$('share-client').addEventListener('change', (event) => { state.shareClient = event.target.value; state.shareSelectedCycleKey = ''; savePrefs(); renderMonthlyShare(); });
+$('share-client').addEventListener('change', (event) => {
+  state.shareClient = event.target.value;
+  state.shareSelectedCycleKey = '';
+  savePrefs();
+  renderMonthlyShare({ pushHistory: true });
+});
 $('share-show-cycles').addEventListener('change', (event) => {
   state.shareShowCycles = event.target.checked;
   if (!state.shareShowCycles) state.shareSelectedCycleKey = '';
   savePrefs();
   renderShareChart({ animate: false });
+  if (latestMonthlyShare) renderShareDonut(latestMonthlyShare, { animate: false });
 });
 let shareCopyTimer = 0;
 $('share-copy').addEventListener('click', async () => {
@@ -6380,7 +6800,63 @@ $('theme-toggle').addEventListener('click', () => {
   translatePage();
   render();
 });
+window.addEventListener('popstate', (event) => {
+  isHandlingPopState = true;
+  try {
+    closeAllPopovers({ restoreFocus: false });
+    hideChartTooltip();
+    hideShareChartTooltip();
+    const prevTab = state.tab;
+    const st = event.state;
+    const src = (st && typeof st === 'object' && st.v === HISTORY_STATE_VERSION)
+      ? st
+      : restoreStateFromUrlParams(location.search);
+
+    state.user = typeof src.user === 'string' && src.user ? src.user : 'all';
+    state.tab = VALID_TABS.includes(src.tab) ? src.tab : 'usage';
+    if (state.user !== 'all' && state.tab === 'share') state.tab = 'usage';
+    state.device = (state.tab === 'share' || typeof src.device !== 'string' || !src.device) ? 'all' : src.device;
+    state.period = VALID_PERIODS.includes(src.period) ? src.period : '30d';
+    state.chartGroup = VALID_CHART_GROUPS.includes(src.chartGroup) ? src.chartGroup : 'model';
+    state.overviewChartGroup = VALID_OVERVIEW_CHART_GROUPS.includes(src.overviewChartGroup) ? src.overviewChartGroup : 'user';
+    state.provider = typeof src.provider === 'string' && src.provider ? src.provider : 'all';
+    state.shareScope = typeof src.shareScope === 'string' ? src.shareScope : '';
+    state.shareMonth = (typeof src.shareMonth === 'string' && /^\d{4}-\d{2}$/.test(src.shareMonth)) ? src.shareMonth : '';
+    state.shareClient = typeof src.shareClient === 'string' && src.shareClient ? src.shareClient : 'all';
+    const restoredUsers = Array.isArray(src.shareSelectedUsers)
+      ? src.shareSelectedUsers.filter((s) => typeof s === 'string' && s)
+      : [];
+    state.shareSelectedUsers = new Set(restoredUsers);
+    state.shareUsersSaved = Boolean(src.shareUsersSaved) || (state.shareScope === 'custom' && restoredUsers.length > 0);
+
+    state.shareSelectedCycleKey = '';
+    state.usageSelectedCycleKey = '';
+    state.showAllLegend = false;
+
+    if (prevTab === 'usage' && state.tab !== 'usage') {
+      if (heat3dRaf) { cancelAnimationFrame(heat3dRaf); heat3dRaf = 0; }
+      if (heat3dDrawRaf) { cancelAnimationFrame(heat3dDrawRaf); heat3dDrawRaf = 0; }
+      stopHeat3dMotion();
+    }
+
+    restoreHiddenSeriesForContext();
+    if (state.data) {
+      state.day = bounds()[1];
+    }
+    savePrefs();
+    syncFormInputsFromState();
+    if (state.data) {
+      render();
+    } else {
+      renderControls({ immediateAll: true });
+      syncUrl();
+    }
+  } finally {
+    isHandlingPopState = false;
+  }
+});
 initCustomSelects();
 syncFormInputsFromState();
 translatePage();
 renderControls({ immediateAll: true });
+syncUrl();
