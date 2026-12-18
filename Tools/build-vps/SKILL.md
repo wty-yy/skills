@@ -233,9 +233,9 @@ Generate a complete profile with a selection group and explicit routing. When
 automatic regional split routing is requested, merge
 [assets/clash-rules.yaml](assets/clash-rules.yaml) following
 [references/automatic-rules.md](references/automatic-rules.md) (including
-`.mrs` binary rule-sets, top `#DIRECT` domestic DNS IP & NTP bypasses, and
-proxy-only UDP/443 QUIC rejection). A final `MATCH` rule alone is not regional
-split routing.
+`.mrs` binary rule-sets, top `#DIRECT` domestic DNS IP, NTP & ZeroTier port
+bypasses, and proxy-only UDP/443 QUIC rejection). A final `MATCH` rule alone is
+not regional split routing.
 
 Apply the selected routing policy to both the generation workflow and the actual
 server-served profile. Updating only this skill's templates does not update an

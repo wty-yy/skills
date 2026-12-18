@@ -15,9 +15,11 @@ using the skill.
 The fragment implements this ordered policy:
 1. VPS own IPv4/IPv6 (`<SERVER_IPV4>/32`, `<SERVER_IPV6>/128`, `no-resolve`),
    domestic encrypted DNS upstreams (`223.5.5.5/32`, `1.12.12.12/32`,
-   `119.29.29.29/32`, `no-resolve`), and NTP (`DST-PORT,123`) go `DIRECT` so
-   direct SSH to the VPS and cold-start DNS never hairpin through the proxy and
-   local clock sync stays accurate for VMess AEAD's ±90s window.
+   `119.29.29.29/32`, `no-resolve`), NTP (`DST-PORT,123`), and standard ZeroTier
+   UDP/TCP (`DST-PORT,9993`, `SRC-PORT,9993`) go `DIRECT` so direct SSH to the
+   VPS and cold-start DNS never hairpin through the proxy, local clock sync
+   stays accurate for VMess AEAD's ±90s window, and ZeroTier P2P control/data
+   planes stay off `MATCH,PROXY`.
 2. WeChat traffic goes direct via WeChat domain suffixes (`weixin.qq.com`,
    `wechat.com`, `qpic.cn`, `qlogo.cn`) and Tencent CDN `IP-ASN` fallbacks
    (`132203`, `139341`, `no-resolve`).
@@ -166,6 +168,35 @@ https://raw.githubusercontent.com/MetaCubeX/meta-rules-dat/meta/geo/geosite/cate
 Do not send the private node subscription URL to a public subscription converter
 to obtain these rules. They can be merged locally or generated directly by the
 subscription service's configuration workflow.
+
+## ZeroTier and P2P VPN routing
+
+`assets/clash-nodes.yaml.template` already resolves `+.zerotier.com` via
+domestic `#DIRECT` DoH and `fake-ip-filter`, and `assets/clash-rules.yaml`
+bypasses the standard ZeroTier port (`DST-PORT,9993,DIRECT`,
+`SRC-PORT,9993,DIRECT`). When a deployment relies on ZeroTier (including dual
+instances on `9994`, official/self-hosted Planet/Moon roots, or virtual LAN
+subnets), pair two complementary layers:
+
+1. **Top-of-`rules:` direct bypasses (in the served profile)**: Place ahead of
+   `RULE-SET,private-domain,DIRECT` so secondary ephemeral UDP ports and
+   cold-start traffic (before `.mrs` rule-sets finish loading) never hit
+   `MATCH,PROXY`:
+   - Secondary instance ports (when running dual ZeroTier instances):
+     `DST-PORT,9994,DIRECT` and `SRC-PORT,9994,DIRECT`.
+   - Self-hosted Planet/Moon and official ZeroTier Planet root IPs (using
+     `IP-CIDR,<PLANET_IPV4>/32,DIRECT,no-resolve` and
+     `IP-CIDR6,<PLANET_IPV6>/128,DIRECT,no-resolve` — keep private/self-hosted
+     root IPs out of reusable skill files and supply them per deployment).
+   - Explicit ZeroTier virtual LAN CIDRs (`IP-CIDR,<ZEROTIER_SUBNET>,DIRECT,no-resolve`)
+     as a rule-layer fallback.
+2. **Local client TUN exclusion (never in shared remote subscriptions)**:
+   To avoid TUN double-NAT on UDP hole-punching and OS ARP-miss hijacking of
+   virtual subnets, configure `tun.endpoint-independent-nat: true` and add the
+   ZeroTier virtual subnets plus Planet root CIDRs to `tun.route-exclude-address`
+   in the **local client's TUN configuration** (for example, Clash Verge Rev
+   Settings → TUN → Route Exclude Address). Do not inject a `tun:` block into
+   the shared remote subscription (see guardrails below).
 
 ## Clash Verge Rev merge guardrails
 
