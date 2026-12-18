@@ -3155,3 +3155,373 @@ test('planUpdatedAt precedence across auth-only sync, historical quota_windows, 
   assert.equal(v2Stats.quotaWindows.series.find((s) => s.a === codexExpired).plan, 'Pro');
   assert.equal(JSON.stringify(v2Stats).includes('planUpdatedAt'), false);
 });
+
+test('deploy/backfill-unattributed.js CLI: list, dry-run, atomic apply with boundary merge, rollups, backup 0600, API reflection, idempotency, and validation', async (t) => {
+  const { spawnSync } = require('node:child_process');
+  const { DatabaseSync } = require('node:sqlite');
+
+  const scriptPath = path.resolve(__dirname, '../deploy/backfill-unattributed.js');
+  const tempRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'token-backfill-test-'));
+  t.after(() => fs.rmSync(tempRoot, { recursive: true, force: true }));
+
+  const dataDir = path.join(tempRoot, 'data');
+  const configDir = path.join(tempRoot, 'config');
+  const backupsDir = path.join(tempRoot, 'backups');
+  fs.mkdirSync(dataDir, { recursive: true, mode: 0o700 });
+  fs.mkdirSync(configDir, { recursive: true, mode: 0o700 });
+  fs.writeFileSync(path.join(configDir, 'users.json'), JSON.stringify({ users }, null, 2) + '\n', { mode: 0o600 });
+
+  const targetAcct = 'agy_112233445566';
+  const nowMs = Date.parse('2026-12-16T08:00:00Z');
+  const runCli = (args) => spawnSync(process.execPath, [scriptPath, ...args], {
+    encoding: 'utf8',
+    env: { ...process.env, TZ: 'Asia/Shanghai' }
+  });
+
+  // Seed realistic server state via /api/ingest (both pure unattributed days, a mid-day boundary day with overlapping+distinct models, another month, and another user)
+  const seedApp = await createApp({
+    users,
+    dataDir,
+    clientReleaseDir: path.join(tempRoot, 'client-release'),
+    now: () => nowMs
+  });
+  await seedApp.start(0);
+  const seedUrl = `http://127.0.0.1:${seedApp.server.address().port}`;
+  const ingest = (user, body) => fetch(seedUrl + '/api/ingest', {
+    method: 'POST',
+    headers: { Authorization: `Bearer ${user.token}`, 'content-type': 'application/json' },
+    body: JSON.stringify(body)
+  });
+
+  const resA = await ingest(users[0], {
+    ...payload('dev-win', 16500),
+    displayName: 'Win Desktop',
+    agyAccounts: {
+      version: 1,
+      accounts: {
+        [targetAcct]: { hint: 'ex***01@example.com', provider: 'antigravity', plan: 'Ultra', lastSeen: '2026-12-15T10:00:00Z' }
+      },
+      daily: [
+        {
+          date: '2026-11-30',
+          accounts: {
+            unattributed: {
+              tokens: 1000, cost: 0.01, messages: 2, cacheReadTokens: 100, cacheWriteTokens: 50, outputTokens: 150, unclassifiedTokens: 0,
+              perModel: { 'claude-opus-4-6': { tokens: 1000, cost: 0.01, cacheReadTokens: 100, cacheWriteTokens: 50, outputTokens: 150, unclassifiedTokens: 0 } }
+            }
+          }
+        },
+        {
+          date: '2026-12-12',
+          accounts: {
+            unattributed: {
+              tokens: 500, cost: 0.005, messages: 1, cacheReadTokens: 50, cacheWriteTokens: 10, outputTokens: 40, unclassifiedTokens: 5,
+              perModel: { 'claude-sonnet-4-6': { tokens: 500, cost: 0.005, cacheReadTokens: 50, cacheWriteTokens: 10, outputTokens: 40, unclassifiedTokens: 5 } }
+            }
+          }
+        },
+        {
+          date: '2026-12-13',
+          accounts: {
+            unattributed: {
+              tokens: 3000, cost: 0.03, messages: 5, cacheReadTokens: 600, cacheWriteTokens: 150, outputTokens: 450, unclassifiedTokens: 25,
+              perModel: {
+                'claude-opus-4-6': { tokens: 2000, cost: 0.02, cacheReadTokens: 400, cacheWriteTokens: 100, outputTokens: 300, unclassifiedTokens: 25 },
+                'gemini-2.5-pro': { tokens: 1000, cost: 0.01, cacheReadTokens: 200, cacheWriteTokens: 50, outputTokens: 150, unclassifiedTokens: 0 }
+              }
+            }
+          }
+        },
+        {
+          date: '2026-12-14',
+          accounts: {
+            unattributed: {
+              tokens: 2000, cost: 0.02, messages: 4, cacheReadTokens: 400, cacheWriteTokens: 100, outputTokens: 300, unclassifiedTokens: 50,
+              perModel: {
+                'claude-opus-4-6': { tokens: 1200, cost: 0.012, cacheReadTokens: 300, cacheWriteTokens: 80, outputTokens: 200, unclassifiedTokens: 20 },
+                'claude-sonnet-4-6': { tokens: 800, cost: 0.008, cacheReadTokens: 100, cacheWriteTokens: 20, outputTokens: 100, unclassifiedTokens: 30 }
+              }
+            },
+            [targetAcct]: {
+              tokens: 4000, cost: 0.04, messages: 7, cacheReadTokens: 800, cacheWriteTokens: 200, outputTokens: 500, unclassifiedTokens: 10,
+              perModel: {
+                'claude-opus-4-6': { tokens: 2500, cost: 0.025, cacheReadTokens: 500, cacheWriteTokens: 120, outputTokens: 300, unclassifiedTokens: 10 },
+                'gemini-3.1-pro': { tokens: 1500, cost: 0.015, cacheReadTokens: 300, cacheWriteTokens: 80, outputTokens: 200, unclassifiedTokens: 0 }
+              }
+            }
+          }
+        },
+        {
+          date: '2026-12-15',
+          accounts: {
+            [targetAcct]: {
+              tokens: 6000, cost: 0.06, messages: 9, cacheReadTokens: 1200, cacheWriteTokens: 300, outputTokens: 900, unclassifiedTokens: 0,
+              perModel: {
+                'claude-opus-4-6': { tokens: 6000, cost: 0.06, cacheReadTokens: 1200, cacheWriteTokens: 300, outputTokens: 900, unclassifiedTokens: 0 }
+              }
+            }
+          }
+        }
+      ]
+    }
+  });
+  assert.equal(resA.status, 200);
+
+  const resB = await ingest(users[1], {
+    ...payload('dev-other', 999),
+    agyAccounts: {
+      version: 1,
+      accounts: {},
+      daily: [
+        {
+          date: '2026-12-13',
+          accounts: {
+            unattributed: {
+              tokens: 999, cost: 0.0099, messages: 3, cacheReadTokens: 0, cacheWriteTokens: 0, outputTokens: 99, unclassifiedTokens: 0,
+              perModel: { 'claude-opus-4-6': { tokens: 999, cost: 0.0099, cacheReadTokens: 0, cacheWriteTokens: 0, outputTokens: 99, unclassifiedTokens: 0 } }
+            }
+          }
+        }
+      ]
+    }
+  });
+  assert.equal(resB.status, 200);
+  await seedApp.stop();
+
+  const dbPath = path.join(dataDir, 'history.sqlite');
+  const dumpAccountHistory = (sqliteFile) => {
+    const db = new DatabaseSync(sqliteFile, { readOnly: true });
+    try {
+      return db.prepare(
+        'SELECT user_id, device_id, account_key, kind, bucket, payload FROM account_history ORDER BY user_id, device_id, account_key, kind, bucket'
+      ).all().map((r) => ({ ...r, parsed: JSON.parse(r.payload) }));
+    } finally {
+      db.close();
+    }
+  };
+  const beforeSnapshot = dumpAccountHistory(dbPath);
+
+  // 1. --help exits 0 cleanly
+  const helpRes = runCli(['--help']);
+  assert.equal(helpRes.status, 0);
+  assert.match(helpRes.stdout, /--apply/);
+  assert.match(helpRes.stdout, /--list/);
+
+  // 2. --list output on temp history.sqlite (JSON + human)
+  const listJsonRes = runCli(['--list', '--data-dir', dataDir, '--json']);
+  assert.equal(listJsonRes.status, 0, listJsonRes.stderr);
+  const listData = JSON.parse(listJsonRes.stdout);
+  assert.equal(listData.mode, 'list');
+  assert.equal(listData.totalRows, 5);
+  assert.equal(listData.totalTokens, 1000 + 500 + 3000 + 2000 + 999);
+  assert.equal(listData.groups.length, 2);
+  const winGroup = listData.groups.find((g) => g.userId === 'user-a' && g.deviceId === 'dev-win');
+  assert.ok(winGroup);
+  assert.equal(winGroup.deviceName, 'Win Desktop');
+  assert.equal(winGroup.days, 4);
+  assert.deepEqual(winGroup.rows.map((r) => r.date), ['2026-11-30', '2026-12-12', '2026-12-13', '2026-12-14']);
+  assert.deepEqual(winGroup.rows.find((r) => r.date === '2026-12-14').existingAgyAccounts, [targetAcct]);
+  assert.deepEqual(winGroup.knownAgyAccounts, [{ id: targetAcct, hint: 'ex***01@example.com' }]);
+
+  const listHumanRes = runCli(['--list', '--user', 'user-a', '--data-dir', dataDir]);
+  assert.equal(listHumanRes.status, 0, listHumanRes.stderr);
+  assert.match(listHumanRes.stdout, /dev-win/);
+  assert.match(listHumanRes.stdout, /boundary: already has agy_112233445566/);
+  assert.equal(listHumanRes.stdout.includes('dev-other'), false);
+
+  // 3. Dry-run (default without --apply): accurate preview and strictly 0 DB changes + no backup dir
+  const dryArgs = [
+    '--user', 'user-a', '--device', 'dev-win', '--account', targetAcct,
+    '--from', '2026-12-13', '--to', '2026-12-14', '--data-dir', dataDir
+  ];
+  const dryJsonRes = runCli([...dryArgs, '--json']);
+  assert.equal(dryJsonRes.status, 0, dryJsonRes.stderr);
+  const dryData = JSON.parse(dryJsonRes.stdout);
+  assert.equal(dryData.mode, 'dry-run');
+  assert.equal(dryData.applied, false);
+  assert.equal(dryData.matchedRows, 2);
+  assert.equal(dryData.pureMoveCount, 1);
+  assert.equal(dryData.boundaryMergeCount, 1);
+  assert.equal(dryData.totalTokens, 5000);
+  assert.ok(Math.abs(dryData.totalCost - 0.05) < 1e-9);
+  assert.deepEqual(dryData.affectedMonths, ['2026-12']);
+  assert.equal(dryData.dates[0].date, '2026-12-13');
+  assert.equal(dryData.dates[0].boundaryMerge, false);
+  assert.equal(dryData.dates[1].date, '2026-12-14');
+  assert.equal(dryData.dates[1].boundaryMerge, true);
+  assert.equal(dryData.dates[1].mergedTokens, 6000);
+  assert.deepEqual(dryData.dates[1].mergedModels, ['claude-opus-4-6', 'claude-sonnet-4-6', 'gemini-3.1-pro']);
+
+  const dryHumanRes = runCli(dryArgs);
+  assert.equal(dryHumanRes.status, 0, dryHumanRes.stderr);
+  assert.match(dryHumanRes.stdout, /\[DRY-RUN\]/);
+  assert.match(dryHumanRes.stdout, /--apply/);
+  assert.equal(fs.existsSync(backupsDir), false, 'dry-run must not create backups dir');
+  assert.deepEqual(dumpAccountHistory(dbPath), beforeSnapshot, 'dry-run must make 0 DB changes');
+
+  // 4. --apply: moves 12/13, merges boundary 12/14, recomputes monthly rollups, creates 0600 backup
+  const applyRes = runCli([...dryArgs, '--apply', '--json']);
+  assert.equal(applyRes.status, 0, applyRes.stderr);
+  const applyData = JSON.parse(applyRes.stdout);
+  assert.equal(applyData.mode, 'apply');
+  assert.equal(applyData.applied, true);
+  assert.equal(applyData.noop, false);
+  assert.equal(applyData.matchedRows, 2);
+  assert.equal(applyData.pureMoveCount, 1);
+  assert.equal(applyData.boundaryMergeCount, 1);
+  assert.equal(applyData.totalTokens, 5000);
+  assert.ok(Math.abs(applyData.totalCost - 0.05) < 1e-9);
+  assert.ok(applyData.backupPath && fs.existsSync(applyData.backupPath));
+  assert.equal(path.dirname(applyData.backupPath), backupsDir);
+  assert.match(path.basename(applyData.backupPath), /^history-before-backfill-\d{8}-\d{6}(?:-[0-9a-f]{4})?\.sqlite$/);
+  assert.equal(fs.statSync(applyData.backupPath).mode & 0o777, 0o600, 'backup file must have 0600 permissions');
+  assert.equal(fs.statSync(backupsDir).mode & 0o777, 0o700, 'backups dir must have 0700 permissions');
+  // Backup file is a valid standalone SQLite snapshot containing the pre-backfill state
+  assert.deepEqual(dumpAccountHistory(applyData.backupPath), beforeSnapshot);
+
+  // Verify exact post-apply SQLite rows
+  const afterRows = dumpAccountHistory(dbPath);
+  const findRow = (uid, did, acct, kind, bucket) => afterRows.find(
+    (r) => r.user_id === uid && r.device_id === did && r.account_key === acct && r.kind === kind && r.bucket === bucket
+  )?.parsed;
+
+  // Moved unattributed days removed
+  assert.equal(findRow('user-a', 'dev-win', 'unattributed', 'daily', '2026-12-13'), undefined);
+  assert.equal(findRow('user-a', 'dev-win', 'unattributed', 'daily', '2026-12-14'), undefined);
+  // Out-of-range days and other users untouched
+  assert.equal(findRow('user-a', 'dev-win', 'unattributed', 'daily', '2026-12-12').tokens, 500);
+  assert.equal(findRow('user-a', 'dev-win', 'unattributed', 'daily', '2026-11-30').tokens, 1000);
+  assert.equal(findRow('user-a', 'dev-win', 'unattributed', 'monthly', '2026-11').tokens, 1000);
+  assert.equal(findRow('user-b', 'dev-other', 'unattributed', 'daily', '2026-12-13').tokens, 999);
+
+  // Pure moved day 2026-12-13
+  const day13 = findRow('user-a', 'dev-win', targetAcct, 'daily', '2026-12-13');
+  assert.equal(day13.date, '2026-12-13');
+  assert.equal(day13.tokens, 3000);
+  assert.ok(Math.abs(day13.cost - 0.03) < 1e-9);
+  assert.equal(day13.messages, 5);
+  assert.equal(day13.cacheReadTokens, 600);
+  assert.equal(day13.cacheWriteTokens, 150);
+  assert.equal(day13.outputTokens, 450);
+  assert.equal(day13.unclassifiedTokens, 25);
+  assert.equal(day13.perModel['claude-opus-4-6'].tokens, 2000);
+  assert.equal(day13.perModel['gemini-2.5-pro'].tokens, 1000);
+
+  // Boundary merged day 2026-12-14 (overlapping claude-opus-4-6 + distinct claude-sonnet-4-6 & gemini-3.1-pro)
+  const day14 = findRow('user-a', 'dev-win', targetAcct, 'daily', '2026-12-14');
+  assert.equal(day14.date, '2026-12-14');
+  assert.equal(day14.tokens, 6000);
+  assert.ok(Math.abs(day14.cost - 0.06) < 1e-9);
+  assert.equal(day14.messages, 11);
+  assert.equal(day14.cacheReadTokens, 1200);
+  assert.equal(day14.cacheWriteTokens, 300);
+  assert.equal(day14.outputTokens, 800);
+  assert.equal(day14.unclassifiedTokens, 60);
+  assert.equal(day14.perModel['claude-opus-4-6'].tokens, 3700);
+  assert.ok(Math.abs(day14.perModel['claude-opus-4-6'].cost - 0.037) < 1e-9);
+  assert.equal(day14.perModel['claude-opus-4-6'].cacheReadTokens, 800);
+  assert.equal(day14.perModel['claude-opus-4-6'].cacheWriteTokens, 200);
+  assert.equal(day14.perModel['claude-opus-4-6'].outputTokens, 500);
+  assert.equal(day14.perModel['claude-opus-4-6'].unclassifiedTokens, 30);
+  assert.equal(day14.perModel['claude-sonnet-4-6'].tokens, 800);
+  assert.equal(day14.perModel['gemini-3.1-pro'].tokens, 1500);
+
+  // Recomputed 2026-12 monthly rollups for BOTH unattributed (partial remaining: 500) and targetAcct (3000 + 6000 + 6000 = 15000)
+  const unattrMonth12 = findRow('user-a', 'dev-win', 'unattributed', 'monthly', '2026-12');
+  assert.equal(unattrMonth12.month, '2026-12');
+  assert.equal(unattrMonth12.tokens, 500);
+  assert.ok(Math.abs(unattrMonth12.cost - 0.005) < 1e-9);
+
+  const targetMonth12 = findRow('user-a', 'dev-win', targetAcct, 'monthly', '2026-12');
+  assert.equal(targetMonth12.month, '2026-12');
+  assert.equal(targetMonth12.tokens, 15000);
+  assert.ok(Math.abs(targetMonth12.cost - 0.15) < 1e-9);
+  assert.equal(targetMonth12.messages, 25);
+  assert.equal(targetMonth12.perModel['claude-opus-4-6'].tokens, 2000 + 3700 + 6000);
+  assert.equal(targetMonth12.perModel['gemini-2.5-pro'].tokens, 1000);
+  assert.equal(targetMonth12.perModel['claude-sonnet-4-6'].tokens, 800);
+  assert.equal(targetMonth12.perModel['gemini-3.1-pro'].tokens, 1500);
+
+  // 5. Idempotency: second --apply is a clean 0-row no-op and creates no extra backup
+  const backupFilesBefore = fs.readdirSync(backupsDir);
+  const secondApplyRes = runCli([...dryArgs, '--apply', '--json']);
+  assert.equal(secondApplyRes.status, 0, secondApplyRes.stderr);
+  const secondData = JSON.parse(secondApplyRes.stdout);
+  assert.equal(secondData.applied, false);
+  assert.equal(secondData.noop, true);
+  assert.equal(secondData.matchedRows, 0);
+  assert.equal(secondData.backupPath, null);
+  assert.deepEqual(fs.readdirSync(backupsDir), backupFilesBefore);
+  assert.deepEqual(dumpAccountHistory(dbPath), afterRows);
+
+  // 6. Emptying the last unattributed day in 2026-12 deletes the 2026-12 unattributed monthly rollup (while keeping 2026-11)
+  const applyRestRes = runCli([
+    '--user', 'user-a', '--device', 'dev-win', '--account', targetAcct,
+    '--from', '2026-12-12', '--to', '2026-12-12', '--apply', '--no-backup', '--data-dir', dataDir
+  ]);
+  assert.equal(applyRestRes.status, 0, applyRestRes.stderr);
+  assert.match(applyRestRes.stdout, /systemctl restart token-usage\.service && systemctl start token-usage-cf-push\.service/);
+  const finalRows = dumpAccountHistory(dbPath);
+  const findFinal = (uid, did, acct, kind, bucket) => finalRows.find(
+    (r) => r.user_id === uid && r.device_id === did && r.account_key === acct && r.kind === kind && r.bucket === bucket
+  )?.parsed;
+  assert.equal(findFinal('user-a', 'dev-win', 'unattributed', 'daily', '2026-12-12'), undefined);
+  assert.equal(findFinal('user-a', 'dev-win', 'unattributed', 'monthly', '2026-12'), undefined);
+  assert.equal(findFinal('user-a', 'dev-win', 'unattributed', 'monthly', '2026-11').tokens, 1000);
+  assert.equal(findFinal('user-a', 'dev-win', targetAcct, 'monthly', '2026-12').tokens, 15500);
+
+  // 7. Restart server from backfilled dataDir and verify /api/public/stats & /api/public/monthly-share reflect exact backfilled totals
+  const restarted = await createApp({
+    users,
+    dataDir,
+    clientReleaseDir: path.join(tempRoot, 'client-release'),
+    now: () => nowMs
+  });
+  await restarted.start(0);
+  t.after(() => restarted.stop());
+  const baseUrl = `http://127.0.0.1:${restarted.server.address().port}`;
+
+  const pubStats = await (await fetch(baseUrl + '/api/public/stats')).json();
+  const userADailyAcct = pubStats.history['user-a'].accounts.daily[targetAcct];
+  assert.deepEqual(userADailyAcct.map((r) => [r.date, r.tokens]), [
+    ['2026-12-12', 500],
+    ['2026-12-13', 3000],
+    ['2026-12-14', 6000],
+    ['2026-12-15', 6000]
+  ]);
+  const userADailyUnattr = pubStats.history['user-a'].accounts.daily.unattributed;
+  assert.deepEqual(userADailyUnattr.map((r) => [r.date, r.tokens]), [['2026-11-30', 1000]]);
+  const userADev = pubStats.users.find((u) => u.id === 'user-a').devices[0];
+  assert.equal(userADev.accountHistory[targetAcct].find((r) => r.month === '2026-12').tokens, 15500);
+  assert.equal(userADev.accountHistory.unattributed.find((r) => r.month === '2026-12'), undefined);
+
+  const shareDec = await (await fetch(`${baseUrl}/api/public/monthly-share?account=${targetAcct}&month=2026-12`)).json();
+  assert.equal(shareDec.totalTokens, 15500);
+  assert.ok(Math.abs(shareDec.totalCostUsd - 0.155) < 1e-6);
+  assert.equal(shareDec.members.length, 1);
+  assert.equal(shareDec.members[0].id, 'user-a');
+  assert.equal(shareDec.members[0].tokens, 15500);
+  assert.equal(shareDec.members[0].models['claude-opus-4-6'], 11700);
+  assert.equal(shareDec.members[0].models['claude-sonnet-4-6'], 1300);
+  assert.equal(shareDec.members[0].models['gemini-2.5-pro'], 1000);
+  assert.equal(shareDec.members[0].models['gemini-3.1-pro'], 1500);
+
+  // 8. Strict argument validation (all must exit non-zero with clear message and leave DB untouched)
+  const invalidCases = [
+    ['--user', 'user-a', '--device', 'dev-win', '--account', 'codex_112233445566', '--from', '2026-12-13', '--to', '2026-12-14', '--data-dir', dataDir],
+    ['--user', 'user-a', '--device', 'dev-win', '--account', 'unattributed', '--from', '2026-12-13', '--to', '2026-12-14', '--data-dir', dataDir],
+    ['--user', 'user-a', '--device', 'dev-win', '--account', 'agy_ABCDEF123456', '--from', '2026-12-13', '--to', '2026-12-14', '--data-dir', dataDir],
+    ['--user', 'user-a', '--device', 'dev-win', '--account', targetAcct, '--from', '2026-02-30', '--to', '2026-12-14', '--data-dir', dataDir],
+    ['--user', 'user-a', '--device', 'dev-win', '--account', targetAcct, '--from', '2026-12-15', '--to', '2026-12-14', '--data-dir', dataDir],
+    ['--user', 'UserA', '--device', 'dev-win', '--account', targetAcct, '--from', '2026-12-13', '--to', '2026-12-14', '--data-dir', dataDir],
+    ['--user', 'ghost-user', '--device', 'dev-win', '--account', targetAcct, '--from', '2026-12-13', '--to', '2026-12-14', '--data-dir', dataDir],
+    ['--list', '--apply', '--data-dir', dataDir],
+    ['--user', 'user-a', '--device', 'dev-win', '--account', targetAcct, '--from', '2026-12-13', '--to', '2026-12-14', '--data-dir', path.join(tempRoot, 'missing-dir')]
+  ];
+  for (const args of invalidCases) {
+    const res = runCli(args);
+    assert.notEqual(res.status, 0, `expected non-zero exit for ${args.join(' ')}`);
+    assert.match(res.stderr, /Error:/);
+  }
+  assert.equal(fs.existsSync(path.join(tempRoot, 'missing-dir')), false, 'missing data-dir must not be created');
+});

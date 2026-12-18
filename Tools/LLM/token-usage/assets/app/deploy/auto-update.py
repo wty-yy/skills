@@ -693,6 +693,9 @@ def run_verification_gate(staging_root: Path, client_raw_files: dict, live_root:
         raise VerificationError('No deploy/*.py files found in staged app')
     _run_checked([py_bin, '-m', 'py_compile', *[str(p) for p in deploy_py]], staging_root, verify_env, 60, 'deploy py_compile')
 
+    for deploy_js in sorted((staging_root / 'deploy').glob('*.js')):
+        _run_checked([node_bin, '--check', str(deploy_js)], staging_root, verify_env, 30, f'deploy syntax check ({deploy_js.name})')
+
     client_work = tmp_base / 'client-test-work'
     client_work.mkdir(parents=True, exist_ok=True)
     for name in sorted(client_raw_files.keys()):

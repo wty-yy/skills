@@ -42,7 +42,7 @@ TZ=Asia/Shanghai runtime/bin/node --test tests/*.test.js
 | `data/client-versions.json` | 按用户与设备记录客户端经 `x-token-usage-client-version` 上报的版本哈希（权限 `600`，稳态零磁盘写，设备删除时清理） |
 | `data/agy-accounts-private.json` | 仅服务端本地可见的 AGY/Codex 账号脱敏提示、`plan`/`planUpdatedAt` 单调新鲜度与活跃记录（权限 `600`，私有 `hint` 字段绝不直接公开，仅在未设别名时经脱敏校验后投影为公开 `alias`） |
 | `client-release/` | 供客户端自动更新拉取的 `.cjs` 脚本与规范 `manifest.json`（目录 `755`、文件 `644`，服务端按 5 秒 stat 缓存热加载） |
-| `deploy/` | 单元文件（含 `*-update.{service,timer}`）、证书重载、验证、备份、Cloudflare 推送及自动更新脚本（`auto-update.py`） |
+| `deploy/` | 单元文件（含 `*-update.{service,timer}`）、证书重载、验证、备份、Cloudflare 推送、自动更新脚本（`auto-update.py`）与追踪前未归属 AGY 历史回填 CLI（`backfill-unattributed.js`） |
 | `backups/` | 最近 30 份每日备份（包含用户密钥）与单槽自动更新回滚快照 `backups/auto-rollback/` |
 
 服务端配置示例为 `{"users":[{"id":"alice","name":"Alice","token":"保留已有随机密钥","devices":{"laptop":"笔记本"}}]}`。不把该示例覆盖到已有配置；用户名称与设备别名可分别编辑。
@@ -125,7 +125,7 @@ runtime/bin/node deploy/verify.js
 
 `POST /api/ingest` 可携带 `displayName`，服务端保留不超过 80 个字符的展示名称。改名不改变设备 ID；未携带该字段的后续上传保留已有名称。展示优先级为管理员 `devices` 别名、客户端名称、匿名设备编号。设备删除也清除对应名称。
 
-网页参考 Tokscale 资料页，提供 Usage（用量）/ Models（模型）/ Monthly share（月度占比，仅总览）三个页签、统一自定义 `.ui-select` 下拉菜单（覆盖全部筛选器、热力图色板色块与支持 `<optgroup>` 分类的月度占比范围选择）、时间范围、2D/3D 贡献图、单日明细、曲线与 Token mix（旧链接 `?tab=quota` 自动回退至有效页签并清理冗余查询参数）。前端同时兼容 `schemaVersion` v1/v2 公开统计数据，采用零空闲重绘设计（2D 模式下完全停止 `requestAnimationFrame` 且延迟构建 `#heat-3d` SVG，交互时按需增量 diff，结合 `content-visibility: auto` 降低空闲 CPU/GPU 占用）。SQLite `quota_windows`（60 天保留 + 抗时钟抖动单调合并）与 `public-data.js` 紧凑投影提供的 AGY / Codex 5h 与 7d 官方配额信息直接内联呈现于顶部 `.profile-card`（按 `groups.json` 优先顺序最多内联展示 3 枚配额胶囊，超出项收敛至 `+N 更多` 浮层弹窗，点击可直接跳转至月度占比并自动切到该账号最近有数据的月份；当同一脱敏邮箱同时出现在内联胶囊、趋势图或 `#chart-quota-overlay` 下拉且分属 AGY/Codex 时，自动追加 `· AGY` / `· Codex` 消歧，无重名时保持极简）、「用量」趋势图（支持 Codex/AGY 自动或按账号叠加）与「月度占比」视图中：包括 7 天官方重置周期色带标注、周期/日期悬浮提示以及紧凑内联实时 `5h / 7d` 配额状态胶囊（仅展示当前未过期窗口的用量百分比与重置时间，按阈值区分正常/预警/告急色标）。月度占比页签将快捷范围按 `AGY` / `Codex` / `其他` 分类行展示并附带套餐等级徽标（`Ultra`/`Pro`/`Pro Lite`/`Plus`/`Free`），`#share-scope` 下拉同步按 `<optgroup>` 分组，同时按所选月份动态隐藏当月 0 Token 的账号（切换历史月份时自动浮现该月有消耗的账号并回退失效范围），支持预设家庭组、脱敏 AGY/Codex 账号以及前端临时自由勾选任意成员，展示汇总卡片、堆叠占比条、成员占比明细表与一键复制月度账单。单用户与总览趋势图在按「账号」分组时同时覆盖 AGY 与 Codex 账号并联动「工具」筛选（如筛选 `Antigravity` 或 `Codex`）。2D 贡献图在窄屏/手机端默认自动滚动至最右侧最新日期并吸顶显示左侧星期栏；3D 贡献图使用透视轨道相机，支持拖拽旋转、滚轮/双指缩放、平移与双击/按钮复位。历史中未提供的 Token 拆分标为未分类，不补造数值。Figtree 字体随附 OFL 许可证。
+网页参考 Tokscale 资料页，提供 Usage（用量）/ Models（模型）/ Monthly share（月度占比，仅总览）三个页签、统一自定义 `.ui-select` 下拉菜单（覆盖全部筛选器、热力图色板色块与支持 `<optgroup>` 分类的月度占比范围选择）、时间范围、2D/3D 贡献图、单日明细、曲线与 Token mix（旧链接 `?tab=quota` 自动回退至有效页签并清理冗余查询参数）。前端同时兼容 `schemaVersion` v1/v2 公开统计数据，采用零空闲重绘设计（2D 模式下完全停止 `requestAnimationFrame` 且延迟构建 `#heat-3d` SVG，交互时按需增量 diff，结合 `content-visibility: auto` 降低空闲 CPU/GPU 占用）。SQLite `quota_windows`（60 天保留 + 抗时钟抖动单调合并）与 `public-data.js` 紧凑投影提供的 AGY / Codex 5h 与 7d 官方配额信息直接内联呈现于顶部 `.profile-card`（按 `groups.json` 优先顺序最多内联展示 3 枚配额胶囊，每枚内联胶囊统一显示 `· AGY` / `· Codex` 标识，超出项收敛至 `+N 更多` 浮层弹窗，点击可直接跳转至月度占比并自动切到该账号最近有数据的月份；趋势图与 `#chart-quota-overlay` 在同邮箱跨 AGY/Codex 重名时自动追加 `· AGY` / `· Codex` 消歧）、「用量」趋势图（支持 Codex/AGY 自动或按账号叠加）与「月度占比」视图中：包括 7 天官方重置周期色带标注、周期条/详情栏、周期/日期悬浮提示以及紧凑内联实时 `5h / 7d` 配额状态胶囊——所有剩余配额百分比统一显式标注 `剩`（中文，如 `7d 剩 78.3%`、`100%`、`0%`）/ `left`（英文，如 `7d 78.3% left`）以明确方向并按阈值区分正常/预警/告急色标。月度占比页签将快捷范围按 `AGY` / `Codex` / `其他` 分类行展示并附带套餐等级徽标（`Ultra`/`Pro`/`Pro Lite`/`Plus`/`Free`），`#share-scope` 下拉同步按 `<optgroup>` 分组，同时按所选月份动态隐藏当月 0 Token 的账号（切换历史月份时自动浮现该月有消耗的账号并回退失效范围），支持预设家庭组、脱敏 AGY/Codex 账号以及前端临时自由勾选任意成员，展示汇总卡片、堆叠占比条、成员占比明细表与一键复制月度账单；当处于 AGY 账号视图且成员该月存在启用账号追踪前的 `unattributed` 用量时，在范围栏下方展示紧凑单行说明 `#share-unattributed-note`（无未归属数据时隐藏），并在所选 7 天周期详情栏附带 `+... 未归属` / `+... unattributed` 徽标。单用户与总览趋势图在按「账号」分组时同时覆盖 AGY 与 Codex 账号并联动「工具」筛选（如筛选 `Antigravity` 或 `Codex`）。2D 贡献图在窄屏/手机端默认自动滚动至最右侧最新日期并吸顶显示左侧星期栏；3D 贡献图使用透视轨道相机，支持拖拽旋转、滚轮/双指缩放、平移与双击/按钮复位。历史中未提供的 Token 拆分标为未分类，不补造数值。Figtree 字体随附 OFL 许可证。
 
 设备筛选默认全部设备，选择后汇总、历史图表和模型列表均限定到该设备；公开设备历史来自按用户和设备隔离的归档。设备列表 `#devices-list` 依据 `/api/public/stats` 返回的 `latestClientVersion` 与设备 `clientVersion` 展示版本状态徽标（最新为 `v<8位hex>`，落后时附带 `待更新`，未上报版本头的旧采集器标记 `旧版`）。分享链接保留筛选。趋势图 Token 坐标和提示默认用 K/M/B。页面默认选择近30天，趋势图默认显示每日用量。总览趋势图提供 `#chart-group` 分组选择器支持在「用户」与「账号」视图间切换（同时支持 AGY 与 Codex 账号、联动 `工具` 供应商筛选、本地持久化并支持图例单项切换、`全不选`/`全部显示` 一键切换，单账号视图同步联动 7 天官方重置色带）；按用户绘制独立曲线时，每条曲线的高度对应该用户用量，颜色在曲线、图例、悬浮提示和单日明细中保持一致，悬浮提示列出当天总量与各用户用量；单用户页面支持按模型、按设备、按工具或按账号（AGY/Codex）分组展示趋势曲线，并可叠加工具筛选。趋势图下方图例支持点击切换各系列（用户、账号、设备、模型或工具）的当前显示状态，隐藏系列时自动重算纵轴刻度、范围合计与悬浮提示，并提供「全部显示」一键恢复。费用模式显示对应费用。总览单日明细在「工具与模型」上方列出各用户当天的 Token 用量。手机可点按趋势图查看该日期的提示及单日明细，抬手后提示保留，点按图表外部关闭；纵向滑动仍用于页面滚动。模型表默认按 Token 降序，点击表头切换字段与升降序。
 
@@ -152,8 +152,34 @@ runtime/bin/node deploy/verify.js
 ### 服务端自动更新（`deploy/auto-update.py`）
 
 - **定时与低开销探测**：`token-usage-update.timer` 默认每 6 小时触发一次（`OnCalendar=00/6:15:00`、`RandomizedDelaySec=300`、`Persistent=true`），由 `token-usage-update.service`（`Type=oneshot`、`Nice=15`、`IOSchedulingClass=idle`、`MemoryHigh=256M`、`TimeoutStartSec=300`、`UMask=0077`）执行 `deploy/auto-update.py`。脚本将上次 `etag`、`lastAppliedSha` 与 `lastFailedSha` 持久化至 `data/auto-update-state.json`（`0600`），通过 GitHub API 携带 `If-None-Match` 检查 `wty-yy/skills` 的 `Tools/LLM/token-usage/assets` 最新提交；无变更时返回 `304 Not Modified` 直接退出，不拉取代码也不重启服务。
-- **沙箱门禁、差分应用与自动回滚**：发现新提交后通过 `git` 稀疏浅克隆（失败时自动回退 codeload tarball）拉取 `assets/`，在临时沙箱完成 `cf-worker.mjs` 域名替换与 `upstream.tar.xz` 校验，依次通过 `tests/*.test.js`、`tests/cf-push.test.py`、`deploy/*.py` `py_compile` 及客户端语法/单测门禁后按文件 diff 应用，并严格保护 `config/`、`data/`、`deploy/{tls,acme,reload-tls.sh,*.service,*.timer}`、`runtime/`、`backups/`。若仅客户端变更，只原子更新 `client-release/` 而不重启 Hub；若服务端或 `vendor/` 变更，先写入单槽回滚备份 `backups/auto-rollback/`，应用后重启 `token-usage.service`、等待 `/api/health` 200、触发 `token-usage-cf-push.service` 并运行 `deploy/verify.js`，任一步失败即自动回滚恢复服务并记录 `lastFailedSha`。
+- **沙箱门禁、差分应用与自动回滚**：发现新提交后通过 `git` 稀疏浅克隆（失败时自动回退 codeload tarball）拉取 `assets/`，在临时沙箱完成 `cf-worker.mjs` 域名替换与 `upstream.tar.xz` 校验，依次通过 `tests/*.test.js`、`tests/cf-push.test.py`、`deploy/*.py` `py_compile`、`deploy/*.js` `node --check` 及客户端语法/单测门禁后按文件 diff 应用，并严格保护 `config/`、`data/`、`deploy/{tls,acme,reload-tls.sh,*.service,*.timer}`、`runtime/`、`backups/`。若仅客户端变更，只原子更新 `client-release/` 而不重启 Hub；若服务端或 `vendor/` 变更，先写入单槽回滚备份 `backups/auto-rollback/`，应用后重启 `token-usage.service`、等待 `/api/health` 200、触发 `token-usage-cf-push.service` 并运行 `deploy/verify.js`，任一步失败即自动回滚恢复服务并记录 `lastFailedSha`。
 - **运维开关与测试**：支持 `--check-only`、`--dry-run`、`--force`、`--source-dir`；环境变量 `AUTO_UPDATE_DISABLED=1` 可临时关闭自动更新。在服务端目录执行 `python3 tests/auto-update.test.py` 验证离线全流程与失败回滚。
+
+### 追踪前未归属 AGY 历史回填（`deploy/backfill-unattributed.js`）
+
+当某台设备在启用账号追踪前已确认仅使用单一 Antigravity 账号，且对应日期历史落在 `account_history` 的 `unattributed` 中时，管理员可在服务端使用 `deploy/backfill-unattributed.js`（由 `manage.py server` 与 `auto-update.py` 自动部署）安全归并到指定 `agy_<12位hex>` 账号：
+
+```bash
+cd "$ROOT"
+# 1. 只读列出当前所有 unattributed (user, device, date) 记录及已识别 AGY 账号（无需猜测设备 ID）
+runtime/bin/node deploy/backfill-unattributed.js --list
+
+# 2. 默认 dry-run 预览（严格只读、零写入，核对日期、Token/费用合计、边界日合并与影响月份）
+runtime/bin/node deploy/backfill-unattributed.js \
+  --user <user-id> --device <device-id> --account agy_xxxxxxxxxxxx \
+  --from 2026-12-13 --to 2026-12-14
+
+# 3. 确认无误后加 --apply 提交（默认先以 VACUUM INTO 写入 0600 备份 backups/history-before-backfill-<YYYYMMDD-HHMMSS>.sqlite）
+runtime/bin/node deploy/backfill-unattributed.js \
+  --user <user-id> --device <device-id> --account agy_xxxxxxxxxxxx \
+  --from 2026-12-13 --to 2026-12-14 --apply
+
+# 4. 刷新服务端内存缓存与 Cloudflare KV 快照
+systemctl restart token-usage.service && systemctl start token-usage-cf-push.service
+```
+
+- **安全与幂等**：默认 dry-run 零写入，支持 `--json`、`--data-dir <dir>` 与 `--no-backup`；严格校验 `--user`（对照 `config/users.json`）、`--account`（仅接受 `/^agy_[0-9a-f]{12}$/`，拒绝 `codex_*`）、日期合法性与 `--from <= --to`。
+- **原子合并与月汇总重算**：`--apply` 在单个 `BEGIN IMMEDIATE ... COMMIT` 事务内迁移纯 `unattributed` 日记录，对追踪启用当天的边界日通过 `mergeAccountRows` 累加 Token 拆分与 `perModel` 明细，并按受影响月份从剩余日记录重算 `unattributed`（若当月已清零则删除月汇总）与目标 `agy_*` 账号的 `monthly` 汇总；重复执行为 0 行幂等 no-op。
 
 服务端在 HTML 的脚本和样式 URL 中加入内容摘要版本号。保留该机制，避免 CDN 或浏览器混用新版 HTML 和旧版资源。
 

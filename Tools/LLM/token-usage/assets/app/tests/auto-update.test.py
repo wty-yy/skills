@@ -380,6 +380,51 @@ class AutoUpdateTests(unittest.TestCase):
             )
             self.assertFalse((live_root / 'data/auto-update-state.json').exists())
 
+    def test_deploys_backfill_script_and_preserves_operations_md(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            live_root, source_root, _ = _make_live_and_source(Path(tmp))
+            source_backfill = source_root / 'assets/app/deploy/backfill-unattributed.js'
+            self.assertTrue(source_backfill.is_file())
+            expected_bytes = source_backfill.read_bytes()
+
+            # Simulate an older VPS deployment that does not yet have deploy/backfill-unattributed.js
+            live_backfill = live_root / 'deploy/backfill-unattributed.js'
+            live_backfill.unlink(missing_ok=True)
+            self.assertFalse(live_backfill.exists())
+
+            sha1 = '6666666666666666666666666666666666666666'
+            rc = auto_update.main([
+                '--source-dir', str(source_root),
+                '--commit', sha1,
+                '--root', str(live_root),
+                '--skip-systemd'
+            ])
+            self.assertEqual(rc, 0)
+            self.assertTrue(live_backfill.is_file())
+            self.assertEqual(live_backfill.read_bytes(), expected_bytes)
+            self.assertEqual(stat.S_IMODE(live_backfill.stat().st_mode), 0o644)
+            self.assertEqual(auto_update.read_state(live_root)['lastAppliedSha'], sha1)
+
+            # Preserved deploy/operations.md and runtime files stay completely untouched
+            self.assertEqual((live_root / 'deploy/operations.md').read_text(encoding='utf-8'), '# Instance Operations Sentinel\n')
+            self.assertEqual((live_root / 'deploy/token-usage.service').read_text(encoding='utf-8'), '[Unit]\nDescription=sentinel\n')
+            self.assertEqual((live_root / 'deploy/tls/key.pem').read_text(encoding='utf-8'), 'sentinel-tls-key\n')
+            self.assertEqual((live_root / 'config/users.json').read_text(encoding='utf-8'), '{"users":[{"id":"sentinel"}]}\n')
+            self.assertEqual((live_root / 'data/history.sqlite').read_bytes(), b'sentinel-sqlite-bytes')
+
+            # Syntax error in staged deploy/backfill-unattributed.js fails verification gate without touching live script
+            source_backfill.write_text('function broken( {\n', encoding='utf-8')
+            sha2 = '7777777777777777777777777777777777777777'
+            rc_bad = auto_update.main([
+                '--source-dir', str(source_root),
+                '--commit', sha2,
+                '--root', str(live_root),
+                '--skip-systemd'
+            ])
+            self.assertEqual(rc_bad, 1)
+            self.assertEqual(live_backfill.read_bytes(), expected_bytes)
+            self.assertEqual(auto_update.read_state(live_root)['lastFailedSha'], sha2)
+
 
 if __name__ == '__main__':
     unittest.main()

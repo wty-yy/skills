@@ -831,4 +831,4 @@ class HistoryArchive {
   }
 }
 
-module.exports = { HistoryArchive };
+module.exports = { HistoryArchive, mergeAccountRows };

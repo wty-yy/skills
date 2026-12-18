@@ -2501,6 +2501,21 @@ h1 {
   font-weight: 600;
 }
 
+.quota-cycle-detail-unattr {
+  display: inline-flex;
+  align-items: center;
+  height: 18px;
+  padding: 0 6px;
+  border-radius: 999px;
+  background: var(--bg-hover);
+  border: 1px solid var(--border-subtle);
+  color: var(--text-muted);
+  font-size: 10.5px;
+  font-weight: 500;
+  line-height: 1;
+  white-space: nowrap;
+}
+
 .quota-cycle-detail-members {
   display: inline-flex;
   align-items: center;
@@ -3303,6 +3318,40 @@ tbody tr:hover {
 .share-scope-pill.active .share-scope-tag {
   color: var(--accent-text);
   background: rgba(59, 130, 246, 0.14);
+}
+
+.share-unattributed-note {
+  display: flex;
+  align-items: flex-start;
+  gap: 7px;
+  padding: 7px 20px;
+  background: rgba(148, 163, 184, 0.045);
+  border-bottom: 1px solid var(--border-subtle);
+  color: var(--text-secondary);
+  font-size: 12px;
+  line-height: 1.5;
+  font-variant-numeric: tabular-nums;
+}
+
+[data-theme="light"] .share-unattributed-note {
+  background: rgba(15, 23, 42, 0.025);
+}
+
+.share-unattributed-note-icon {
+  width: 13px;
+  height: 13px;
+  margin-top: 2.5px;
+  color: var(--text-muted);
+  flex-shrink: 0;
+}
+
+.share-unattributed-note-text {
+  min-width: 0;
+}
+
+.share-unattributed-note strong {
+  color: var(--text-primary);
+  font-weight: 600;
 }
 
 .share-member-picker {
@@ -4504,6 +4553,15 @@ footer > div {
     padding: 10px 14px;
   }
 
+  .share-unattributed-note {
+    padding: 7px 14px;
+    font-size: 11px;
+  }
+
+  .share-unattributed-note-icon {
+    margin-top: 2px;
+  }
+
   .share-stats {
     grid-template-columns: repeat(2, minmax(0, 1fr));
   }
@@ -4699,6 +4757,8 @@ html.theme-transitioning .quota-live-pill,
 html.theme-transitioning .quota-more-trigger,
 html.theme-transitioning .quota-cycle-chip,
 html.theme-transitioning .quota-cycle-detail,
+html.theme-transitioning .quota-cycle-detail-unattr,
+html.theme-transitioning .share-unattributed-note,
 html.theme-transitioning .nav-indicator,
 html.theme-transitioning .seg-indicator {
   transition: background-color 180ms ease-out, border-color 180ms ease-out, color 180ms ease-out !important;

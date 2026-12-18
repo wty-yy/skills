@@ -2859,10 +2859,74 @@ function computeMonthlyShareReport(scope, month, clientFilter) {
   const dailyAvgTokens = elapsedDays > 0 ? totalTokens / elapsedDays : 0;
   const dailyAvgCost = elapsedDays > 0 ? totalCostUsd / elapsedDays : 0;
 
+  const hasAgyAccount = mode === 'accounts' && accountIds.some((id) => accountProvider(id) === 'antigravity');
+  let unattributedSummary = null;
+  if (hasAgyAccount) {
+    let unattrTotalTokens = 0;
+    let unattrTotalCost = 0;
+    const unattrUsers = [];
+    const unattrDailyByDate = new Map();
+    const userMap = new Map((state.data.users || []).map((u) => [u.id, u]));
+    for (const member of members) {
+      const user = userMap.get(member.id);
+      if (!user) continue;
+      let uTokens = 0;
+      let uCost = 0;
+      for (const dev of user.devices || []) {
+        const row = (dev.accountHistory?.unattributed || []).find((r) => r.month === month);
+        if (!row) continue;
+        uTokens += row.tokens || 0;
+        uCost += row.cost || 0;
+      }
+      const dailyRowsUnattr = state.data.history?.[user.id]?.accounts?.daily?.unattributed || [];
+      let dailyTokSum = 0;
+      let dailyCostSum = 0;
+      for (const dRow of dailyRowsUnattr) {
+        if (typeof dRow?.date !== 'string' || !dRow.date.startsWith(monthPrefix)) continue;
+        const tok = dRow.tokens || 0;
+        const cost = dRow.cost || 0;
+        if (!(tok > 0 || cost > 0)) continue;
+        dailyTokSum += tok;
+        dailyCostSum += cost;
+        let bucket = unattrDailyByDate.get(dRow.date);
+        if (!bucket) {
+          bucket = { tokens: 0, cost: 0, byUser: Object.create(null) };
+          unattrDailyByDate.set(dRow.date, bucket);
+        }
+        bucket.tokens += tok;
+        bucket.cost += cost;
+        const prevUser = bucket.byUser[user.id];
+        if (prevUser) {
+          prevUser.tokens += tok;
+          prevUser.cost += cost;
+        } else {
+          bucket.byUser[user.id] = { tokens: tok, cost };
+        }
+      }
+      if (uTokens <= 0 && dailyTokSum > 0) {
+        uTokens = dailyTokSum;
+        uCost = dailyCostSum;
+      }
+      if (uTokens > 0) {
+        unattrTotalTokens += uTokens;
+        unattrTotalCost += uCost;
+        unattrUsers.push({ id: user.id, name: user.name, tokens: uTokens, costUsd: uCost });
+      }
+    }
+    unattrUsers.sort((a, b) => (b.tokens - a.tokens) || (b.costUsd - a.costUsd) || a.name.localeCompare(b.name));
+    unattributedSummary = {
+      tokens: unattrTotalTokens,
+      costUsd: unattrTotalCost,
+      users: unattrUsers,
+      dailyByDate: unattrDailyByDate
+    };
+  }
+
   return {
     mode, scopeLabel, badge, provider: accountProviderVal, planTag, month, clientFilter,
     totalTokens, totalCostUsd, memberCount: members.length, deviceCount, members,
-    dailyRows, elapsedDays, activeDays, dailyAvgTokens, dailyAvgCost, peakTokenDay, peakCostDay
+    dailyRows, elapsedDays, activeDays, dailyAvgTokens, dailyAvgCost, peakTokenDay, peakCostDay,
+    unattributedSummary
   };
 }
 
@@ -2908,8 +2972,13 @@ function renderShareScopePills(groups, accounts, nowSec = Math.floor(Date.now() 
       ? `<span class="share-plan-tag ${planTierClass(planTag)}">${esc(planTag)}</span>`
       : '';
     const liveBadge = primaryLiveQuotaBadge(a.id, nowSec);
+    const remText = liveBadge
+      ? (state.lang === 'zh'
+        ? `剩 ${formatQuotaPct(liveBadge.remPct)}`
+        : `${formatQuotaPct(liveBadge.remPct)} left`)
+      : '';
     const remHtml = liveBadge
-      ? `<span class="share-quota-rem quota-tone-${liveBadge.tone}">${liveBadge.remPct.toFixed(1)}%</span>`
+      ? `<span class="share-quota-rem quota-tone-${liveBadge.tone}">${esc(remText)}</span>`
       : '';
     const provTag = quotaProviderBadge(accountProvider(a));
     const titleParts = [a.alias, provTag, planTag];
@@ -3388,7 +3457,11 @@ function renderMonthlyShare() {
   const formatAccountOpt = (a) => {
     const planTag = accountPlanTag(a);
     const liveBadge = primaryLiveQuotaBadge(a.id, nowSec);
-    const remStr = liveBadge ? `${liveBadge.remPct.toFixed(1)}%` : '';
+    const remStr = liveBadge
+      ? (state.lang === 'zh'
+        ? `剩 ${formatQuotaPct(liveBadge.remPct)}`
+        : `${formatQuotaPct(liveBadge.remPct)} left`)
+      : '';
     const label = [a.alias, planTag, remStr].filter(Boolean).join(' · ');
     return `<option value="account:${esc(a.id)}">${esc(label)}</option>`;
   };
@@ -3430,6 +3503,28 @@ function renderMonthlyShare() {
   if (report.badge) $('share-badge').textContent = report.badge;
   setPlanBadgeEl($('share-plan-badge'), report.planTag);
   $('share-client-wrap').hidden = report.mode === 'accounts';
+
+  const unattrEl = $('share-unattributed-note');
+  if (unattrEl) {
+    const uSum = report.unattributedSummary;
+    const showUnattr = Boolean(uSum && uSum.tokens > 0);
+    unattrEl.hidden = !showUnattr;
+    if (showUnattr) {
+      const topUsers = uSum.users.slice(0, 3).map((u) => `${u.name} ${compact(u.tokens)}`).join(' · ')
+        + (uSum.users.length > 3 ? ` +${uSum.users.length - 3}` : '');
+      const tokText = compact(uSum.tokens);
+      const costText = money(uSum.costUsd);
+      const fullUsersTitle = uSum.users.map((u) => `${u.name}: ${exact(u.tokens)} tokens (${money(u.costUsd)})`).join(' · ');
+      const noteHtml = state.lang === 'zh'
+        ? `仅含启用账号追踪后的已归属用量；成员本月另有 <strong>${esc(tokText)}</strong> (${esc(costText)}) 追踪前未归属数据（${esc(topUsers)}），可前往对应个人页「用量趋势 → 按账号」查看「未归属」。`
+        : `Includes only attributed usage after account tracking started; members also have <strong>${esc(tokText)}</strong> (${esc(costText)}) pre-tracking unattributed usage this month (${esc(topUsers)}) — view under each user's Usage → Group by Account.`;
+      unattrEl.innerHTML = `<svg aria-hidden="true" class="share-unattributed-note-icon" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><circle cx="8" cy="8" r="6.25"/><path d="M8 7.2v3.6"/><circle cx="8" cy="4.9" r="0.6" fill="currentColor" stroke="none"/></svg><span class="share-unattributed-note-text">${noteHtml}</span>`;
+      unattrEl.title = fullUsersTitle;
+    } else {
+      unattrEl.innerHTML = '';
+      unattrEl.removeAttribute('title');
+    }
+  }
 
   const isCustom = state.shareScope === 'custom';
   $('share-member-picker').hidden = !isCustom;
@@ -3540,6 +3635,13 @@ function formatCompactQuotaAlias(alias) {
     .replace(/^共享账号\s+/u, '')
     .replace(/^Shared account\s+/i, '')
     .replace(/^(Codex)\s+账号\s+/iu, '$1 ');
+}
+
+function formatQuotaPct(val) {
+  const n = Math.max(0, Math.min(100, Number(val) || 0));
+  if (n >= 99.95) return '100%';
+  if (n <= 0.05) return '0%';
+  return `${n.toFixed(1)}%`;
 }
 
 function formatCompactQuotaPlan(plan) {
@@ -3920,7 +4022,7 @@ function openQuotaMoreMenu(focusTarget = 'none') {
   positionFloatingPopover(trigger, menuEl, {
     align: 'start',
     minWidth: 344,
-    maxWidth: 396,
+    maxWidth: 420,
     preferredMaxHeight: 360
   });
 
@@ -4486,8 +4588,11 @@ function renderQuotaBandsSvg(bands, selectedKey, bandTop, bottom, plotLeft = 50,
 
   const placedLabels = [];
   for (const { b, isSel } of labelCandidates) {
-    const options = b.remPct !== null
-      ? [`${b.rangeLabel} · ${Math.round(b.remPct)}%`, b.rangeLabel]
+    const roundedRem = b.remPct !== null ? Math.round(b.remPct) : null;
+    const options = roundedRem !== null
+      ? (state.lang === 'zh'
+        ? [`${b.rangeLabel} · 剩 ${roundedRem}%`, `${b.rangeLabel} · ${roundedRem}%`, b.rangeLabel]
+        : [`${b.rangeLabel} · ${roundedRem}% left`, `${b.rangeLabel} · ${roundedRem}%`, b.rangeLabel])
       : [b.rangeLabel];
     const cx = b.xStart + b.xWidth / 2;
     for (const text of options) {
@@ -4519,7 +4624,9 @@ function buildCycleDetailHtml(band, kind, metric, seriesLabelFn, seriesColorFn) 
   const dataAttr = kind === 'share' ? 'data-share-cycle' : 'data-usage-cycle';
   const resetPart = `(${t('Reset at')} ${band.resetLabel})`;
   const remLabel = band.remPct !== null
-    ? `${t('Official')} ${Math.round(band.remPct)}%`
+    ? (state.lang === 'zh'
+      ? `${t('Official')} 剩 ${Math.round(band.remPct)}%`
+      : `${t('Official')} ${Math.round(band.remPct)}% left`)
     : '';
   const remTitle = band.remPct !== null
     ? (state.lang === 'zh'
@@ -4532,6 +4639,52 @@ function buildCycleDetailHtml(band, kind, metric, seriesLabelFn, seriesColorFn) 
   const totalLead = state.lang === 'zh' ? '共' : t('Total');
   const totalPrimary = isCost ? money(band.cost) : compact(band.tokens);
   const totalSecondary = isCost ? compact(band.tokens) : money(band.cost);
+  let unattrBadgeHtml = '';
+  const unattrDaily = kind === 'share' && latestMonthlyShare?.mode === 'accounts'
+    ? latestMonthlyShare.unattributedSummary?.dailyByDate
+    : null;
+  if (unattrDaily && unattrDaily.size > 0) {
+    const tz = timezone();
+    const visibleUsers = state.shareChartVisibleSet instanceof Set ? state.shareChartVisibleSet : null;
+    let cycleUnattrTokens = 0;
+    let cycleUnattrCost = 0;
+    const cycleUnattrByUser = Object.create(null);
+    for (const [date, entry] of unattrDaily.entries()) {
+      const ds = dayStartSecInTz(date, tz);
+      const de = dayStartSecInTz(shift(date, 1), tz);
+      const mid = (ds + de) / 2;
+      if (mid < band.startSec || mid >= band.resetSec) continue;
+      if (visibleUsers && entry.byUser) {
+        for (const [uid, uVal] of Object.entries(entry.byUser)) {
+          if (!visibleUsers.has(uid)) continue;
+          const tok = uVal?.tokens || 0;
+          const cost = uVal?.cost || 0;
+          if (tok <= 0 && cost <= 0) continue;
+          cycleUnattrTokens += tok;
+          cycleUnattrCost += cost;
+          cycleUnattrByUser[uid] = (cycleUnattrByUser[uid] || 0) + tok;
+        }
+      } else {
+        cycleUnattrTokens += entry.tokens || 0;
+        cycleUnattrCost += entry.cost || 0;
+        for (const [uid, uVal] of Object.entries(entry.byUser || {})) {
+          if ((uVal?.tokens || 0) > 0) cycleUnattrByUser[uid] = (cycleUnattrByUser[uid] || 0) + uVal.tokens;
+        }
+      }
+    }
+    if (cycleUnattrTokens > 0) {
+      const valStr = isCost && cycleUnattrCost > 0 ? money(cycleUnattrCost) : compact(cycleUnattrTokens);
+      const badgeLabel = state.lang === 'zh' ? `+${valStr} 未归属` : `+${valStr} unattributed`;
+      const perUserStr = Object.entries(cycleUnattrByUser)
+        .sort((a, b) => b[1] - a[1])
+        .map(([uid, tok]) => `${seriesLabelFn(uid)} ${compact(tok)}`)
+        .join(' · ');
+      const badgeTitle = state.lang === 'zh'
+        ? `本周期内成员另有 ${exact(cycleUnattrTokens)} tokens (${money(cycleUnattrCost)}) 启用账号追踪前未归属用量${perUserStr ? `（${perUserStr}）` : ''}，未计入当前账号统计。`
+        : `Members also have ${exact(cycleUnattrTokens)} tokens (${money(cycleUnattrCost)}) pre-tracking unattributed usage in this cycle${perUserStr ? ` (${perUserStr})` : ''}, excluded from this account's attributed total.`;
+      unattrBadgeHtml = `<span class="quota-cycle-detail-unattr" title="${esc(badgeTitle)}">${esc(badgeLabel)}</span>`;
+    }
+  }
   const entries = Object.entries(band.bySeries || {})
     .filter(([, vals]) => (isCost ? vals.cost : vals.tokens) > 0)
     .sort((a, b) => ((isCost ? b[1].cost : b[1].tokens) - (isCost ? a[1].cost : a[1].tokens)) || (b[1].tokens - a[1].tokens));
@@ -4549,6 +4702,7 @@ function buildCycleDetailHtml(band, kind, metric, seriesLabelFn, seriesColorFn) 
     + `<span class="quota-cycle-detail-sep">·</span>${srcPart}`
     + `<span class="quota-cycle-detail-sep">·</span>`
     + `<span class="quota-cycle-detail-total">${esc(totalLead)} <b>${esc(totalPrimary)}</b> <span class="quota-cycle-detail-muted">(${esc(totalSecondary)})</span></span>`
+    + unattrBadgeHtml
     + (breakdownHtml ? `<span class="quota-cycle-detail-sep">·</span><span class="quota-cycle-detail-members">${breakdownHtml}</span>` : '')
     + `</div>`
     + `<button type="button" class="quota-cycle-clear" ${dataAttr}="" aria-label="${esc(t('Clear selection'))}" title="${esc(t('Clear selection'))}">×</button>`;
@@ -4603,7 +4757,10 @@ function liveAccountQuotaBadges(accountId, nowSec = Math.floor(Date.now() / 1000
     const resetStr = remainingSec < 86400
       ? formatQuotaClock(win.r)
       : `${formatQuotaShortDate(win.r)} ${formatQuotaClock(win.r)}`;
-    const valPart = `${kind} ${remPct.toFixed(1)}%`;
+    const pctStr = formatQuotaPct(remPct);
+    const valPart = state.lang === 'zh'
+      ? `${kind} 剩 ${pctStr}`
+      : `${kind} ${pctStr} left`;
     const resetPart = state.lang === 'zh'
       ? `· ${countdownStr}后重置 (${resetStr})`
       : `· resets in ${countdownStr} (${resetStr})`;
@@ -4805,22 +4962,10 @@ function renderProfileQuotaRow(nowSec = Math.floor(Date.now() / 1000)) {
     if (entries.length > 0) {
       const inlineEntries = entries.slice(0, PROFILE_QUOTA_MAX_INLINE);
       overflowEntries = entries.slice(PROFILE_QUOTA_MAX_INLINE);
-      const inlineAliasProviders = new Map();
-      for (const entry of inlineEntries) {
-        const key = formatCompactQuotaAlias(entry.meta.alias);
-        let provs = inlineAliasProviders.get(key);
-        if (!provs) {
-          provs = new Set();
-          inlineAliasProviders.set(key, provs);
-        }
-        provs.add(entry.meta.provider || '');
-      }
       const inlineHtml = inlineEntries.map(({ accountId, meta, badges }) => {
         const primary = badges.find((b) => b.kind === '7d') || badges[0];
         const shortAlias = formatCompactQuotaAlias(meta.alias);
-        const provTag = (duplicateAccountAliases.has(meta.alias) || (inlineAliasProviders.get(shortAlias)?.size || 0) > 1)
-          ? quotaProviderBadge(meta.provider)
-          : '';
+        const provTag = quotaProviderBadge(meta.provider);
         const isShareAccount = accountById.has(accountId);
         const isActive = isProfileQuotaEntryActive({ accountId, meta });
         const tip = buildCompactQuotaChipTooltip(meta, badges, isShareAccount);
@@ -4962,7 +5107,9 @@ function renderQuotaCyclesStrip({ containerEl, kind, series, bands, selectedKey,
         ? `${t('Official')} ${t('Remaining')} ${b.remPct.toFixed(1)}% (${t('Used')} ${b.peakPct.toFixed(1)}%)`
         : `${t('Official')} ${b.remPct.toFixed(1)}% ${t('Remaining').toLowerCase()} (${b.peakPct.toFixed(1)}% used)`)
       : t('Projected');
-    const remBadgeText = b.remPct !== null ? `${Math.round(b.remPct)}%` : '';
+    const remBadgeText = b.remPct !== null
+      ? (state.lang === 'zh' ? `剩 ${Math.round(b.remPct)}%` : `${Math.round(b.remPct)}% left`)
+      : '';
     const tip = `${t('Reset at')}: ${b.resetFullLabel} · ${statusText} · ${compact(b.tokens)} Tokens (${money(b.cost)})`;
     return `<button type="button" class="quota-cycle-chip${b.isCurrent ? ' is-current' : ''}${isSel ? ' is-selected' : ''}${b.observed ? ' is-observed' : ' is-projected'}" ${dataAttr}="${esc(b.cycleKey)}" aria-pressed="${isSel}" title="${esc(tip)}">`
       + (b.isCurrent ? '<i class="quota-cycle-dot" aria-hidden="true"></i>' : '')
@@ -5065,7 +5212,9 @@ function findBandForDate(bands, dateStr) {
 function tooltipCycleRowHtml(bands, dateStr) {
   const b = findBandForDate(bands, dateStr);
   if (!b) return '';
-  const pctPart = b.remPct !== null ? ` (${Math.round(b.remPct)}%)` : '';
+  const pctPart = b.remPct !== null
+    ? (state.lang === 'zh' ? ` (剩 ${Math.round(b.remPct)}%)` : ` (${Math.round(b.remPct)}% left)`)
+    : '';
   return `<div class="chart-tooltip-cycle"><span>${esc(t('Reset cycle'))} ${esc(b.rangeLabel)}${esc(pctPart)}</span></div>`;
 }
 
