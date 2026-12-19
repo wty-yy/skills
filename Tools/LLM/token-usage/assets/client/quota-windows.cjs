@@ -326,12 +326,45 @@ function formatCodexPlan(raw) {
   const lower = s.toLowerCase();
   if (lower === 'pro') return 'Pro';
   if (lower === 'prolite' || lower === 'pro_lite' || lower === 'pro-lite') return 'Pro Lite';
+  if (lower === 'promax' || lower === 'pro_max' || lower === 'pro-max') return 'Pro Max';
   if (lower === 'plus') return 'Plus';
   if (lower === 'team') return 'Team';
   if (lower === 'free') return 'Free';
+  if (lower === 'go') return 'Go';
   if (lower === 'enterprise') return 'Enterprise';
   if (lower === 'edu') return 'Edu';
   return cleanLabel(s.replace(/[_-]+/g, ' ').replace(/\b[a-z]/g, (ch) => ch.toUpperCase()));
+}
+
+function isGenericUltraPlan(raw) {
+  return /^(?:google\s+ai\s+)?ultra$/i.test(String(raw || '').trim());
+}
+
+function isSpecificUltraPlan(raw) {
+  return /^(?:google\s+ai\s+)?ultra[\s(_-]*(?:5x|x5|20x|x20|lite)\)?$/i.test(String(raw || '').trim());
+}
+
+function refineAgyPlanFromTier(tierId, fallbackPlan = '', planInfo = null) {
+  const id = String(tierId || '').trim().toLowerCase();
+  if (id === 'g1-ultra-lite-tier' || /ultra[_-]?(?:lite|5x|x5)\b/.test(id)) return 'Google AI Ultra 5x';
+  if (id === 'g1-ultra-tier' || /ultra[_-]?(?:20x|x20)\b/.test(id)) return 'Google AI Ultra 20x';
+  const candidates = [
+    planInfo?.planType,
+    planInfo?.planDisplayName,
+    planInfo?.displayName,
+    planInfo?.planName,
+    planInfo?.productName,
+    fallbackPlan
+  ];
+  for (const c of candidates) {
+    const t = String(c || '').trim().toLowerCase();
+    if (!t || !t.includes('ultra')) continue;
+    if (/(?:^|[\s(_-])(?:5x|x5|lite)(?:[\s)_$-]|$)/.test(t)) return 'Google AI Ultra 5x';
+    if (/(?:^|[\s(_-])(?:20x|x20)(?:[\s)_$-]|$)/.test(t)) return 'Google AI Ultra 20x';
+  }
+  if (id === 'g1-pro-tier') return 'Google AI Pro';
+  if (id === 'g1-plus-tier') return 'Google AI Plus';
+  return cleanLabel(fallbackPlan || '', '');
 }
 
 function normalizeCodexPool(limitId, limitName) {
@@ -2194,7 +2227,9 @@ function mergeAgyAccountMeta(state, entry, nowSec) {
   let nextPlan = prevPlan;
   let nextPlanSec = prevPlanSec;
   if (cleanPlan) {
-    if (!prevPlan || obsSec >= prevPlanSec) {
+    const downgradingUltra = isSpecificUltraPlan(prevPlan) && isGenericUltraPlan(cleanPlan);
+    const upgradingUltra = isGenericUltraPlan(prevPlan) && isSpecificUltraPlan(cleanPlan);
+    if (!downgradingUltra && (!prevPlan || upgradingUltra || obsSec >= prevPlanSec)) {
       nextPlan = cleanPlan;
       nextPlanSec = Math.max(obsSec, prevPlanSec);
     }
@@ -2268,9 +2303,13 @@ function mergeAgyObservationIntoState(state, obs, nowSec, cutoffSec) {
     target.source = obs.source;
     dirty = true;
   }
-  if (obs.plan && !target.plan) {
-    target.plan = obs.plan;
-    dirty = true;
+  if (obs.plan) {
+    const downgradingUltra = isSpecificUltraPlan(target.plan) && isGenericUltraPlan(obs.plan);
+    const upgradingUltra = isGenericUltraPlan(target.plan) && isSpecificUltraPlan(obs.plan);
+    if (!target.plan || upgradingUltra || (!downgradingUltra && obs.plan !== target.plan && incomingPrio >= existingPrio)) {
+      target.plan = obs.plan;
+      dirty = true;
+    }
   }
   if (obs.poolLabel && target.poolLabel !== obs.poolLabel && incomingPrio >= existingPrio) {
     target.poolLabel = obs.poolLabel;
@@ -2398,10 +2437,26 @@ async function probeAgyLiveSnapshots(sources, options = {}) {
             clientSecret: client.clientSecret,
             projectId: entry.projectId
           };
+          let capturedTierId = '';
+          let capturedPlanInfo = null;
+          const spyFetch = typeof fetchFn === 'function'
+            ? async (url, init) => {
+                const res = await fetchFn(url, init);
+                if (typeof url === 'string' && url.includes(':loadCodeAssist') && res && res.ok && typeof res.clone === 'function') {
+                  try {
+                    const body = await res.clone().json();
+                    const tid = String(body?.paidTier?.id || body?.currentTier?.id || '').trim();
+                    if (tid) capturedTierId = tid;
+                    if (body?.planInfo && typeof body.planInfo === 'object') capturedPlanInfo = body.planInfo;
+                  } catch {}
+                }
+                return res;
+              }
+            : fetchFn;
           const snap = await oauthMod.fetchRemoteSnapshot(
             { accountEmail: email, credential },
             {
-              fetch: fetchFn,
+              fetch: spyFetch,
               signal,
               quotaSummaryWindows: probeMod?._quotaSummaryWindows,
               collapsePools: typeof probeMod?._collapsePools === 'function' ? probeMod._collapsePools : ((models) => models || []),
@@ -2414,7 +2469,8 @@ async function probeAgyLiveSnapshots(sources, options = {}) {
               email = normalizeEmail(id?.email || '');
             } catch {}
           }
-          const finalSnap = snap ? { ...snap, accountEmail: snap.accountEmail || email } : null;
+          const refinedPlan = snap ? refineAgyPlanFromTier(capturedTierId, snap.accountPlan, capturedPlanInfo) : '';
+          const finalSnap = snap ? { ...snap, accountEmail: snap.accountEmail || email, accountPlan: refinedPlan || snap.accountPlan } : null;
           return {
             tier: 'oauth',
             items: extractAgyWindowsFromSnapshot(finalSnap, 'oauth', nowSec),
@@ -2432,12 +2488,28 @@ async function probeAgyLiveSnapshots(sources, options = {}) {
     && (options.probeMod || hasLocalAgyArtifacts(sources, homeDir))
   ) {
     tasks.push((async () => {
-      const snap = await probeMod.probe({
+      let capturedRpcTierId = '';
+      let capturedRpcPlanInfo = null;
+      const probeOpts = {
         probeTimeoutMs: options.rpcTimeoutMs ?? RPC_TIMEOUT_MS,
         homeDir,
         env,
         platform
-      });
+      };
+      if (typeof probeMod.callLs === 'function') {
+        const origCallLs = probeMod.callLs;
+        probeOpts.callLs = async (callArgs) => {
+          const res = await origCallLs(callArgs);
+          if (callArgs?.method === 'GetUserStatus' && res && typeof res === 'object') {
+            const tid = String(res?.userStatus?.userTier?.id || '').trim();
+            if (tid) capturedRpcTierId = tid;
+            const pInfo = res?.userStatus?.planStatus?.planInfo;
+            if (pInfo && typeof pInfo === 'object') capturedRpcPlanInfo = pInfo;
+          }
+          return res;
+        };
+      }
+      const snap = await probeMod.probe(probeOpts);
       if (!snap) return { tier: 'rpc', items: [], accountPlan: null };
       const rpcEmail = normalizeEmail(snap.accountEmail || '');
       if (rpcEmail) {
@@ -2456,7 +2528,8 @@ async function probeAgyLiveSnapshots(sources, options = {}) {
         } catch {}
       }
       const accountEmail = rpcEmail || resolveIdeFallbackEmail(sources);
-      const rpcSnap = { ...snap, accountEmail };
+      const refinedRpcPlan = refineAgyPlanFromTier(capturedRpcTierId, snap.accountPlan, capturedRpcPlanInfo);
+      const rpcSnap = { ...snap, accountEmail, accountPlan: refinedRpcPlan || snap.accountPlan };
       return {
         tier: 'rpc',
         items: extractAgyWindowsFromSnapshot(rpcSnap, 'rpc', nowSec),
@@ -3079,6 +3152,9 @@ module.exports = {
   decodeJwtPayload,
   classifyCodexWindowMin,
   formatCodexPlan,
+  isGenericUltraPlan,
+  isSpecificUltraPlan,
+  refineAgyPlanFromTier,
   normalizeCodexPool,
   normalizeAgyPool,
   classifyAgyModelPool,

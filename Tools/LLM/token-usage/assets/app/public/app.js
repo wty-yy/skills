@@ -1265,9 +1265,9 @@ const deviceColor = (id) => {
 function accountProvider(acctOrId) {
   if (!acctOrId) return 'antigravity';
   if (typeof acctOrId === 'object') {
-    if (acctOrId.provider === 'codex') return 'codex';
-    if (acctOrId.provider === 'antigravity') return 'antigravity';
-    return accountProvider(acctOrId.id || '');
+    if (acctOrId.provider === 'codex' || acctOrId.pr === 'codex') return 'codex';
+    if (acctOrId.provider === 'antigravity' || acctOrId.pr === 'antigravity') return 'antigravity';
+    return accountProvider(acctOrId.id || acctOrId.a || '');
   }
   const id = String(acctOrId);
   const acct = accountById.get(id);
@@ -1279,21 +1279,56 @@ function accountProvider(acctOrId) {
   return id.startsWith('codex_') ? 'codex' : 'antigravity';
 }
 
-function normalizePlanTag(plan) {
+function quotaProviderSortRank(provider) {
+  if (provider === 'antigravity') return 0;
+  if (provider === 'codex') return 1;
+  return 2;
+}
+
+function normalizePlanTag(plan, provider = '') {
   const raw = String(plan || '').trim();
   if (!raw) return '';
+  const isCodex = String(provider || '').trim().toLowerCase() === 'codex';
+  const rawLower = raw.toLowerCase();
+
+  if (!isCodex) {
+    if (rawLower === 'g1-ultra-lite-tier' || rawLower === 'g1_ultra_lite_tier') return 'Ultra x5';
+    if (rawLower === 'g1-ultra-tier' || rawLower === 'g1_ultra_tier') return 'Ultra x20';
+    if (rawLower === 'g1-pro-tier' || rawLower === 'g1_pro_tier') return 'Pro';
+    if (rawLower === 'g1-plus-tier' || rawLower === 'g1_plus_tier') return 'Plus';
+    if (rawLower === 'g1-free-tier' || rawLower === 'g1_free_tier') return 'Free';
+  }
+
   const cleaned = raw
     .replace(/^Google\s+AI\s+/i, '')
     .replace(/^ChatGPT\s+/i, '')
     .replace(/^OpenAI\s+/i, '')
+    .replace(/[()]/g, ' ')
     .replace(/[_-]+/g, ' ')
     .replace(/\s+/g, ' ')
     .trim();
   if (!cleaned) return '';
   const lower = cleaned.toLowerCase();
+
+  if (isCodex) {
+    if (lower === 'pro lite' || lower === 'prolite' || lower === 'pro x5' || lower === 'pro 5x' || lower === 'prox5' || lower === 'pro5x') return 'Pro x5';
+    if (lower === 'pro' || lower === 'pro x10' || lower === 'pro 10x' || lower === 'prox10' || lower === 'pro10x') return 'Pro x10';
+    if (lower === 'pro max' || lower === 'promax' || lower === 'pro x25' || lower === 'pro 25x' || lower === 'prox25' || lower === 'pro25x') return 'Pro x25';
+    if (lower === 'plus') return 'Plus';
+    if (lower === 'team') return 'Team';
+    if (lower === 'free') return 'Free';
+    if (lower === 'enterprise') return 'Enterprise';
+    if (lower === 'edu') return 'Edu';
+    if (lower === 'go') return 'Go';
+    return cleaned;
+  }
+
+  if (lower === 'ultra 5x' || lower === 'ultra x5' || lower === 'ultra lite' || lower === 'ultralite' || lower === 'ultra5x' || lower === 'ultrax5') return 'Ultra x5';
+  if (lower === 'ultra 20x' || lower === 'ultra x20' || lower === 'ultra20x' || lower === 'ultrax20') return 'Ultra x20';
   if (lower === 'ultra') return 'Ultra';
-  if (lower === 'pro lite' || lower === 'prolite') return 'Pro Lite';
   if (lower === 'pro') return 'Pro';
+  if (lower === 'pro lite' || lower === 'prolite') return 'Pro Lite';
+  if (lower === 'pro max' || lower === 'promax') return 'Pro Max';
   if (lower === 'plus') return 'Plus';
   if (lower === 'team') return 'Team';
   if (lower === 'free') return 'Free';
@@ -1303,31 +1338,63 @@ function normalizePlanTag(plan) {
   return cleaned;
 }
 
+function pickBestRawPlan(plans, provider = '') {
+  let bestRaw = '';
+  let bestNorm = '';
+  for (const candidate of plans) {
+    const raw = String(candidate || '').trim();
+    if (!raw) continue;
+    const norm = normalizePlanTag(raw, provider);
+    if (!norm) continue;
+    if (!bestRaw) {
+      bestRaw = raw;
+      bestNorm = norm;
+      if (bestNorm !== 'Ultra') break;
+    } else if (bestNorm === 'Ultra' && (norm === 'Ultra x5' || norm === 'Ultra x20')) {
+      bestRaw = raw;
+      bestNorm = norm;
+      break;
+    }
+  }
+  return bestRaw;
+}
+
 function accountPlanTag(acctOrId) {
   if (!acctOrId || acctOrId === 'unattributed') return '';
   let id = '';
-  let raw = '';
+  let objPlan = '';
+  let provider = '';
   if (typeof acctOrId === 'object') {
-    id = acctOrId.id || '';
-    raw = acctOrId.plan || '';
+    id = acctOrId.id || acctOrId.a || '';
+    objPlan = acctOrId.plan || '';
+    provider = acctOrId.provider || acctOrId.pr || '';
   } else {
     id = String(acctOrId);
   }
-  if (!raw && id) {
-    raw = accountById.get(id)?.plan || quotaAccountMeta(id)?.plan || '';
+  if (!provider) provider = accountProvider(acctOrId);
+  const candidates = [];
+  if (objPlan) candidates.push(objPlan);
+  if (id) {
+    const aPlan = accountById.get(id)?.plan;
+    if (aPlan) candidates.push(aPlan);
+    const qPlan = quotaAccountById.get(id)?.plan;
+    if (qPlan) candidates.push(qPlan);
+    for (const s of state.data?.quotaWindows?.series || []) {
+      if (s?.a === id && s.plan) {
+        if (!provider && s.pr) provider = s.pr;
+        candidates.push(s.plan);
+      }
+    }
   }
-  if (!raw && id) {
-    const matchedSeries = (state.data?.quotaWindows?.series || []).find((s) => s?.a === id && s.plan);
-    if (matchedSeries) raw = matchedSeries.plan;
-  }
-  return normalizePlanTag(raw);
+  const bestRaw = pickBestRawPlan(candidates, provider);
+  return normalizePlanTag(bestRaw, provider);
 }
 
 function planTierClass(planTag) {
   const lower = String(planTag || '').trim().toLowerCase();
   if (!lower) return 'tier-default';
   if (lower.includes('ultra')) return 'tier-ultra';
-  if (lower === 'pro' || lower === 'pro lite' || lower.startsWith('pro ')) return 'tier-pro';
+  if (lower === 'pro' || lower === 'pro lite' || lower === 'pro max' || lower === 'promax' || lower.startsWith('pro ')) return 'tier-pro';
   if (lower === 'plus' || lower === 'team' || lower === 'enterprise' || lower === 'edu') return 'tier-plus';
   if (lower === 'free') return 'tier-free';
   return 'tier-default';
@@ -3080,6 +3147,24 @@ function syncShareSegmentedIndicators(immediate = false) {
   if (items.length) syncIndicators(items);
 }
 
+function shareGroupMeta(group, nowSec = Math.floor(Date.now() / 1000)) {
+  if (!group || group.mode !== 'accounts') {
+    return { acctIds: [], planTag: '', singleLive: null };
+  }
+  const acctIds = [...new Set((group.accounts || []).filter((id) => id && id !== 'unattributed'))];
+  const nonEmptyPlans = new Set(acctIds.map((id) => accountPlanTag(id)).filter(Boolean));
+  const planTag = nonEmptyPlans.size === 1 ? [...nonEmptyPlans][0] : '';
+  const liveAccts = [];
+  for (const id of acctIds) {
+    const badge = primaryLiveQuotaBadge(id, nowSec);
+    if (badge) {
+      liveAccts.push({ id, alias: accountAlias(id), provider: accountProvider(id), badge });
+    }
+  }
+  const singleLive = liveAccts.length === 1 ? liveAccts[0] : null;
+  return { acctIds, planTag, singleLive };
+}
+
 function renderShareScopePills(groups, accounts, nowSec = Math.floor(Date.now() / 1000)) {
   const pillsEl = $('share-scope-pills');
   if (!pillsEl) return;
@@ -3134,7 +3219,33 @@ function renderShareScopePills(groups, accounts, nowSec = Math.floor(Date.now() 
   for (const g of groups) {
     const val = 'group:' + g.id;
     const active = state.shareScope === val;
-    otherPills.push(`<button type="button" class="share-scope-pill${active ? ' active' : ''}" data-share-scope="${esc(val)}" aria-pressed="${active}"><span class="share-scope-tag">${esc(t('Group'))}</span><span class="share-scope-pill-name">${esc(g.name)}</span></button>`);
+    const gMeta = shareGroupMeta(g, nowSec);
+    const planHtml = gMeta.planTag
+      ? `<span class="share-plan-tag ${planTierClass(gMeta.planTag)}">${esc(gMeta.planTag)}</span>`
+      : '';
+    const liveBadge = gMeta.singleLive?.badge || null;
+    const remText = liveBadge
+      ? (state.lang === 'zh'
+        ? `剩 ${formatQuotaPct(liveBadge.remPct)}`
+        : `${formatQuotaPct(liveBadge.remPct)} left`)
+      : '';
+    const remHtml = liveBadge
+      ? `<span class="share-quota-rem quota-tone-${liveBadge.tone}">${esc(remText)}</span>`
+      : '';
+    const titleParts = [g.name];
+    if (gMeta.acctIds.length > 0) {
+      titleParts.push(gMeta.acctIds.map((id) => accountAlias(id)).join(' + '));
+    }
+    if (gMeta.planTag) titleParts.push(gMeta.planTag);
+    if (gMeta.singleLive) {
+      const b = gMeta.singleLive.badge;
+      const srcPrefix = gMeta.acctIds.length > 1 ? `${gMeta.singleLive.alias} ` : '';
+      titleParts.push(state.lang === 'zh'
+        ? `${srcPrefix}${b.kind} ${t('Remaining')} ${b.remPct.toFixed(1)}% / ${t('Used')} ${b.pct.toFixed(1)}% (${b.countdownStr}后重置)`
+        : `${srcPrefix}${b.kind} ${b.remPct.toFixed(1)}% ${t('Remaining').toLowerCase()} / ${t('Used')} ${b.pct.toFixed(1)}% (resets in ${b.countdownStr})`);
+    }
+    const titleAttr = titleParts.length > 1 ? ` title="${esc(titleParts.join(' · '))}"` : '';
+    otherPills.push(`<button type="button" class="share-scope-pill${active ? ' active' : ''}" data-share-scope="${esc(val)}" aria-pressed="${active}"${titleAttr}><span class="share-scope-tag">${esc(t('Group'))}</span><span class="share-scope-pill-name">${esc(g.name)}</span>${planHtml}${remHtml}</button>`);
   }
   const customActive = state.shareScope === 'custom';
   otherPills.push(`<button type="button" class="share-scope-pill${customActive ? ' active' : ''}" data-share-scope="custom" aria-pressed="${customActive}"><span class="share-scope-pill-name">${esc(t('Custom selection'))}</span></button>`);
@@ -3734,9 +3845,20 @@ function renderMonthlyShare({ pushHistory = false } = {}) {
     const label = [a.alias, planTag, remStr].filter(Boolean).join(' · ');
     return `<option value="account:${esc(a.id)}">${esc(label)}</option>`;
   };
+  const formatGroupOpt = (g) => {
+    const gMeta = shareGroupMeta(g, nowSec);
+    const liveBadge = gMeta.singleLive?.badge || null;
+    const remStr = liveBadge
+      ? (state.lang === 'zh'
+        ? `剩 ${formatQuotaPct(liveBadge.remPct)}`
+        : `${formatQuotaPct(liveBadge.remPct)} left`)
+      : '';
+    const label = [g.name, gMeta.planTag, remStr].filter(Boolean).join(' · ');
+    return `<option value="group:${esc(g.id)}">${esc(label)}</option>`;
+  };
   let scopeHtml = '';
   if (groups.length > 0) {
-    scopeHtml += `<optgroup label="${esc(t('Family / preset groups'))}">${groups.map((g) => `<option value="group:${esc(g.id)}">${esc(g.name)}</option>`).join('')}</optgroup>`;
+    scopeHtml += `<optgroup label="${esc(t('Family / preset groups'))}">${groups.map(formatGroupOpt).join('')}</optgroup>`;
   }
   if (agyAccounts.length > 0) {
     scopeHtml += `<optgroup label="${esc(t('Antigravity accounts'))}">${agyAccounts.map(formatAccountOpt).join('')}</optgroup>`;
@@ -3918,8 +4040,8 @@ function formatQuotaPct(val) {
   return `${n.toFixed(1)}%`;
 }
 
-function formatCompactQuotaPlan(plan) {
-  return normalizePlanTag(plan);
+function formatCompactQuotaPlan(plan, provider = '') {
+  return normalizePlanTag(plan, provider);
 }
 
 function quotaProviderBadge(provider) {
@@ -4245,7 +4367,7 @@ function buildQuotaMoreMenuHtml(overflowEntries) {
     const isActive = isProfileQuotaEntryActive({ accountId, meta });
     const tip = buildCompactQuotaChipTooltip(meta, badges, isShareAccount);
     const provTag = quotaProviderBadge(meta.provider);
-    const planTag = accountPlanTag(accountId) || formatCompactQuotaPlan(meta.plan || primary.plan);
+    const planTag = accountPlanTag(accountId) || formatCompactQuotaPlan(meta.plan || primary.plan, meta.provider);
     const planHtml = planTag
       ? `<span class="share-plan-tag quota-more-plan-tag ${planTierClass(planTag)}">${esc(planTag)}</span>`
       : '';
@@ -4484,7 +4606,9 @@ function getAvailable7dAccounts(userId = state.user) {
     const meta = quotaAccountMeta(acctId, chosen);
     byAcct.set(acctId, { ...meta, series: chosen });
   }
-  return [...byAcct.values()];
+  const accounts = [...byAcct.values()];
+  accounts.sort((a, b) => quotaProviderSortRank(a.provider) - quotaProviderSortRank(b.provider));
+  return accounts;
 }
 
 function ensureValidChartQuotaOverlay() {
@@ -4555,7 +4679,7 @@ function syncUsageQuotaOverlayControl() {
   const items = avail.map((acct) => {
     const cleanAlias = String(acct.alias || '').replace(/\s*\(7d\)\s*$/i, '').trim() || acct.id;
     const provTag = quotaProviderBadge(acct.provider);
-    const planTag = accountPlanTag(acct.id) || normalizePlanTag(acct.plan);
+    const planTag = accountPlanTag(acct) || normalizePlanTag(acct.plan, acct.provider);
     const label = [cleanAlias, provTag, planTag].filter(Boolean).join(' · ');
     return { id: acct.id, label };
   });
@@ -5081,7 +5205,7 @@ function liveAccountQuotaBadges(accountId, nowSec = Math.floor(Date.now() / 1000
     const tone = quotaTone(pct);
     const meta = quotaAccountMeta(accountId, series);
     const poolLabel = series.lb || series.pl || '';
-    const plan = accountPlanTag(accountId) || normalizePlanTag(meta.plan || series.plan);
+    const plan = accountPlanTag(accountId) || normalizePlanTag(meta.plan || series.plan, meta.provider || series.pr);
     const remainingSec = Math.max(0, win.r - nowSec);
     const countdownStr = formatResetCountdown(remainingSec);
     const resetStr = remainingSec < 86400
@@ -5214,13 +5338,14 @@ function getProfileLiveQuotaEntries(userId = state.user, nowSec = Math.floor(Dat
     if (badges.length === 0) continue;
     entries.push({ accountId: acctId, meta: quotaAccountMeta(acctId), badges });
   }
+  entries.sort((a, b) => quotaProviderSortRank(a.meta.provider) - quotaProviderSortRank(b.meta.provider));
   return entries;
 }
 
 function buildCompactQuotaChipTooltip(meta, badges, isShareAccount) {
   const lines = [];
   const provTag = quotaProviderBadge(meta.provider);
-  const plan = accountPlanTag(meta.id) || normalizePlanTag(meta.plan || badges.find((b) => b.plan)?.plan);
+  const plan = accountPlanTag(meta.id) || normalizePlanTag(meta.plan || badges.find((b) => b.plan)?.plan, meta.provider);
   lines.push([meta.alias, provTag, plan].filter(Boolean).join(' · '));
   for (const b of badges) {
     const dt = formatQuotaIsoDateTime(b.resetSec);
@@ -5269,7 +5394,7 @@ function renderProfileQuotaRow(nowSec = Math.floor(Date.now() / 1000)) {
           if (badges.length > 0) {
             const meta = quotaAccountMeta(codexAcctId);
             const shortAlias = formatCompactQuotaAlias(meta.alias);
-            const planTag = accountPlanTag(codexAcctId) || normalizePlanTag(meta.plan);
+            const planTag = accountPlanTag(codexAcctId) || normalizePlanTag(meta.plan, meta.provider);
             const planHtml = planTag
               ? `<span class="share-plan-tag profile-quota-plan-tag ${planTierClass(planTag)}">${esc(planTag)}</span>`
               : '';
@@ -5288,7 +5413,7 @@ function renderProfileQuotaRow(nowSec = Math.floor(Date.now() / 1000)) {
         const primary = badges.find((b) => b.kind === '7d') || badges[0];
         const shortAlias = formatCompactQuotaAlias(meta.alias);
         const provTag = quotaProviderBadge(meta.provider);
-        const planTag = accountPlanTag(accountId) || normalizePlanTag(meta.plan || primary.plan);
+        const planTag = accountPlanTag(accountId) || normalizePlanTag(meta.plan || primary.plan, meta.provider);
         const planHtml = planTag
           ? `<span class="share-plan-tag profile-quota-plan-tag ${planTierClass(planTag)}">${esc(planTag)}</span>`
           : '';
@@ -5407,11 +5532,12 @@ function renderQuotaCyclesStrip({ containerEl, kind, series, bands, selectedKey,
     return;
   }
   const formatCycleStripAlias = (meta) => {
-    const provTag = duplicateAccountAliases.has(meta.alias) ? quotaProviderBadge(meta.provider) : '';
-    return provTag ? `${meta.alias} · ${provTag}` : meta.alias;
+    const cleanAlias = String(meta?.alias || '').replace(/\s*\(7d\)\s*$/i, '').trim() || meta?.id || '';
+    const provTag = quotaProviderBadge(meta?.provider);
+    return [cleanAlias, provTag].filter(Boolean).join(' · ');
   };
   const cyclePlanBadgeHtml = (acctId, metaObj) => {
-    const pt = accountPlanTag(acctId) || normalizePlanTag(metaObj?.plan);
+    const pt = accountPlanTag(acctId) || normalizePlanTag(metaObj?.plan, metaObj?.provider);
     return pt ? `<span class="share-plan-tag quota-cycles-plan-tag ${planTierClass(pt)}">${esc(pt)}</span>` : '';
   };
   if (!hasBands) {
@@ -5464,7 +5590,7 @@ function renderQuotaCyclesStrip({ containerEl, kind, series, bands, selectedKey,
   containerEl.hidden = false;
   containerEl.innerHTML = `<div class="quota-cycles-head">`
     + `<div class="quota-cycles-title">`
-    + `<span class="quota-cycles-label">${esc(t('Reset cycles'))} · ${esc(formatCycleStripAlias(meta))} (7d)</span>`
+    + `<span class="quota-cycles-label">${esc(t('Reset cycles'))} · ${esc(formatCycleStripAlias(meta))}</span>`
     + cyclePlanBadgeHtml(series.a, meta)
     + (countHint ? `<span class="quota-cycles-count">${esc(countHint)}</span>` : '')
     + `</div>`
@@ -5568,11 +5694,13 @@ function quotaTone(pct) {
 function quotaAccountMeta(accountId, fallbackSeries = null) {
   const qMeta = quotaAccountById.get(accountId);
   const aMeta = accountById.get(accountId);
+  const provider = qMeta?.provider || aMeta?.provider || fallbackSeries?.pr || (String(accountId).startsWith('codex_') ? 'codex' : 'antigravity');
+  const plan = pickBestRawPlan([aMeta?.plan, qMeta?.plan, fallbackSeries?.plan], provider);
   return {
     id: accountId,
     alias: qMeta?.alias || aMeta?.alias || accountId,
-    provider: qMeta?.provider || aMeta?.provider || fallbackSeries?.pr || (String(accountId).startsWith('codex_') ? 'codex' : 'antigravity'),
-    plan: aMeta?.plan || qMeta?.plan || fallbackSeries?.plan || ''
+    provider,
+    plan
   };
 }
 

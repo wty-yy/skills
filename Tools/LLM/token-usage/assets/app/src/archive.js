@@ -12,6 +12,7 @@ const {
   QUOTA_POOL_RE,
   number,
   cleanLabel,
+  isUltraPlanDowngrade,
   mergeQuotaPoints
 } = require('./public-data');
 
@@ -586,8 +587,11 @@ class HistoryArchive {
           existingShiftMin
         );
 
+        const existingPlan = cleanLabel(existing?.plan, 48);
         const inPlan = cleanLabel(win.plan, 48);
-        const plan = inPlan || existing?.plan || '';
+        const plan = !inPlan
+          ? existingPlan
+          : (isUltraPlanDowngrade(existingPlan, inPlan) ? existingPlan : inPlan);
         const inLabel = cleanLabel(win.poolLabel, 48);
         const poolLabel = inLabel || existingPayload?.poolLabel || pool;
         const inObs = (typeof win.observedAtSec === 'number' && Number.isSafeInteger(win.observedAtSec) && win.observedAtSec > 0)

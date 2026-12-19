@@ -4348,6 +4348,10 @@ footer > div {
     overflow: hidden;
     text-overflow: ellipsis;
   }
+
+  .profile-quota-row .quota-live-pill.is-clickable .quota-live-pill-reset {
+    flex-shrink: 0;
+  }
 }
 
 @media (max-width: 600px) {

@@ -42,6 +42,22 @@ function cleanLabel(value, maxLen = 80) {
   return Array.from(String(value || '').replace(/[\x00-\x1f\x7f]/g, ' ').trim()).slice(0, maxLen).join('');
 }
 
+function isGenericUltraPlan(raw) {
+  return /^(?:google\s+ai\s+)?ultra$/i.test(String(raw || '').trim());
+}
+
+function isSpecificUltraPlan(raw) {
+  return /^(?:google\s+ai\s+)?ultra[\s(_-]*(?:5x|x5|20x|x20|lite)\)?$/i.test(String(raw || '').trim());
+}
+
+function isUltraPlanDowngrade(existingPlan, incomingPlan) {
+  return isSpecificUltraPlan(existingPlan) && isGenericUltraPlan(incomingPlan);
+}
+
+function isUltraPlanUpgrade(existingPlan, incomingPlan) {
+  return isGenericUltraPlan(existingPlan) && isSpecificUltraPlan(incomingPlan);
+}
+
 function parseEpochSec(value) {
   if (typeof value !== 'string') return NaN;
   const trimmed = value.trim();
@@ -607,9 +623,13 @@ function buildPublicQuotaWindows(rows, groupsConfig = {}, privateMeta = {}, vali
       if (lb) latestLabel = lb;
       const pl = cleanLabel(row.plan, 48);
       const obs = row.lastObservedSec || 0;
-      if (pl && (!latestPlan || obs >= latestPlanObs)) {
-        latestPlan = pl;
-        latestPlanObs = obs;
+      if (pl) {
+        const downgradingUltra = isUltraPlanDowngrade(latestPlan, pl);
+        const upgradingUltra = isUltraPlanUpgrade(latestPlan, pl);
+        if (!downgradingUltra && (!latestPlan || upgradingUltra || obs >= latestPlanObs)) {
+          latestPlan = pl;
+          latestPlanObs = Math.max(obs, latestPlanObs);
+        }
       }
       if (typeof row.windowMin === 'number' && Number.isInteger(row.windowMin) && row.windowMin > 0) {
         latestWm = row.windowMin;
@@ -685,9 +705,13 @@ function buildPublicQuotaWindows(rows, groupsConfig = {}, privateMeta = {}, vali
         plan: latestPlan,
         obs: latestPlan ? latestPlanObs : 0
       });
-    } else if (latestPlan && (!prevAcct.plan || latestPlanObs >= prevAcct.obs)) {
-      prevAcct.plan = latestPlan;
-      prevAcct.obs = latestPlanObs;
+    } else if (latestPlan) {
+      const downgradingUltra = isUltraPlanDowngrade(prevAcct.plan, latestPlan);
+      const upgradingUltra = isUltraPlanUpgrade(prevAcct.plan, latestPlan);
+      if (!downgradingUltra && (!prevAcct.plan || upgradingUltra || latestPlanObs >= prevAcct.obs)) {
+        prevAcct.plan = latestPlan;
+        prevAcct.obs = Math.max(latestPlanObs, prevAcct.obs);
+      }
     }
   }
 
@@ -727,9 +751,18 @@ function buildPublicQuotaWindows(rows, groupsConfig = {}, privateMeta = {}, vali
     }
     const privatePlan = cleanLabel(privateMeta?.[id]?.plan, 40);
     const privatePlanSec = parseEpochSec(privateMeta?.[id]?.planUpdatedAt);
-    const plan = (privatePlan && Number.isFinite(privatePlanSec) && privatePlanSec >= (info.obs || 0))
-      ? privatePlan
-      : (info.plan || privatePlan || existingPlanMap.get(id) || '');
+    const existingPlan = existingPlanMap.get(id) || '';
+    let plan = info.plan || '';
+    if (privatePlan) {
+      if (!plan || isUltraPlanUpgrade(plan, privatePlan)) {
+        plan = privatePlan;
+      } else if (!isUltraPlanDowngrade(plan, privatePlan) && Number.isFinite(privatePlanSec) && privatePlanSec >= (info.obs || 0)) {
+        plan = privatePlan;
+      }
+    }
+    if (!plan || isUltraPlanUpgrade(plan, existingPlan)) {
+      plan = existingPlan;
+    }
     resolvedPlanById.set(id, plan);
     return {
       id,
@@ -1155,6 +1188,10 @@ module.exports = {
   roundCost,
   providerForAccountKey,
   cleanLabel,
+  isGenericUltraPlan,
+  isSpecificUltraPlan,
+  isUltraPlanDowngrade,
+  isUltraPlanUpgrade,
   isFullDomainMaskedHint,
   sanitizeMaskedEmailHint,
   mergeMaskedEmailHint,

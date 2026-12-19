@@ -1813,3 +1813,64 @@ test('Bug 3: AGY OAuth/RPC accountPlan persists with planUpdatedAt and flows to 
   assert.equal(deltaEnriched.agyAccounts.accounts[oauthKey].plan, 'Free');
   assert.equal(deltaEnriched.agyAccounts.accounts[oauthKey].planUpdatedAt, t2Iso);
 });
+
+test('AGY Ultra 5x/20x tierId detection, anti-downgrade, and Codex Pro Max formatting', async () => {
+  assert.equal(qw.formatCodexPlan('prolite'), 'Pro Lite');
+  assert.equal(qw.formatCodexPlan('pro'), 'Pro');
+  assert.equal(qw.formatCodexPlan('promax'), 'Pro Max');
+  assert.equal(qw.formatCodexPlan('pro_max'), 'Pro Max');
+  assert.equal(qw.formatCodexPlan('go'), 'Go');
+  assert.equal(qw.refineAgyPlanFromTier('g1-ultra-lite-tier', 'Google AI Ultra'), 'Google AI Ultra 5x');
+  assert.equal(qw.refineAgyPlanFromTier('g1-ultra-tier', 'Google AI Ultra'), 'Google AI Ultra 20x');
+  assert.equal(qw.refineAgyPlanFromTier('g1-pro-tier', ''), 'Google AI Pro');
+  assert.equal(qw.refineAgyPlanFromTier('g1-plus-tier', ''), 'Google AI Plus');
+  assert.equal(qw.refineAgyPlanFromTier('', 'Google AI Ultra', { planDisplayName: 'Google AI Ultra (5x)' }), 'Google AI Ultra 5x');
+  assert.equal(qw.refineAgyPlanFromTier('', 'Google AI Ultra'), 'Google AI Ultra');
+
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'qw-ultra-'));
+  try {
+    const home = path.join(tmp, 'h');
+    const stateDir = path.join(tmp, 's');
+    const env = { HOME: home, USERPROFILE: home };
+    const oEmail = 'ultra-oauth@example.com';
+    const rEmail = 'ultra-rpc@example.com';
+    const oKey = qw.agyAccountKey(oEmail);
+    const rKey = qw.agyAccountKey(rEmail);
+    const oFile = path.join(home, '.gemini', 'antigravity-cli', 'antigravity-oauth-token');
+    fs.mkdirSync(path.dirname(oFile), { recursive: true });
+    fs.writeFileSync(oFile, JSON.stringify({ id_token_email: oEmail, token: { access_token: 't', refresh_token: 'r' } }));
+    const t0 = 1797600000;
+    const resetIso = new Date((t0 + 259200) * 1000).toISOString();
+    const mkWin = (rem) => [{ kind: 'weekly', name: 'Gemini Models', remainingFraction: rem, resetTime: resetIso }];
+    const oauthMod = {
+      _officialOAuthClient: () => ({ clientId: 'c', clientSecret: 's' }),
+      fetchRemoteSnapshot: async (a, d) => {
+        await d.fetch('https://cloudcode-pa.googleapis.com/v1internal:loadCodeAssist', { method: 'POST' });
+        return { accountEmail: a.accountEmail, accountPlan: 'Google AI Ultra', windows: mkWin(0.7) };
+      }
+    };
+    const emptyFetch = async () => ({ ok: true, clone: () => ({ json: async () => ({}) }) });
+    const tierFetch = async (u) => ({
+      ok: true,
+      clone: () => ({ json: async () => (u.includes(':loadCodeAssist') ? { paidTier: { id: 'g1-ultra-tier', name: 'Google AI Ultra' } } : {}) })
+    });
+    const plainProbe = { probe: async () => ({ accountEmail: rEmail, accountPlan: 'Google AI Ultra', windows: mkWin(0.8) }) };
+    const tierProbe = {
+      callLs: async (a) => (a.method === 'GetUserStatus' ? { userStatus: { userTier: { id: 'g1-ultra-lite-tier', name: 'Google AI Ultra' } } } : {}),
+      probe: async (o) => { if (o.callLs) await o.callLs({ method: 'GetUserStatus' }); return { accountEmail: rEmail, accountPlan: 'Google AI Ultra', windows: mkWin(0.8) }; }
+    };
+    await qw.collectAgyQuotaWindows({ homeDir: home, stateDir, env, platform: 'linux', nowMs: t0 * 1000, fetchFn: emptyFetch, oauthMod, probeMod: plainProbe });
+    assert.equal(qw.getKnownAgyPlans(stateDir)[oKey].plan, 'Google AI Ultra');
+    const r1 = await qw.collectAgyQuotaWindows({ homeDir: home, stateDir, env, platform: 'linux', nowMs: (t0 + 300) * 1000, fetchFn: tierFetch, oauthMod, probeMod: tierProbe });
+    assert.equal(r1.accounts[oKey].plan, 'Google AI Ultra 20x');
+    assert.equal(r1.accounts[rKey].plan, 'Google AI Ultra 5x');
+    assert.equal(r1.windows.find((w) => w.accountKey === oKey).plan, 'Google AI Ultra 20x');
+    assert.equal(r1.windows.find((w) => w.accountKey === rKey).plan, 'Google AI Ultra 5x');
+    const r2 = await qw.collectAgyQuotaWindows({ homeDir: home, stateDir, env, platform: 'linux', nowMs: (t0 + 600) * 1000, fetchFn: emptyFetch, oauthMod, probeMod: plainProbe });
+    assert.equal(r2.accounts[oKey].plan, 'Google AI Ultra 20x');
+    assert.equal(r2.accounts[rKey].plan, 'Google AI Ultra 5x');
+    assert.equal(r2.windows.find((w) => w.accountKey === oKey).plan, 'Google AI Ultra 20x');
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});

@@ -9,10 +9,15 @@ const os = require('node:os');
 const path = require('node:path');
 const zlib = require('node:zlib');
 const { createApp, computeCanonicalClientVersion } = require('../src/server');
+const { HistoryArchive } = require('../src/archive');
 const {
   ACCOUNT_KEY_RE,
   STORED_ACCOUNT_KEY_RE,
   providerForAccountKey,
+  isGenericUltraPlan,
+  isSpecificUltraPlan,
+  isUltraPlanDowngrade,
+  isUltraPlanUpgrade,
   buildMonthlyShareSnapshot,
   buildPublicAccounts,
   buildPublicQuotaWindows,
@@ -3524,4 +3529,346 @@ test('deploy/backfill-unattributed.js CLI: list, dry-run, atomic apply with boun
     assert.match(res.stderr, /Error:/);
   }
   assert.equal(fs.existsSync(path.join(tempRoot, 'missing-dir')), false, 'missing data-dir must not be created');
+});
+
+test('mixed-fleet Ultra 5x/20x anti-downgrade guard and Codex Pro Max across archive, public-data, and server', async (t) => {
+  // 1. Plan specificity helpers
+  assert.equal(isGenericUltraPlan('Google AI Ultra'), true);
+  assert.equal(isGenericUltraPlan('Ultra'), true);
+  assert.equal(isGenericUltraPlan('Google AI Ultra 5x'), false);
+  assert.equal(isGenericUltraPlan('Google AI Ultra 20x'), false);
+  assert.equal(isGenericUltraPlan('Pro Max'), false);
+  assert.equal(isSpecificUltraPlan('Google AI Ultra 5x'), true);
+  assert.equal(isSpecificUltraPlan('Google AI Ultra 20x'), true);
+  assert.equal(isSpecificUltraPlan('Ultra 5x'), true);
+  assert.equal(isSpecificUltraPlan('Ultra 20x'), true);
+  assert.equal(isSpecificUltraPlan('Google AI Ultra'), false);
+  assert.equal(isSpecificUltraPlan('Google AI Pro'), false);
+  assert.equal(isUltraPlanDowngrade('Google AI Ultra 5x', 'Google AI Ultra'), true);
+  assert.equal(isUltraPlanDowngrade('Google AI Ultra 20x', 'Ultra'), true);
+  assert.equal(isUltraPlanDowngrade('Google AI Ultra 5x', 'Google AI Ultra 20x'), false);
+  assert.equal(isUltraPlanDowngrade('Google AI Ultra 20x', 'Google AI Ultra 5x'), false);
+  assert.equal(isUltraPlanDowngrade('Google AI Ultra 5x', 'Google AI Pro'), false);
+  assert.equal(isUltraPlanDowngrade('Google AI Ultra 20x', 'Free'), false);
+  assert.equal(isUltraPlanUpgrade('Google AI Ultra', 'Google AI Ultra 5x'), true);
+  assert.equal(isUltraPlanUpgrade('Ultra', 'Google AI Ultra 20x'), true);
+  assert.equal(isUltraPlanUpgrade('Google AI Pro', 'Google AI Ultra 5x'), false);
+
+  // 2. archive.js captureQuotaWindows: upgrade generic -> specific, block specific -> generic, allow genuine transitions
+  const archDir = fs.mkdtempSync(path.join(os.tmpdir(), 'token-usage-ultra-arch-'));
+  const archive = new HistoryArchive(path.join(archDir, 'history.sqlite'));
+  t.after(() => archive.close());
+  const baseMs = Date.parse('2026-12-19T10:00:00Z');
+  const baseSec = Math.floor(baseMs / 1000);
+  const acctA = 'agy_111122223333';
+  const makeArchWin = (plan, observedAtSec = baseSec) => ({
+    version: 1,
+    windows: [{
+      provider: 'antigravity',
+      accountKey: acctA,
+      pool: 'claude',
+      poolLabel: 'Claude',
+      kind: '5h',
+      windowMin: 300,
+      startSec: baseSec - 3600,
+      resetSec: baseSec + 4 * 3600,
+      plan,
+      source: 'oauth',
+      observedAtSec,
+      pts: [[60, 200]],
+      tokens: 1000,
+      cost: 0.01,
+      messages: 2
+    }]
+  });
+
+  archive.captureQuotaWindows('user-a', 'dev-old', makeArchWin('Google AI Ultra', baseSec), baseMs);
+  assert.equal(archive.readQuotaWindows(baseMs)[0].plan, 'Google AI Ultra');
+  const upRes = archive.captureQuotaWindows('user-a', 'dev-new', makeArchWin('Google AI Ultra 5x', baseSec + 60), baseMs + 60_000);
+  assert.equal(upRes.changed, true);
+  assert.equal(archive.readQuotaWindows(baseMs + 60_000)[0].plan, 'Google AI Ultra 5x');
+  archive.captureQuotaWindows('user-b', 'dev-old', makeArchWin('Google AI Ultra', baseSec + 120), baseMs + 120_000);
+  assert.equal(archive.readQuotaWindows(baseMs + 120_000)[0].plan, 'Google AI Ultra 5x');
+  archive.captureQuotaWindows('user-b', 'dev-old', makeArchWin('Ultra', baseSec + 180), baseMs + 180_000);
+  assert.equal(archive.readQuotaWindows(baseMs + 180_000)[0].plan, 'Google AI Ultra 5x');
+  // Genuine transitions still work
+  archive.captureQuotaWindows('user-a', 'dev-new', makeArchWin('Google AI Ultra 20x', baseSec + 240), baseMs + 240_000);
+  assert.equal(archive.readQuotaWindows(baseMs + 240_000)[0].plan, 'Google AI Ultra 20x');
+  archive.captureQuotaWindows('user-b', 'dev-old', makeArchWin('Google AI Ultra', baseSec + 300), baseMs + 300_000);
+  assert.equal(archive.readQuotaWindows(baseMs + 300_000)[0].plan, 'Google AI Ultra 20x');
+  archive.captureQuotaWindows('user-a', 'dev-new', makeArchWin('Google AI Ultra 5x', baseSec + 360), baseMs + 360_000);
+  assert.equal(archive.readQuotaWindows(baseMs + 360_000)[0].plan, 'Google AI Ultra 5x');
+  archive.captureQuotaWindows('user-a', 'dev-new', makeArchWin('Google AI Pro', baseSec + 420), baseMs + 420_000);
+  assert.equal(archive.readQuotaWindows(baseMs + 420_000)[0].plan, 'Google AI Pro');
+
+  // 3. public-data.js buildPublicQuotaWindows: series rows, cross-pool accountInfo, and privateMeta resolution
+  const makePubRow = (accountKey, overrides = {}) => ({
+    provider: 'antigravity',
+    accountKey,
+    pool: 'claude',
+    poolLabel: 'Claude',
+    windowKind: '5h',
+    windowMin: 300,
+    startSec: baseSec - 3600,
+    resetSec: baseSec + 4 * 3600,
+    plan: 'Google AI Ultra',
+    maxUsedTenths: 250,
+    lastObservedSec: baseSec,
+    source: 'oauth',
+    pts: [[60, 250]],
+    devices: {},
+    ...overrides
+  });
+
+  const pubMixed = buildPublicQuotaWindows(
+    [
+      // Same series: older specific 5x vs newer generic Ultra -> keeps 5x
+      makePubRow('agy_aa0000000001', { resetSec: baseSec + 4 * 3600, plan: 'Google AI Ultra 5x', lastObservedSec: baseSec }),
+      makePubRow('agy_aa0000000001', { startSec: baseSec + 4 * 3600, resetSec: baseSec + 9 * 3600, plan: 'Google AI Ultra', lastObservedSec: baseSec + 3600 }),
+      // Cross-pool: newer generic Ultra in claude vs older specific 20x in gemini_pro -> upgrades to 20x across both series
+      makePubRow('agy_aa0000000002', { pool: 'claude', plan: 'Google AI Ultra', lastObservedSec: baseSec + 3600 }),
+      makePubRow('agy_aa0000000002', { pool: 'gemini_pro', poolLabel: 'Gemini Pro', plan: 'Google AI Ultra 20x', lastObservedSec: baseSec }),
+      // privateMeta has older specific 5x while quota_windows has newer generic Ultra -> keeps 5x
+      makePubRow('agy_aa0000000003', { plan: 'Google AI Ultra', lastObservedSec: baseSec + 3600 }),
+      // quota_windows has older specific 20x while privateMeta has newer generic Ultra -> keeps 20x
+      makePubRow('agy_aa0000000004', { plan: 'Google AI Ultra 20x', lastObservedSec: baseSec }),
+      // Genuine downgrade: quota_windows has older specific 5x while privateMeta has newer Google AI Pro -> Pro wins
+      makePubRow('agy_aa0000000005', { plan: 'Google AI Ultra 5x', lastObservedSec: baseSec }),
+      // Genuine tier switch: quota_windows has older 5x while privateMeta has newer 20x -> 20x wins
+      makePubRow('agy_aa0000000006', { plan: 'Google AI Ultra 5x', lastObservedSec: baseSec })
+    ],
+    {},
+    {
+      agy_aa0000000003: { hint: 'u3***01@example.com', plan: 'Google AI Ultra 5x', planUpdatedAt: new Date(baseMs).toISOString() },
+      agy_aa0000000004: { hint: 'u4***01@example.com', plan: 'Ultra', planUpdatedAt: new Date(baseMs + 3600_000).toISOString() },
+      agy_aa0000000005: { hint: 'u5***01@example.com', plan: 'Google AI Pro', planUpdatedAt: new Date(baseMs + 3600_000).toISOString() },
+      agy_aa0000000006: { hint: 'u6***01@example.com', plan: 'Google AI Ultra 20x', planUpdatedAt: new Date(baseMs + 3600_000).toISOString() }
+    }
+  );
+  assert.equal(pubMixed.accounts.find((a) => a.id === 'agy_aa0000000001').plan, 'Google AI Ultra 5x');
+  assert.equal(pubMixed.accounts.find((a) => a.id === 'agy_aa0000000002').plan, 'Google AI Ultra 20x');
+  assert.deepEqual(pubMixed.series.filter((s) => s.a === 'agy_aa0000000002').map((s) => s.plan), ['Google AI Ultra 20x', 'Google AI Ultra 20x']);
+  assert.equal(pubMixed.accounts.find((a) => a.id === 'agy_aa0000000003').plan, 'Google AI Ultra 5x');
+  assert.equal(pubMixed.accounts.find((a) => a.id === 'agy_aa0000000004').plan, 'Google AI Ultra 20x');
+  assert.equal(pubMixed.accounts.find((a) => a.id === 'agy_aa0000000005').plan, 'Google AI Pro');
+  assert.equal(pubMixed.accounts.find((a) => a.id === 'agy_aa0000000006').plan, 'Google AI Ultra 20x');
+
+  // 4. Full server integration: mergePrivateAccountMeta + qwWindowMetaByAcct + /api/public/stats + Codex Pro Max
+  let nowMs = Date.parse('2026-12-19T12:00:00Z');
+  const { request, dir } = await fixture(t, { now: () => nowMs });
+  const privPath = path.join(dir, 'agy-accounts-private.json');
+  const agyUltraAcct = 'agy_444455556666';
+  const codexMaxAcct = 'codex_777788889999';
+  const t10Iso = '2026-12-19T10:00:00.000Z';
+  const t0955Iso = '2026-12-19T09:55:00.000Z';
+  const t11Iso = '2026-12-19T11:00:00.000Z';
+  const t1130Iso = '2026-12-19T11:30:00.000Z';
+  const t1145Iso = '2026-12-19T11:45:00.000Z';
+  const t10Sec = Math.floor(Date.parse(t10Iso) / 1000);
+  const t11Sec = Math.floor(Date.parse(t11Iso) / 1000);
+
+  // 4a. Old collector uploads generic "Google AI Ultra" at 10:00 + Codex "Pro Max"
+  const dayEntry = (tokens, model) => ({
+    tokens, cost: tokens / 1e6, messages: 1, cacheReadTokens: 0, cacheWriteTokens: 0, outputTokens: 50,
+    perModel: { [model]: { tokens, cost: tokens / 1e6 } }
+  });
+  assert.equal((await request('/api/ingest', users[0], {
+    ...payload('dev-old-fleet', 1000),
+    agyAccounts: {
+      version: 1,
+      accounts: {
+        [agyUltraAcct]: { hint: 'ul***01@example.com', provider: 'antigravity', plan: 'Google AI Ultra', planUpdatedAt: t10Iso, lastSeen: t10Iso },
+        [codexMaxAcct]: { hint: 'pm***01@example.com', provider: 'codex', plan: 'Pro Max', planUpdatedAt: t10Iso, lastSeen: t10Iso }
+      },
+      daily: [{
+        date: '2026-12-19',
+        accounts: {
+          [agyUltraAcct]: dayEntry(500, 'claude-opus-4-6'),
+          [codexMaxAcct]: dayEntry(500, 'gpt-5.4')
+        }
+      }]
+    },
+    quotaWindows: {
+      version: 1,
+      accounts: {
+        [agyUltraAcct]: { provider: 'antigravity', hint: 'ul***01@example.com', plan: 'Google AI Ultra', planUpdatedAt: t10Iso }
+      },
+      windows: [{
+        provider: 'antigravity',
+        accountKey: agyUltraAcct,
+        pool: 'claude',
+        poolLabel: 'Claude',
+        kind: '5h',
+        windowMin: 300,
+        startSec: t10Sec - 3600,
+        resetSec: t10Sec + 4 * 3600,
+        plan: 'Google AI Ultra',
+        source: 'oauth',
+        observedAtSec: t10Sec,
+        pts: [[60, 150]],
+        tokens: 500,
+        cost: 0.01,
+        messages: 1
+      }]
+    }
+  })).status, 200);
+
+  // 4b. New collector upgrades generic Ultra -> "Google AI Ultra 5x" even with slightly earlier timestamp (09:55), keeping max planUpdatedAt (10:00)
+  assert.equal((await request('/api/ingest', users[1], {
+    ...payload('dev-new-fleet', 1000),
+    agyAccounts: {
+      version: 1,
+      accounts: {
+        [agyUltraAcct]: { hint: 'ul***01@example.com', provider: 'antigravity', plan: 'Google AI Ultra 5x', planUpdatedAt: t0955Iso, lastSeen: t0955Iso }
+      },
+      daily: []
+    }
+  })).status, 200);
+
+  let priv = JSON.parse(fs.readFileSync(privPath, 'utf8'));
+  assert.equal(priv[agyUltraAcct].plan, 'Google AI Ultra 5x');
+  assert.equal(priv[agyUltraAcct].planUpdatedAt, t10Iso);
+  assert.equal(priv[codexMaxAcct].plan, 'Pro Max');
+
+  // 4c. Old collector replays newer generic "Google AI Ultra" & "Ultra" (11:00) via agyAccounts, quotaWindows.accounts, AND mixed-window batch
+  assert.equal((await request('/api/ingest', users[0], {
+    ...payload('dev-old-fleet', 1200),
+    agyAccounts: {
+      version: 1,
+      accounts: {
+        [agyUltraAcct]: { hint: 'ul***01@example.com', provider: 'antigravity', plan: 'Google AI Ultra', planUpdatedAt: t11Iso, lastSeen: t11Iso }
+      },
+      daily: []
+    },
+    quotaWindows: {
+      version: 1,
+      accounts: {
+        [agyUltraAcct]: { provider: 'antigravity', hint: 'ul***01@example.com', plan: 'Ultra', planUpdatedAt: t11Iso }
+      },
+      windows: [
+        {
+          provider: 'antigravity',
+          accountKey: agyUltraAcct,
+          pool: 'claude',
+          poolLabel: 'Claude',
+          kind: '5h',
+          windowMin: 300,
+          startSec: t10Sec - 3600,
+          resetSec: t10Sec + 4 * 3600,
+          plan: 'Google AI Ultra 5x',
+          source: 'oauth',
+          observedAtSec: t10Sec,
+          pts: [[60, 150]],
+          tokens: 500,
+          cost: 0.01,
+          messages: 1
+        },
+        {
+          provider: 'antigravity',
+          accountKey: agyUltraAcct,
+          pool: 'gemini_pro',
+          poolLabel: 'Gemini Pro',
+          kind: '5h',
+          windowMin: 300,
+          startSec: t11Sec - 3600,
+          resetSec: t11Sec + 4 * 3600,
+          plan: 'Google AI Ultra',
+          source: 'oauth',
+          observedAtSec: t11Sec,
+          pts: [[60, 180]],
+          tokens: 600,
+          cost: 0.01,
+          messages: 1
+        }
+      ]
+    }
+  })).status, 200);
+
+  priv = JSON.parse(fs.readFileSync(privPath, 'utf8'));
+  assert.equal(priv[agyUltraAcct].plan, 'Google AI Ultra 5x');
+  assert.equal(priv[agyUltraAcct].planUpdatedAt, t10Iso);
+
+  let stats = await (await request('/api/public/stats')).json();
+  assert.equal(stats.accounts.find((a) => a.id === agyUltraAcct).plan, 'Google AI Ultra 5x');
+  assert.equal(stats.quotaWindows.accounts.find((a) => a.id === agyUltraAcct).plan, 'Google AI Ultra 5x');
+  assert.deepEqual(
+    stats.quotaWindows.series.filter((s) => s.a === agyUltraAcct).map((s) => s.plan),
+    ['Google AI Ultra 5x', 'Google AI Ultra 5x']
+  );
+  assert.equal(stats.accounts.find((a) => a.id === codexMaxAcct).plan, 'Pro Max');
+
+  // 4d. Genuine upgrade (Ultra 5x -> Ultra 20x at 11:30) and genuine downgrade (Ultra 20x -> Google AI Pro at 11:45) work normally
+  assert.equal((await request('/api/ingest', users[1], {
+    ...payload('dev-new-fleet', 1400),
+    agyAccounts: {
+      version: 1,
+      accounts: {
+        [agyUltraAcct]: { hint: 'ul***01@example.com', provider: 'antigravity', plan: 'Google AI Ultra 20x', planUpdatedAt: t1130Iso, lastSeen: t1130Iso }
+      },
+      daily: []
+    }
+  })).status, 200);
+  stats = await (await request('/api/public/stats')).json();
+  assert.equal(stats.accounts.find((a) => a.id === agyUltraAcct).plan, 'Google AI Ultra 20x');
+  assert.equal(stats.quotaWindows.accounts.find((a) => a.id === agyUltraAcct).plan, 'Google AI Ultra 20x');
+
+  assert.equal((await request('/api/ingest', users[1], {
+    ...payload('dev-new-fleet', 1500),
+    agyAccounts: {
+      version: 1,
+      accounts: {
+        [agyUltraAcct]: { hint: 'ul***01@example.com', provider: 'antigravity', plan: 'Google AI Pro', planUpdatedAt: t1145Iso, lastSeen: t1145Iso }
+      },
+      daily: []
+    }
+  })).status, 200);
+  stats = await (await request('/api/public/stats')).json();
+  assert.equal(stats.accounts.find((a) => a.id === agyUltraAcct).plan, 'Google AI Pro');
+  assert.equal(stats.quotaWindows.accounts.find((a) => a.id === agyUltraAcct).plan, 'Google AI Pro');
+  assert.deepEqual(
+    stats.quotaWindows.series.filter((s) => s.a === agyUltraAcct).map((s) => s.plan),
+    ['Google AI Pro', 'Google AI Pro']
+  );
+
+  // 4e. Brand-new accounts with multi-window batches directly exercise qwWindowMetaByAcct upgradingUltra & downgradingUltra
+  const agyBatchUp = 'agy_aaaa11112222';
+  const agyBatchKeep = 'agy_bbbb11112222';
+  assert.equal((await request('/api/ingest', users[0], {
+    ...payload('dev-batch-qw', 500),
+    quotaWindows: {
+      version: 1,
+      windows: [
+        // Newer generic Ultra first, then older specific Ultra 5x -> upgrades to Ultra 5x with max obsSec (t11Sec)
+        {
+          provider: 'antigravity', accountKey: agyBatchUp, pool: 'claude', poolLabel: 'Claude',
+          kind: '5h', windowMin: 300, startSec: t11Sec - 3600, resetSec: t11Sec + 4 * 3600,
+          plan: 'Google AI Ultra', source: 'oauth', observedAtSec: t11Sec, pts: [[60, 100]], tokens: 100, cost: 0.001, messages: 1
+        },
+        {
+          provider: 'antigravity', accountKey: agyBatchUp, pool: 'gemini_pro', poolLabel: 'Gemini Pro',
+          kind: '5h', windowMin: 300, startSec: t10Sec - 3600, resetSec: t10Sec + 4 * 3600,
+          plan: 'Google AI Ultra 5x', source: 'oauth', observedAtSec: t10Sec, pts: [[60, 100]], tokens: 100, cost: 0.001, messages: 1
+        },
+        // Older specific Ultra 20x first, then newer generic Ultra -> keeps Ultra 20x
+        {
+          provider: 'antigravity', accountKey: agyBatchKeep, pool: 'claude', poolLabel: 'Claude',
+          kind: '5h', windowMin: 300, startSec: t10Sec - 3600, resetSec: t10Sec + 4 * 3600,
+          plan: 'Google AI Ultra 20x', source: 'oauth', observedAtSec: t10Sec, pts: [[60, 100]], tokens: 100, cost: 0.001, messages: 1
+        },
+        {
+          provider: 'antigravity', accountKey: agyBatchKeep, pool: 'gemini_pro', poolLabel: 'Gemini Pro',
+          kind: '5h', windowMin: 300, startSec: t11Sec - 3600, resetSec: t11Sec + 4 * 3600,
+          plan: 'Ultra', source: 'oauth', observedAtSec: t11Sec, pts: [[60, 100]], tokens: 100, cost: 0.001, messages: 1
+        }
+      ]
+    }
+  })).status, 200);
+  priv = JSON.parse(fs.readFileSync(privPath, 'utf8'));
+  assert.equal(priv[agyBatchUp].plan, 'Google AI Ultra 5x');
+  assert.equal(priv[agyBatchUp].planUpdatedAt, t11Iso);
+  assert.equal(priv[agyBatchKeep].plan, 'Google AI Ultra 20x');
+  assert.equal(priv[agyBatchKeep].planUpdatedAt, t10Iso);
+  stats = await (await request('/api/public/stats')).json();
+  assert.equal(stats.quotaWindows.accounts.find((a) => a.id === agyBatchUp).plan, 'Google AI Ultra 5x');
+  assert.equal(stats.quotaWindows.accounts.find((a) => a.id === agyBatchKeep).plan, 'Google AI Ultra 20x');
 });

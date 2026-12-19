@@ -24,6 +24,8 @@ const {
   QUOTA_POOL_RE,
   providerForAccountKey,
   cleanLabel,
+  isUltraPlanDowngrade,
+  isUltraPlanUpgrade,
   mergeMaskedEmailHint,
   publicUser,
   publicDeviceId,
@@ -602,7 +604,8 @@ async function createApp(options = {}) {
     if (quotaWindows && Array.isArray(quotaWindows.accounts)) {
       const qwPlanById = new Map(quotaWindows.accounts.filter((a) => a.plan).map((a) => [a.id, cleanLabel(a.plan, 40)]));
       for (const acct of accounts) {
-        if (!acct.plan && qwPlanById.has(acct.id)) acct.plan = qwPlanById.get(acct.id);
+        const qwPlan = qwPlanById.get(acct.id);
+        if (qwPlan && (!acct.plan || isUltraPlanUpgrade(acct.plan, qwPlan))) acct.plan = qwPlan;
       }
     }
     const groups = normalizeGroupsConfig(groupsConfig, users, accounts);
@@ -783,12 +786,19 @@ async function createApp(options = {}) {
       let nextPlan = prevPlan;
       let nextPlanUpdatedAt = prev.planUpdatedAt || '';
       if (incomingPlan) {
+        const downgradingUltra = isUltraPlanDowngrade(prevPlan, incomingPlan);
+        const upgradingUltra = isUltraPlanUpgrade(prevPlan, incomingPlan);
         const cmp = compareIsoTs(incomingPlanTs, prevPlanUpdatedAt);
-        if (!prevPlan || (!hasPrevPlanUpdatedAt && validPlanUpdatedAt) || cmp > 0 || (cmp === 0 && incomingPlan !== prevPlan)) {
-          nextPlan = incomingPlan;
-          nextPlanUpdatedAt = incomingPlanTs;
-        } else if (cmp === 0 && !prev.planUpdatedAt && incomingPlanTs) {
-          nextPlanUpdatedAt = incomingPlanTs;
+        if (!downgradingUltra) {
+          if (!prevPlan || (!hasPrevPlanUpdatedAt && validPlanUpdatedAt) || cmp > 0 || (cmp === 0 && incomingPlan !== prevPlan)) {
+            nextPlan = incomingPlan;
+            nextPlanUpdatedAt = incomingPlanTs;
+          } else if (upgradingUltra) {
+            nextPlan = incomingPlan;
+            if (!nextPlanUpdatedAt && prevPlanUpdatedAt) nextPlanUpdatedAt = prevPlanUpdatedAt;
+          } else if (cmp === 0 && !prev.planUpdatedAt && incomingPlanTs) {
+            nextPlanUpdatedAt = incomingPlanTs;
+          }
         }
       }
       const seenByChanged = Boolean(nextLast && mergedSeenBy !== prevSeenBy);
@@ -851,9 +861,13 @@ async function createApp(options = {}) {
           qwWindowMetaByAcct.set(k, entry);
         } else {
           if (obsSec > entry.maxObsSec) entry.maxObsSec = obsSec;
-          if (winPlan && (!entry.plan || obsSec >= entry.planObsSec)) {
-            entry.plan = winPlan;
-            entry.planObsSec = obsSec;
+          if (winPlan) {
+            const downgradingUltra = isUltraPlanDowngrade(entry.plan, winPlan);
+            const upgradingUltra = isUltraPlanUpgrade(entry.plan, winPlan);
+            if (!downgradingUltra && (!entry.plan || upgradingUltra || obsSec >= entry.planObsSec)) {
+              entry.plan = winPlan;
+              entry.planObsSec = Math.max(obsSec, entry.planObsSec);
+            }
           }
         }
       }
