@@ -1178,7 +1178,7 @@ function setStatsData(raw) {
     const uDevs = [];
     const uDevIdx = new Map();
     for (let j = 0; j < (user.devices || []).length; j++) {
-      const dev = { ...user.devices[j], owner: user.name };
+      const dev = { ...user.devices[j], owner: user.name, ownerId: user.id };
       uDevs.push(dev);
       uDevIdx.set(dev.id, j);
       allDevIdx.set(dev.id, allDevicesList.length);
@@ -1413,6 +1413,10 @@ function accountMatchesProvider(acctId, providerFilter = state.provider) {
   if (acctId === 'unattributed') return providerFilter === 'antigravity';
   return accountProvider(acctId) === providerFilter;
 }
+
+const userJumpTitle = (name) => state.lang === 'zh'
+  ? `点击查看 ${name} 的个人用量详情`
+  : `View ${name}'s usage details`;
 
 const accountAlias = (id) => {
   if (id === 'unattributed') return t('Unattributed');
@@ -3298,8 +3302,12 @@ function renderShareKpisAndBar(report) {
   if (ranked.length > 0 && metricTotal > 0) {
     const top = ranked[0];
     const pct = (metricShare(top) * 100).toFixed(1) + '%';
-    topEl.innerHTML = `<span class="share-top-member-val"><i class="color-dot" style="background:${top.color}"></i><span class="share-top-member-name">${esc(top.name)}</span><span class="share-stat-sub">${pct}</span></span>`;
-    topEl.title = `${top.name}: ${isCost ? money(top.costUsd) : exact(top.tokens) + ' tokens'} (${pct})`;
+    const topMetricTip = `${top.name}: ${isCost ? money(top.costUsd) : exact(top.tokens) + ' tokens'} (${pct})`;
+    const topNameHtml = top.id && userById.has(top.id)
+      ? `<button type="button" class="user-jump-link share-top-member-name" data-user="${esc(top.id)}" title="${esc(userJumpTitle(top.name) + ' · ' + topMetricTip)}">${esc(top.name)}</button>`
+      : `<span class="share-top-member-name">${esc(top.name)}</span>`;
+    topEl.innerHTML = `<span class="share-top-member-val"><i class="color-dot" style="background:${top.color}"></i>${topNameHtml}<span class="share-stat-sub">${pct}</span></span>`;
+    topEl.title = topMetricTip;
   } else {
     topEl.textContent = '—';
     topEl.title = '';
@@ -3961,8 +3969,11 @@ function renderMonthlyShare({ pushHistory = false } = {}) {
     const subLine = m.breakdown.length > 0
       ? `<span class="share-member-devices">${m.breakdown.slice(0, 4).map((d) => `${esc(d.name)} (${compact(d.tokens)})`).join(' · ')}${m.breakdown.length > 4 ? ` +${m.breakdown.length - 4}` : ''}</span>`
       : '';
+    const memberTitleHtml = m.id && userById.has(m.id)
+      ? `<button type="button" class="user-jump-link share-member-title" data-user="${esc(m.id)}" title="${esc(userJumpTitle(m.name))}">${esc(m.name)}</button>`
+      : `<span class="share-member-title">${esc(m.name)}</span>`;
     return `<tr>
-      <td><div class="share-member-name"><i class="color-dot" style="background:${m.color}"></i><div><span class="share-member-title">${esc(m.name)}</span>${subLine}</div></div></td>
+      <td><div class="share-member-name"><i class="color-dot" style="background:${m.color}"></i><div>${memberTitleHtml}${subLine}</div></div></td>
       <td title="${exact(m.tokens)}">${compact(m.tokens)}</td>
       <td><span class="share-pct-cell"><strong>${pct}%</strong><span class="share-mini-bar"><i style="width:${pct}%;background:${m.color}"></i></span></span></td>
       <td>${money(m.costUsd)}</td>
@@ -5770,7 +5781,7 @@ function renderDevices() {
   const isShareMode = state.tab === 'share' && state.user === 'all';
   const list = isShareMode
     ? allDevicesList
-    : users().flatMap((user) => user.devices.map((device) => ({ ...device, owner: user.name })));
+    : users().flatMap((user) => user.devices.map((device) => ({ ...device, owner: user.name, ownerId: user.id })));
   $('devices-total').textContent = list.length + ' ' + t('connected'); $('devices-empty').hidden = list.length > 0;
   const deviceUploads = new Map((uploadData?.users || []).flatMap((user) => user.devices.map((device) => [device.id, device])));
   const trafficTitle = uploadFailed ? t('Traffic unavailable. Last recorded values shown.') : uploadData ? formatDateTime(uploadData.generatedAt, uploadData.timeZone) : '';
@@ -5813,7 +5824,10 @@ function renderDevices() {
     }
     const statusPill = `<span class="status-pill${device.stale ? ' stale' : ''}">${device.stale ? labelStale : labelSynced}</span>`;
     const statusHtml = versionPill ? `<span class="device-status-group">${statusPill}${versionPill}</span>` : statusPill;
-    return `<tr><td><span class="device-title">${esc(device.name)}</span><span class="device-subtitle">${esc(device.platform)}${versionTag} · ${labelLastSynced} ${relative(device.updatedAt)}</span></td><td>${esc(device.owner)}</td><td>${statusHtml}</td><td title="${exact(totalTokens)}">${compact(totalTokens)}</td><td>${money(costUsd)}</td><td>${device.activeDays ?? '—'}</td><td class="device-upload-cell" title="${escTrafficTitle}">${trafficRows}</td></tr>`;
+    const ownerHtml = device.ownerId && userById.has(device.ownerId) && state.user !== device.ownerId
+      ? `<button type="button" class="user-jump-link device-owner-link" data-user="${esc(device.ownerId)}" title="${esc(userJumpTitle(device.owner))}">${esc(device.owner)}</button>`
+      : esc(device.owner);
+    return `<tr><td><span class="device-title">${esc(device.name)}</span><span class="device-subtitle">${esc(device.platform)}${versionTag} · ${labelLastSynced} ${relative(device.updatedAt)}</span></td><td>${ownerHtml}</td><td>${statusHtml}</td><td title="${exact(totalTokens)}">${compact(totalTokens)}</td><td>${money(costUsd)}</td><td>${device.activeDays ?? '—'}</td><td class="device-upload-cell" title="${escTrafficTitle}">${trafficRows}</td></tr>`;
   }).join('');
 }
 
@@ -6297,9 +6311,12 @@ document.addEventListener('click', (event) => {
     return;
   }
   if (target.dataset.user) {
-    if (state.user === target.dataset.user) return;
+    const uid = target.dataset.user;
+    if (!uid || (uid !== 'all' && !userById.has(uid)) || state.user === uid) return;
+    const fromJumpLink = target.classList.contains('user-jump-link');
     closeAllPopovers({ restoreFocus: false });
-    state.user = target.dataset.user;
+    hideShareChartTooltip();
+    state.user = uid;
     if (state.user !== 'all' && state.tab === 'share') state.tab = 'usage';
     state.usageSelectedCycleKey = '';
     state.device = 'all';
@@ -6313,6 +6330,9 @@ document.addEventListener('click', (event) => {
     savePrefs();
     syncUrl({ push: true });
     render();
+    if (fromJumpLink && window.scrollY > 80) {
+      window.scrollTo(0, 0);
+    }
   }
 });
 $('heat-3d').addEventListener('pointerdown', (event) => {

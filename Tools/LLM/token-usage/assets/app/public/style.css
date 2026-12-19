@@ -3551,6 +3551,58 @@ tbody tr:hover {
   white-space: nowrap;
 }
 
+.user-jump-link {
+  appearance: none;
+  display: inline-block;
+  border: 0;
+  background: transparent;
+  padding: 2px 5px;
+  margin: -2px -5px;
+  border-radius: 5px;
+  font: inherit;
+  color: var(--text-primary);
+  text-align: left;
+  white-space: nowrap;
+  cursor: pointer;
+  text-decoration: underline;
+  text-decoration-style: dashed;
+  text-decoration-color: var(--accent-border);
+  text-underline-offset: 3px;
+  text-decoration-thickness: 1px;
+  -webkit-tap-highlight-color: transparent;
+  transition: color var(--transition-fast), background-color var(--transition-fast), text-decoration-color var(--transition-fast);
+}
+
+.user-jump-link:hover,
+.user-jump-link:active {
+  color: var(--accent-text);
+  background: var(--accent-soft);
+  text-decoration-style: solid;
+  text-decoration-color: currentColor;
+}
+
+.user-jump-link:focus-visible {
+  outline: 2px solid var(--accent-border);
+  outline-offset: 2px;
+  color: var(--accent-text);
+}
+
+.share-top-member-name.user-jump-link {
+  padding: 0 3px;
+  margin: 0 -3px;
+  min-width: 0;
+  max-width: 100%;
+  text-underline-offset: 2px;
+}
+
+.share-member-title.user-jump-link {
+  display: inline-block;
+}
+
+.device-owner-link {
+  font-weight: 500;
+}
+
 .share-stat-sub {
   font-size: 12px;
   font-weight: 500;
@@ -4908,6 +4960,7 @@ html.theme-transitioning .quota-cycle-detail,
 html.theme-transitioning .quota-cycle-detail-unattr,
 html.theme-transitioning .share-unattributed-note,
 html.theme-transitioning .share-unattr-link,
+html.theme-transitioning .user-jump-link,
 html.theme-transitioning .share-donut-cycle-pill,
 html.theme-transitioning .share-donut-cycle-reset,
 html.theme-transitioning .nav-indicator,
