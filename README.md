@@ -41,6 +41,7 @@ Categories follow `<category>/<skill>/SKILL.md`; the installers discover them au
 ### Writing
 
 - [no-ai-slop](Writing/no-ai-slop/): edit English or Chinese drafts to remove AI patterns while preserving personal voice.
+- [ppt-design](Writing/ppt-design/): design and render high-taste 16:9 Chinese project-proposal and grant-defense slide decks (HTML+SVG or editable `.pptx`) directly from rough ideas or outlines.
 - [write-paper](Writing/write-paper/): draft, polish, translate, and de-AI academic papers while preserving scientific meaning and evidence bounds.
 - [writing-a-project-proposal](Writing/writing-a-project-proposal/): draft Chinese project proposals.
 - [wty-markdown-standards](Writing/wty-markdown-standards/): format concise Markdown documentation, bilingual READMEs, and changelogs.
