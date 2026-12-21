@@ -1332,6 +1332,10 @@ h1 {
   box-shadow: none;
 }
 
+.range-tabs-usage {
+  display: none;
+}
+
 .segmented.tiny {
   height: var(--h-compact);
   padding: 1px;
@@ -4428,6 +4432,19 @@ footer > div {
     display: contents;
   }
 
+  .view-toolbar[data-active-tab="usage"] .range-tabs-toolbar {
+    display: none;
+  }
+
+  .range-tabs-usage {
+    display: inline-flex;
+    order: 2;
+    justify-self: start;
+    max-width: 100%;
+    margin-top: 2px;
+    margin-bottom: -6px;
+  }
+
   .contributions {
     order: 0;
   }
@@ -4437,15 +4454,15 @@ footer > div {
   }
 
   .chart-panel {
-    order: 2;
-  }
-
-  .details-panel {
     order: 3;
   }
 
-  .mix-panel {
+  .details-panel {
     order: 4;
+  }
+
+  .mix-panel {
+    order: 5;
   }
 
   .contributions .panel-heading {
@@ -4635,6 +4652,10 @@ footer > div {
     justify-content: space-between;
     overflow-x: auto;
     scrollbar-width: none;
+  }
+
+  .range-tabs-usage {
+    justify-self: stretch;
   }
 
   .range-tabs::-webkit-scrollbar {

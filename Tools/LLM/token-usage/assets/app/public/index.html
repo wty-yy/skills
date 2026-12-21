@@ -72,13 +72,13 @@
       </dl>
     </section>
 
-    <div class="view-toolbar">
+    <div class="view-toolbar" data-active-tab="usage">
       <div aria-label="数据视图" class="segmented section-tabs" role="tablist">
         <button aria-selected="true" class="active" data-i18n="Usage" data-tab="usage" id="tab-usage" role="tab" type="button">Usage</button>
         <button aria-selected="false" data-i18n="Models" data-tab="models" id="tab-models" role="tab" type="button">Models</button>
         <button aria-selected="false" data-i18n="Monthly share" data-tab="share" id="tab-share" role="tab" type="button">Monthly share</button>
       </div>
-      <div aria-label="用量时间范围" class="segmented range-tabs" role="group">
+      <div aria-label="用量时间范围" class="segmented range-tabs range-tabs-toolbar" role="group">
         <button data-i18n="Lifetime" data-period="lifetime" type="button">Lifetime</button>
         <button class="active" data-i18n="30d" data-period="30d" type="button">30d</button>
         <button data-i18n="7d" data-period="7d" type="button">7d</button>
@@ -177,6 +177,13 @@
         </div>
 
         <div class="right-column">
+          <div aria-label="用量时间范围" class="segmented range-tabs range-tabs-usage" role="group">
+            <button data-i18n="Lifetime" data-period="lifetime" type="button">Lifetime</button>
+            <button class="active" data-i18n="30d" data-period="30d" type="button">30d</button>
+            <button data-i18n="7d" data-period="7d" type="button">7d</button>
+            <button data-i18n="This month" data-period="month" type="button">This month</button>
+            <button data-i18n="Last month" data-period="last-month" type="button">Last month</button>
+          </div>
           <section class="panel chart-panel">
             <div class="panel-heading">
               <div class="panel-heading-copy">

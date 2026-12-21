@@ -6079,7 +6079,9 @@ function renderControls({ includeNav = false, navImmediate = false, immediateAll
   $('usage-view').hidden = state.tab !== 'usage';
   $('models-view').hidden = state.tab !== 'models';
   $('share-view').hidden = state.tab !== 'share';
-  const rangeTabs = document.querySelector('.range-tabs');
+  const viewToolbar = document.querySelector('.view-toolbar');
+  if (viewToolbar) viewToolbar.dataset.activeTab = state.tab;
+  const rangeTabs = document.querySelector('.range-tabs-toolbar');
   if (rangeTabs) rangeTabs.hidden = state.tab === 'share';
   if (tabChanged) triggerViewReveal(state.tab === 'usage' ? $('usage-view') : state.tab === 'models' ? $('models-view') : $('share-view'));
   const items = [];
