@@ -16,6 +16,10 @@ Categories follow `<category>/<skill>/SKILL.md`; the installers discover them au
 - [polish-ui](Coding/polish-ui/): refine and de-slop information-dense web consoles, dashboards, and developer tools without functional regression.
 - [python-docstring-standard](Coding/python-docstring-standard/): standardize Python script headers, class docstrings, and function docstrings.
 
+### Daily
+
+- [invoice-manager](Daily/invoice-manager/): collect, verify, and archive e-invoices, maintain in-place Excel reimbursement ledgers with status sorting and exact Decimal reconciliation, and handle Linux WPS Cloud sync safely via an external local profile.
+
 ### Tools
 
 - [build-vps](Tools/build-vps/): set up VPS access, proxy nodes, and Clash Verge subscriptions with bandwidth usage and automatic rules.

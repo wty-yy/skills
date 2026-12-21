@@ -1,0 +1,27 @@
+{
+  "buyer_name": "示例大学",
+  "tax_id": "12100000000000000X",
+  "wps_uid": "000000000",
+  "wps_cloud_root": "/home/<user>/Documents/WPS Cloud Files/000000000",
+  "wps_meta_dir": "/home/<user>/Documents/WPS Cloud Files/.000000000",
+  "active_batch_dir": "/home/<user>/Documents/WPS Cloud Files/000000000/invoices/2026.11,12",
+  "items_xlsx": "2026.11,12物品发票.xlsx",
+  "shipping_xlsx": "2026.11,12运单发票.xlsx",
+  "items_pdf_subdir": "物品",
+  "shipping_pdf_subdir": "运单",
+  "imapmail_home": "/home/<user>",
+  "mail_accounts": ["qq", "gmail", "edu"],
+  "batch_baseline": {
+    "batch_label": "2026.11-12",
+    "already_reimbursed_lump_sum": "10000.00",
+    "external_items": [
+      {
+        "name": "示例月度订阅票据",
+        "amount": "0.00",
+        "has_invoice": "有",
+        "status": "已报销"
+      }
+    ],
+    "notes": "按批次更新历史整批打款金额与表外票据清单"
+  }
+}
