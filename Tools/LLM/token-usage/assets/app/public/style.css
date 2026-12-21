@@ -1912,7 +1912,8 @@ h1 {
 .display-label,
 .group-label,
 .provider-label,
-.quota-overlay-label {
+.quota-overlay-label,
+.devices-user-label {
   display: inline-flex;
   align-items: center;
   gap: 4px;
@@ -1931,14 +1932,16 @@ h1 {
 .display-label:hover,
 .group-label:hover,
 .provider-label:hover,
-.quota-overlay-label:hover {
+.quota-overlay-label:hover,
+.devices-user-label:hover {
   border-color: var(--border-strong);
 }
 
 .display-label.is-select-open,
 .group-label.is-select-open,
 .provider-label.is-select-open,
-.quota-overlay-label.is-select-open {
+.quota-overlay-label.is-select-open,
+.devices-user-label.is-select-open {
   border-color: var(--accent);
   box-shadow: 0 0 0 2px var(--select-ring);
 }
@@ -1946,7 +1949,8 @@ h1 {
 .display-label:has(.ui-select-trigger:focus-visible),
 .group-label:has(.ui-select-trigger:focus-visible),
 .provider-label:has(.ui-select-trigger:focus-visible),
-.quota-overlay-label:has(.ui-select-trigger:focus-visible) {
+.quota-overlay-label:has(.ui-select-trigger:focus-visible),
+.devices-user-label:has(.ui-select-trigger:focus-visible) {
   outline: 2px solid var(--accent);
   outline-offset: 2px;
 }
@@ -1954,7 +1958,8 @@ h1 {
 .display-label > span,
 .group-label > span,
 .provider-label > span,
-.quota-overlay-label > span {
+.quota-overlay-label > span,
+.devices-user-label > span {
   white-space: nowrap;
   flex-shrink: 0;
 }
@@ -1962,7 +1967,8 @@ h1 {
 .display-label select,
 .group-label select,
 .provider-label select,
-.quota-overlay-label select {
+.quota-overlay-label select,
+.devices-user-label select {
   height: 24px;
   border: 0;
   background-color: transparent;
@@ -1976,7 +1982,8 @@ h1 {
 .display-label .ui-select-trigger,
 .group-label .ui-select-trigger,
 .provider-label .ui-select-trigger,
-.quota-overlay-label .ui-select-trigger {
+.quota-overlay-label .ui-select-trigger,
+.devices-user-label .ui-select-trigger {
   height: 24px;
   border: 0;
   background: transparent;
@@ -1993,10 +2000,12 @@ h1 {
 .group-label .ui-select-trigger:hover:not(:disabled),
 .provider-label .ui-select-trigger:hover:not(:disabled),
 .quota-overlay-label .ui-select-trigger:hover:not(:disabled),
+.devices-user-label .ui-select-trigger:hover:not(:disabled),
 .display-label .ui-select-trigger.is-open,
 .group-label .ui-select-trigger.is-open,
 .provider-label .ui-select-trigger.is-open,
-.quota-overlay-label .ui-select-trigger.is-open {
+.quota-overlay-label .ui-select-trigger.is-open,
+.devices-user-label .ui-select-trigger.is-open {
   border-color: transparent;
   background: transparent;
   box-shadow: none;
@@ -2005,7 +2014,8 @@ h1 {
 .display-label .ui-select-trigger:focus-visible,
 .group-label .ui-select-trigger:focus-visible,
 .provider-label .ui-select-trigger:focus-visible,
-.quota-overlay-label .ui-select-trigger:focus-visible {
+.quota-overlay-label .ui-select-trigger:focus-visible,
+.devices-user-label .ui-select-trigger:focus-visible {
   outline: none;
 }
 
@@ -2013,7 +2023,8 @@ h1 {
   .display-label .ui-select-trigger:focus-visible,
   .group-label .ui-select-trigger:focus-visible,
   .provider-label .ui-select-trigger:focus-visible,
-  .quota-overlay-label .ui-select-trigger:focus-visible {
+  .quota-overlay-label .ui-select-trigger:focus-visible,
+  .devices-user-label .ui-select-trigger:focus-visible {
     outline: 2px solid var(--accent);
     outline-offset: 1px;
   }
@@ -2835,11 +2846,26 @@ h1 {
 }
 
 /* Usage details panel */
-.details-heading > span {
+.details-heading > span,
+.devices-heading-controls > span {
   font-size: 11px;
   color: var(--text-muted);
   font-variant-numeric: tabular-nums;
   white-space: nowrap;
+}
+
+.devices-heading {
+  flex-wrap: wrap;
+  row-gap: 8px;
+}
+
+.devices-heading-controls {
+  display: inline-flex;
+  align-items: center;
+  gap: 10px;
+  flex-wrap: wrap;
+  justify-content: flex-end;
+  min-width: 0;
 }
 
 .usage-details {
@@ -2898,7 +2924,7 @@ h1 {
   font-size: 11px;
   font-weight: 500;
   color: var(--text-muted);
-  padding-top: 2px;
+  padding-top: 4px;
 }
 
 .tool-tags {
@@ -4143,8 +4169,42 @@ footer > span {
 
 footer > div {
   display: flex;
-  gap: 16px;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 8px 16px;
   flex-wrap: wrap;
+}
+
+.footer-links {
+  display: inline-flex;
+  align-items: center;
+  gap: 12px;
+  padding-left: 16px;
+  border-left: 1px solid var(--border-subtle);
+}
+
+.footer-link {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  color: var(--text-secondary);
+  text-decoration: none;
+  white-space: nowrap;
+  border-radius: 3px;
+  transition: color var(--transition-fast);
+}
+
+.footer-link:hover {
+  color: var(--accent-text);
+  text-decoration: underline;
+  text-underline-offset: 3px;
+}
+
+.footer-link-icon {
+  width: 12px;
+  height: 12px;
+  flex-shrink: 0;
+  opacity: 0.85;
 }
 
 /* Responsive layouts */
@@ -4862,7 +4922,14 @@ footer > div {
   }
 
   footer > div {
+    justify-content: flex-start;
     gap: 8px 14px;
+  }
+
+  .footer-links {
+    padding-left: 0;
+    border-left: 0;
+    width: 100%;
   }
 }
 
@@ -4964,7 +5031,9 @@ html.theme-transitioning .user-jump-link,
 html.theme-transitioning .share-donut-cycle-pill,
 html.theme-transitioning .share-donut-cycle-reset,
 html.theme-transitioning .nav-indicator,
-html.theme-transitioning .seg-indicator {
+html.theme-transitioning .seg-indicator,
+html.theme-transitioning .footer-links,
+html.theme-transitioning .footer-link {
   transition: background-color 180ms ease-out, border-color 180ms ease-out, color 180ms ease-out !important;
 }
 

@@ -301,6 +301,7 @@ let lastUploadEtag = '';
 let lastProviderSelectKey = '';
 let lastQuotaOverlaySelectKey = '';
 let lastDeviceSelectKey = '';
+let lastDevicesUserSelectKey = '';
 let lastHeatYearKey = '';
 let lastUsageCycleStripKey = '';
 let lastShareCycleStripKey = '';
@@ -310,6 +311,8 @@ let lastProfileQuotaOverflowEntries = [];
 let lastQuotaMoreMenuHtml = '';
 let openPopoverKind = '';
 let popoverOpenRaf = 0;
+let popoverOpenedScrollX = 0;
+let popoverOpenedScrollY = 0;
 const customSelectMap = new Map();
 let activeSelectEntry = null;
 let activeSelectOptionBtns = [];
@@ -628,6 +631,7 @@ const initialShareMetric = VALID_METRICS.includes(prefs?.shareMetric) ? prefs.sh
 const initialShareCurveMode = VALID_CURVE_MODES.includes(prefs?.shareCurveMode) ? prefs.shareCurveMode : 'daily';
 const initialShareShowCycles = typeof prefs?.shareShowCycles === 'boolean' ? prefs.shareShowCycles : true;
 const initialChartQuotaOverlay = typeof prefs?.chartQuotaOverlay === 'string' && prefs.chartQuotaOverlay ? prefs.chartQuotaOverlay : 'auto';
+const initialDevicesUser = typeof prefs?.devicesUser === 'string' && prefs.devicesUser ? prefs.devicesUser : 'all';
 const initialShareHiddenUsers = Array.isArray(prefs?.shareHiddenUsers)
   ? new Set(prefs.shareHiddenUsers.filter((s) => typeof s === 'string' && s))
   : new Set();
@@ -637,6 +641,7 @@ const state = {
   theme: savedTheme === 'light' ? 'light' : 'dark',
   user: initialUser,
   device: initialDevice,
+  devicesUser: initialDevicesUser,
   modelSort: initialModelSort,
   modelOrder: initialModelOrder,
   tab: initialTab,
@@ -722,6 +727,7 @@ function savePrefs() {
     tab: state.tab,
     user: state.user,
     device: state.device,
+    devicesUser: state.devicesUser,
     period: state.period,
     heatView: state.heatView,
     year: state.year,
@@ -933,7 +939,6 @@ let deviceIndexByScope = new Map();
 let accountById = new Map();
 let accountIndexById = new Map();
 let quotaAccountById = new Map();
-let duplicateAccountAliases = new Set();
 const quotaFmtCache = new Map();
 const dayStartSecCache = new Map();
 const tzPartsFmtCache = new Map();
@@ -1154,6 +1159,7 @@ function setStatsData(raw) {
   lastProviderSelectKey = '';
   lastQuotaOverlaySelectKey = '';
   lastDeviceSelectKey = '';
+  lastDevicesUserSelectKey = '';
   lastHeatYearKey = '';
   if ((state.data?.timeZone || 'Asia/Shanghai') !== prevTz) {
     cachedTodayTz = '';
@@ -1200,23 +1206,6 @@ function setStatsData(raw) {
   const qAccounts = state.data?.quotaWindows?.accounts || [];
   for (let i = 0; i < qAccounts.length; i++) {
     if (qAccounts[i]?.id) quotaAccountById.set(qAccounts[i].id, qAccounts[i]);
-  }
-  const aliasProviders = new Map();
-  const registerAliasProvider = (acct) => {
-    if (!acct?.id || !acct?.alias) return;
-    const prov = acct.provider === 'codex' || String(acct.id).startsWith('codex_') ? 'codex' : 'antigravity';
-    let provSet = aliasProviders.get(acct.alias);
-    if (!provSet) {
-      provSet = new Set();
-      aliasProviders.set(acct.alias, provSet);
-    }
-    provSet.add(prov);
-  };
-  for (const a of allAccounts) registerAliasProvider(a);
-  for (const a of qAccounts) registerAliasProvider(a);
-  duplicateAccountAliases = new Set();
-  for (const [alias, provSet] of aliasProviders.entries()) {
-    if (provSet.size > 1) duplicateAccountAliases.add(alias);
   }
 }
 
@@ -1284,6 +1273,36 @@ function quotaProviderSortRank(provider) {
   if (provider === 'antigravity') return 0;
   if (provider === 'codex') return 1;
   return 2;
+}
+
+function accountSortRank(id) {
+  if (id === 'unattributed') return 3;
+  return quotaProviderSortRank(accountProvider(id));
+}
+
+function compareAccountEntries(a, b) {
+  const rankDiff = accountSortRank(a[0]) - accountSortRank(b[0]);
+  if (rankDiff !== 0) return rankDiff;
+  const valDiff = b[1] - a[1];
+  if (valDiff !== 0) return valDiff;
+  return accountAlias(a[0]).localeCompare(accountAlias(b[0]), undefined, { numeric: true, sensitivity: 'base' })
+    || a[0].localeCompare(b[0]);
+}
+
+function aliasHasProviderTag(alias, provTag) {
+  const a = String(alias || '').trim();
+  const p = String(provTag || '').trim();
+  if (!a || !p) return false;
+  const escP = p.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+  return new RegExp(`^${escP}(?:\\s|·|$)`, 'i').test(a) || new RegExp(`(?:\\s|·)${escP}$`, 'i').test(a);
+}
+
+function formatAccountWithProvider(alias, provider) {
+  const cleanAlias = String(alias || '').trim();
+  const provTag = quotaProviderBadge(provider);
+  if (!cleanAlias) return provTag;
+  if (!provTag || aliasHasProviderTag(cleanAlias, provTag)) return cleanAlias;
+  return `${cleanAlias} · ${provTag}`;
 }
 
 function normalizePlanTag(plan, provider = '') {
@@ -1425,17 +1444,13 @@ const accountAlias = (id) => {
 };
 const accountDisplayLabel = (id) => {
   if (id === 'unattributed') return t('Unattributed');
-  const alias = accountAlias(id);
-  if (!duplicateAccountAliases.has(alias)) return alias;
-  const provTag = quotaProviderBadge(accountProvider(id));
-  return provTag ? `${alias} · ${provTag}` : alias;
+  return formatAccountWithProvider(accountAlias(id), accountProvider(id));
 };
 const accountTooltipTitle = (id) => {
   if (id === 'unattributed') return t('Unattributed');
-  const alias = accountAlias(id);
-  const provTag = quotaProviderBadge(accountProvider(id));
+  const label = accountDisplayLabel(id);
   const planTag = accountPlanTag(id);
-  return [alias, provTag, planTag].filter(Boolean).join(' · ');
+  return [label, planTag].filter(Boolean).join(' · ');
 };
 const accountColor = (id) => {
   if (id === 'unattributed') return '#737e90';
@@ -2250,6 +2265,8 @@ function chartData() {
       .filter(([acctId]) => accountMatchesProvider(acctId, state.provider))
       .map(([acctId, list]) => [acctId, new Map((list || []).map((entry) => [entry.date, entry]))]))
     : null;
+  const isAccountSeries = overviewAccountMode || accountMode;
+  const activeAccountLabels = isAccountSeries ? new Set() : null;
   const metricKey = state.metric;
   const rows = dates.map((date) => {
     const row = history.get(date);
@@ -2262,6 +2279,7 @@ function chartData() {
       tokensBySeries[label] = tVal;
       costBySeries[label] = cVal;
       values[label] = metricKey === 'cost' ? cVal : tVal;
+      if (activeAccountLabels && (tVal > 0 || cVal > 0)) activeAccountLabels.add(label);
     };
     if (overviewAccountMode) {
       for (const [acctId, map] of overviewAccountMaps.entries()) {
@@ -2317,7 +2335,11 @@ function chartData() {
     }
     return { date, values, tokensBySeries, costBySeries, total };
   });
-  const order = [...labels].sort((a, b) => b[1] - a[1]).map(([label]) => label), rawTotal = rows.reduce((sum, row) => sum + row.total, 0);
+  const order = [...labels]
+    .filter(([label]) => !activeAccountLabels || activeAccountLabels.has(label))
+    .sort(isAccountSeries ? compareAccountEntries : (a, b) => b[1] - a[1])
+    .map(([label]) => label);
+  const rawTotal = rows.reduce((sum, row) => sum + row.total, 0);
   if (state.average) {
     const sums = Object.create(null);
     rows.forEach((row, index) => {
@@ -2464,15 +2486,16 @@ function renderChart({ animate = true } = {}) {
     seriesColorFn: chartColor
   });
   const allHidden = order.length > 0 && visibleOrder.length === 0;
-  const unsupportedAccountProvider = anyAccountMode && state.provider !== 'all' && order.length === 0;
+  const unsupportedAccountProvider = anyAccountMode && state.provider !== 'all' && state.provider !== 'antigravity' && state.provider !== 'codex';
+  const noAccountDataInRange = anyAccountMode && !unsupportedAccountProvider && order.length === 0;
   $('chart-empty').textContent = allHidden
     ? t('All series hidden')
     : unsupportedAccountProvider
       ? t('No account breakdown for this tool.')
-      : rawTotal > 0 && visibleTotal === 0
+      : (noAccountDataInRange || (rawTotal > 0 && visibleTotal === 0))
         ? t('No data yet')
         : t('Waiting for device usage');
-  $('chart-empty').hidden = !allHidden && !unsupportedAccountProvider && visibleTotal > 0;
+  $('chart-empty').hidden = !allHidden && !unsupportedAccountProvider && !noAccountDataInRange && visibleTotal > 0;
   $('range-total-label').textContent = t(state.metric === 'tokens' ? 'Range total tokens' : 'Range total cost');
   animateNumber('range-total', visibleTotal, (v) => state.metric === 'tokens' ? compact(v) : money(v), { key: state.metric, duration: animate ? 380 : 0 });
   $('range-total').title = state.metric === 'tokens' ? exact(visibleTotal) : money(visibleTotal);
@@ -2527,7 +2550,9 @@ function inspectChart(index) {
   const visibleSet = state.chartVisibleSet;
   const isAvg = Boolean(state.average && row.average);
   const seriesValues = isAvg ? row.average : row.values;
-  const entries = Object.entries(seriesValues).filter(([label, value]) => visibleSet.has(label) && (showAll || value > 0)).sort((a, b) => b[1] - a[1]);
+  const entries = Object.entries(seriesValues)
+    .filter(([label, value]) => visibleSet.has(label) && (showAll || value > 0))
+    .sort(isAcctChart ? compareAccountEntries : (a, b) => b[1] - a[1]);
   let visibleTotal = 0;
   for (const [label, value] of Object.entries(seriesValues)) if (visibleSet.has(label)) visibleTotal += value;
   const cycleRow = tooltipCycleRowHtml(state.usageActiveBands, row.date);
@@ -3199,8 +3224,7 @@ function renderShareScopePills(groups, accounts, nowSec = Math.floor(Date.now() 
     const remHtml = liveBadge
       ? `<span class="share-quota-rem quota-tone-${liveBadge.tone}">${esc(remText)}</span>`
       : '';
-    const provTag = quotaProviderBadge(accountProvider(a));
-    const titleParts = [a.alias, provTag, planTag];
+    const titleParts = [formatAccountWithProvider(a.alias, accountProvider(a)), planTag];
     if (liveBadge) {
       titleParts.push(state.lang === 'zh'
         ? `${liveBadge.kind} ${t('Remaining')} ${liveBadge.remPct.toFixed(1)}% / ${t('Used')} ${liveBadge.pct.toFixed(1)}% (${liveBadge.countdownStr}后重置)`
@@ -4079,6 +4103,8 @@ function paletteSwatchColor(name) {
 function positionFloatingPopover(triggerEl, menuEl, { align = 'start', minWidth = 0, maxWidth = 360, preferredMaxHeight = 320, gap = 6 } = {}) {
   if (!triggerEl || !menuEl) return;
   if (popoverOpenRaf) { cancelAnimationFrame(popoverOpenRaf); popoverOpenRaf = 0; }
+  popoverOpenedScrollX = window.scrollX;
+  popoverOpenedScrollY = window.scrollY;
   menuEl.classList.remove('is-open', 'is-above');
   menuEl.style.minWidth = '';
   menuEl.style.maxWidth = '';
@@ -4231,7 +4257,15 @@ function setSelectHighlight(idx, { scroll = true } = {}) {
   if (!btn) return;
   btn.classList.add('is-highlighted');
   activeSelectEntry.trigger.setAttribute('aria-activedescendant', btn.id);
-  if (scroll) btn.scrollIntoView({ block: 'nearest' });
+  if (scroll) {
+    const menuEl = $('ui-select-menu');
+    if (menuEl && menuEl.scrollHeight > menuEl.clientHeight) {
+      const top = btn.offsetTop;
+      const bottom = top + btn.offsetHeight;
+      if (top < menuEl.scrollTop) menuEl.scrollTop = Math.max(0, top - 4);
+      else if (bottom > menuEl.scrollTop + menuEl.clientHeight) menuEl.scrollTop = bottom - menuEl.clientHeight + 4;
+    }
+  }
 }
 
 function openCustomSelect(entry, initialFocusMode = 'selected') {
@@ -4323,7 +4357,7 @@ function enhanceSelect(selectEl) {
   selectEl.tabIndex = -1;
   selectEl.setAttribute('aria-hidden', 'true');
 
-  const pillParent = wrapper.closest('.display-label, .group-label, .provider-label, .quota-overlay-label');
+  const pillParent = wrapper.closest('.display-label, .group-label, .provider-label, .quota-overlay-label, .devices-user-label');
   customSelectMap.set(selectEl, { select: selectEl, wrapper, trigger, swatchEl, valueEl, pillParent });
   syncCustomSelect(selectEl);
 }
@@ -4694,9 +4728,8 @@ function syncUsageQuotaOverlayControl() {
   wrap.hidden = false;
   const items = avail.map((acct) => {
     const cleanAlias = String(acct.alias || '').replace(/\s*\(7d\)\s*$/i, '').trim() || acct.id;
-    const provTag = quotaProviderBadge(acct.provider);
     const planTag = accountPlanTag(acct) || normalizePlanTag(acct.plan, acct.provider);
-    const label = [cleanAlias, provTag, planTag].filter(Boolean).join(' · ');
+    const label = [formatAccountWithProvider(cleanAlias, acct.provider), planTag].filter(Boolean).join(' · ');
     return { id: acct.id, label };
   });
   const selectKey = `${state.lang}|${state.user}|${items.map((it) => `${it.id}:${it.label}`).join('\0')}`;
@@ -5360,9 +5393,8 @@ function getProfileLiveQuotaEntries(userId = state.user, nowSec = Math.floor(Dat
 
 function buildCompactQuotaChipTooltip(meta, badges, isShareAccount) {
   const lines = [];
-  const provTag = quotaProviderBadge(meta.provider);
   const plan = accountPlanTag(meta.id) || normalizePlanTag(meta.plan || badges.find((b) => b.plan)?.plan, meta.provider);
-  lines.push([meta.alias, provTag, plan].filter(Boolean).join(' · '));
+  lines.push([formatAccountWithProvider(meta.alias, meta.provider), plan].filter(Boolean).join(' · '));
   for (const b of badges) {
     const dt = formatQuotaIsoDateTime(b.resetSec);
     if (state.lang === 'zh') {
@@ -5437,7 +5469,8 @@ function renderProfileQuotaRow(nowSec = Math.floor(Date.now() / 1000)) {
         const isActive = isProfileQuotaEntryActive({ accountId, meta });
         const tip = buildCompactQuotaChipTooltip(meta, badges, isShareAccount);
         const acctSuffix = planTag ? '' : ':';
-        const acctHtml = provTag
+        const showProvTag = Boolean(provTag && !aliasHasProviderTag(shortAlias, provTag));
+        const acctHtml = showProvTag
           ? `${esc(shortAlias)}<span class="quota-live-pill-provider-sep" aria-hidden="true"> · </span><span class="quota-live-pill-provider">${esc(provTag)}</span>${acctSuffix}`
           : `${esc(shortAlias)}${acctSuffix}`;
         return `<button type="button" class="quota-live-pill is-clickable tone-${primary.tone}${isActive ? ' is-active' : ''}" data-profile-quota-account="${esc(accountId)}" data-profile-quota-provider="${esc(meta.provider)}" title="${esc(tip)}">`
@@ -5549,8 +5582,7 @@ function renderQuotaCyclesStrip({ containerEl, kind, series, bands, selectedKey,
   }
   const formatCycleStripAlias = (meta) => {
     const cleanAlias = String(meta?.alias || '').replace(/\s*\(7d\)\s*$/i, '').trim() || meta?.id || '';
-    const provTag = quotaProviderBadge(meta?.provider);
-    return [cleanAlias, provTag].filter(Boolean).join(' · ');
+    return formatAccountWithProvider(cleanAlias, meta?.provider);
   };
   const cyclePlanBadgeHtml = (acctId, metaObj) => {
     const pt = accountPlanTag(acctId) || normalizePlanTag(metaObj?.plan, metaObj?.provider);
@@ -5784,9 +5816,29 @@ async function refreshUploads() {
 
 function renderDevices() {
   const isShareMode = state.tab === 'share' && state.user === 'all';
-  const list = isShareMode
+  const allUsers = state.data?.users || [];
+  const showUserFilter = state.user === 'all' && (isShareMode || state.device === 'all') && allUsers.length > 1;
+  const filterWrap = $('devices-user-wrap');
+  const filterSelect = $('devices-user');
+  if (filterWrap) filterWrap.hidden = !showUserFilter;
+  if (showUserFilter && filterSelect) {
+    if (state.devicesUser !== 'all' && !userById.has(state.devicesUser)) state.devicesUser = 'all';
+    const selKey = `${dataVersion}|${state.lang}`;
+    if (selKey !== lastDevicesUserSelectKey) {
+      lastDevicesUserSelectKey = selKey;
+      filterSelect.innerHTML = `<option value="all">${esc(t('All'))}</option>`
+        + allUsers.map((u) => `<option value="${esc(u.id)}">${esc(u.name)}</option>`).join('');
+    }
+    filterSelect.value = state.devicesUser;
+    filterSelect.setAttribute('aria-label', state.lang === 'zh' ? '按用户筛选设备' : 'Filter devices by user');
+    syncCustomSelect(filterSelect);
+  }
+  const baseList = isShareMode
     ? allDevicesList
     : users().flatMap((user) => user.devices.map((device) => ({ ...device, owner: user.name, ownerId: user.id })));
+  const list = (showUserFilter && state.devicesUser !== 'all')
+    ? baseList.filter((device) => device.ownerId === state.devicesUser)
+    : baseList;
   $('devices-total').textContent = list.length + ' ' + t('connected'); $('devices-empty').hidden = list.length > 0;
   const deviceUploads = new Map((uploadData?.users || []).flatMap((user) => user.devices.map((device) => [device.id, device])));
   const trafficTitle = uploadFailed ? t('Traffic unavailable. Last recorded values shown.') : uploadData ? formatDateTime(uploadData.generatedAt, uploadData.timeZone) : '';
@@ -5914,6 +5966,9 @@ function validateStateForData() {
   }
   if (state.device !== 'all' && !deviceIndexByScope.get(state.user)?.has(state.device)) {
     state.device = 'all';
+  }
+  if (state.devicesUser !== 'all' && !userById.has(state.devicesUser)) {
+    state.devicesUser = 'all';
   }
   if (state.year !== 'recent') {
     const nowYear = today().slice(0, 4);
@@ -6495,6 +6550,11 @@ $('device-select').addEventListener('change', (event) => {
   syncUrl({ push: true });
   render();
 });
+$('devices-user')?.addEventListener('change', (event) => {
+  state.devicesUser = event.target.value;
+  savePrefs();
+  renderDevices();
+});
 $('heat-color').addEventListener('change', (event) => { state.color = event.target.value; savePrefs(); renderHeat(); });
 $('chart-display').addEventListener('change', (event) => { state.average = event.target.value === 'average'; savePrefs(); renderChart(); });
 $('chart-group').addEventListener('change', (event) => {
@@ -6786,6 +6846,13 @@ window.addEventListener('scroll', (event) => {
   } else if (openPopoverKind === 'quota') {
     const menuEl = $('quota-more-menu');
     if (menuEl && (event.target === menuEl || menuEl.contains(event.target))) return;
+  }
+  const isViewportScroll = event.target === document
+    || event.target === document.documentElement
+    || event.target === document.body
+    || event.target === window;
+  if (isViewportScroll && Math.abs(window.scrollX - popoverOpenedScrollX) <= 2 && Math.abs(window.scrollY - popoverOpenedScrollY) <= 2) {
+    return;
   }
   closeAllPopovers({ restoreFocus: false });
 }, { capture: true, passive: true });
