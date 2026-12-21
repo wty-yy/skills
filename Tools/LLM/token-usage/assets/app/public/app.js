@@ -205,7 +205,8 @@ const ZH = {
   "All month": "全月",
   "Show full month": "显示全月",
   "No usage in this cycle": "该周期暂无用量",
-  "Reset to full month": "恢复整月占比"
+  "Reset to full month": "恢复整月占比",
+  "Invert": "反选"
 };
 const t = (value) => state.lang === 'zh' ? ZH[value] || value : value;
 
@@ -2606,6 +2607,7 @@ function renderChart({ animate = true } = {}) {
   }).join('')
     + (order.length > legendLimit ? `<button type="button" class="legend-more" id="legend-more">${state.showAllLegend ? t('Show less') : '+ ' + (order.length - legendLimit) + ' ' + t('more')}</button>` : '')
     + (order.length > 0 && hasVisible ? `<button type="button" class="legend-action" id="legend-hide-all">${esc(t('Deselect all'))}</button>` : '')
+    + (order.length > 0 ? `<button type="button" class="legend-action" id="legend-invert">${esc(t('Invert'))}</button>` : '')
     + (hasHidden ? `<button type="button" class="legend-reset" id="legend-reset">${esc(t('Show all'))}</button>` : '');
   const clientKeys = Object.keys(periodSummary('lifetime').clients);
   const providerSelectKey = `${state.lang}|${clientKeys.join('\0')}`;
@@ -3878,6 +3880,7 @@ function renderShareChart({ animate = true } = {}) {
     return `<button type="button" class="legend-item${hidden ? ' is-hidden' : ''}" data-share-series="${esc(m.id)}" aria-pressed="${!hidden}"><i class="color-dot" style="background:${m.color}"></i><span class="legend-item-name">${esc(m.name)}</span></button>`;
   }).join('')
     + (order.length > 0 && hasVisible ? `<button type="button" class="legend-action" id="share-legend-hide-all">${esc(t('Deselect all'))}</button>` : '')
+    + (order.length > 0 ? `<button type="button" class="legend-action" id="share-legend-invert">${esc(t('Invert'))}</button>` : '')
     + (hasHidden ? `<button type="button" class="legend-reset" id="share-legend-reset">${esc(t('Show all'))}</button>` : '');
 
   hideShareChartTooltip();
@@ -4092,6 +4095,7 @@ function renderMonthlyShare({ pushHistory = false } = {}) {
       return `<button type="button" class="share-member-pill${active ? ' active' : ''}" data-share-user="${esc(u.id)}" aria-pressed="${active}"><i class="color-dot" style="background:${userColor(u.id)}"></i><span>${esc(u.name)}</span></button>`;
     }).join('')
       + (!allSelected ? `<button type="button" class="share-member-pill share-pill-action" id="share-select-all">${esc(t('Select all'))}</button>` : '')
+      + (allUsers.length > 0 ? `<button type="button" class="share-member-pill share-pill-action share-pill-muted" id="share-invert-selection">${esc(t('Invert'))}</button>` : '')
       + (hasSelected ? `<button type="button" class="share-member-pill share-pill-action share-pill-muted" id="share-deselect-all">${esc(t('Deselect all'))}</button>` : '');
   }
 
@@ -4756,6 +4760,59 @@ function getUserQuotaAccountIds(userId) {
   return allowed;
 }
 
+function compareScoreTuplesDesc(a, b) {
+  const len = Math.max(a.length, b.length);
+  for (let i = 0; i < len; i++) {
+    const av = a[i] || 0;
+    const bv = b[i] || 0;
+    if (av !== bv) return bv - av;
+  }
+  return 0;
+}
+
+function accountRecentUsageScore(acctId, userId = state.user, candidateSeries = null, acctOrderMap = null, cut7 = '', cut14 = '') {
+  const todayStr = today();
+  const c7 = cut7 || shift(todayStr, -6);
+  const c14 = cut14 || shift(todayStr, -13);
+  const userIds = (userId && userId !== 'all')
+    ? [userId]
+    : (state.data?.users || []).map((u) => u.id);
+  const byDay = new Map();
+  let totalTok = 0;
+  for (const uid of userIds) {
+    for (const r of state.data?.history?.[uid]?.accounts?.daily?.[acctId] || []) {
+      const tok = r?.tokens || 0;
+      if (tok > 0 && typeof r.date === 'string') {
+        totalTok += tok;
+        byDay.set(r.date, (byDay.get(r.date) || 0) + tok);
+      }
+    }
+  }
+  let d7 = 0;
+  let d14 = 0;
+  let tok7 = 0;
+  let tok14 = 0;
+  let lastDate = '';
+  for (const [dt, tok] of byDay) {
+    if (dt >= c7) { d7++; tok7 += tok; }
+    if (dt >= c14) { d14++; tok14 += tok; }
+    if (dt > lastDate) lastDate = dt;
+  }
+  let latestObs = 0;
+  const seriesArr = Array.isArray(candidateSeries)
+    ? candidateSeries
+    : (candidateSeries ? [candidateSeries] : (state.data?.quotaWindows?.series || []).filter((s) => s?.a === acctId));
+  for (const s of seriesArr) {
+    for (const w of s?.w || []) {
+      if ((w?.o || 0) > latestObs) latestObs = w.o;
+    }
+  }
+  const dateNum = lastDate ? Number(lastDate.replace(/-/g, '')) : 0;
+  const provRank = quotaProviderSortRank(accountProvider(acctId));
+  const orderIdx = acctOrderMap && acctOrderMap.has(acctId) ? acctOrderMap.get(acctId) : 9999;
+  return [d7, d14, tok7, tok14, dateNum, latestObs, totalTok, -provRank, -orderIdx];
+}
+
 function getAvailable7dAccounts(userId = state.user) {
   const all7d = getAll7dQuotaSeries();
   if (!all7d.length) return [];
@@ -4765,6 +4822,7 @@ function getAvailable7dAccounts(userId = state.user) {
   const order = [];
   const seen = new Set();
   const has7dSet = new Set(all7d.map((s) => s.a));
+  const acctOrderMap = new Map((state.data?.quotaWindows?.accounts || []).map((a, idx) => [a.id, idx]));
   for (const a of state.data?.quotaWindows?.accounts || []) {
     if (a?.id && has7dSet.has(a.id) && (!allowedIds || allowedIds.has(a.id)) && !seen.has(a.id)) {
       seen.add(a.id);
@@ -4777,14 +4835,18 @@ function getAvailable7dAccounts(userId = state.user) {
       order.push(s.a);
     }
   }
+  const todayStr = today();
+  const cut7 = shift(todayStr, -6);
+  const cut14 = shift(todayStr, -13);
   for (const acctId of order) {
     const chosen = pick7dSeriesForAccount(acctId, all7d);
     if (!chosen) continue;
     const meta = quotaAccountMeta(acctId, chosen);
-    byAcct.set(acctId, { ...meta, series: chosen });
+    const _freqScore = accountRecentUsageScore(acctId, userId, chosen, acctOrderMap, cut7, cut14);
+    byAcct.set(acctId, { ...meta, series: chosen, _freqScore });
   }
   const accounts = [...byAcct.values()];
-  accounts.sort((a, b) => quotaProviderSortRank(a.provider) - quotaProviderSortRank(b.provider));
+  accounts.sort((a, b) => compareScoreTuplesDesc(a._freqScore, b._freqScore));
   return accounts;
 }
 
@@ -4919,41 +4981,16 @@ function pickMostRecent7dSeries(userId = state.user, seriesList = getAll7dQuotaS
   }
   const acctIds = [...new Set(pool.map((s) => s.a))];
   const acctOrderMap = new Map((state.data?.quotaWindows?.accounts || []).map((a, idx) => [a.id, idx]));
-  const userIds = (userId && userId !== 'all')
-    ? [userId]
-    : (state.data?.users || []).map((u) => u.id);
+  const todayStr = today();
+  const cut7 = shift(todayStr, -6);
+  const cut14 = shift(todayStr, -13);
   let bestSeries = null;
   let bestScore = null;
   for (const acctId of acctIds) {
     const candidate = pick7dSeriesForAccount(acctId, pool);
     if (!candidate) continue;
-    const byDay = new Map();
-    let totalTok = 0;
-    for (const uid of userIds) {
-      for (const r of state.data?.history?.[uid]?.accounts?.daily?.[acctId] || []) {
-        const tok = r?.tokens || 0;
-        if (tok > 0 && typeof r.date === 'string') {
-          totalTok += tok;
-          byDay.set(r.date, (byDay.get(r.date) || 0) + tok);
-        }
-      }
-    }
-    let lastDate = '';
-    let lastDayTok = 0;
-    for (const [dt, tok] of byDay) {
-      if (dt > lastDate) {
-        lastDate = dt;
-        lastDayTok = tok;
-      }
-    }
-    let latestObs = 0;
-    for (const w of candidate.w || []) {
-      if ((w?.o || 0) > latestObs) latestObs = w.o;
-    }
-    const dateNum = lastDate ? Number(lastDate.replace(/-/g, '')) : 0;
-    const orderIdx = acctOrderMap.has(acctId) ? acctOrderMap.get(acctId) : 9999;
-    const score = [dateNum, lastDayTok, latestObs, totalTok, -orderIdx];
-    if (!bestScore || score.some((v, i) => v !== bestScore[i] && v > bestScore[i] && score.slice(0, i).every((x, j) => x === bestScore[j]))) {
+    const score = accountRecentUsageScore(acctId, userId, candidate, acctOrderMap, cut7, cut14);
+    if (!bestScore || compareScoreTuplesDesc(score, bestScore) < 0) {
       bestScore = score;
       bestSeries = candidate;
     }
@@ -5600,14 +5637,29 @@ function getProfileLiveQuotaEntries(userId = state.user, nowSec = Math.floor(Dat
   if (ordered.length === 0) return [];
   const allowedIds = (userId && userId !== 'all') ? getUserQuotaAccountIds(userId) : null;
   if (allowedIds && allowedIds.size === 0) return [];
+  const acctOrderMap = new Map(ordered.map((id, idx) => [id, idx]));
+  const todayStr = today();
+  const cut7 = shift(todayStr, -6);
+  const cut14 = shift(todayStr, -13);
   const entries = [];
   for (const acctId of ordered) {
     if (allowedIds && !allowedIds.has(acctId)) continue;
     const badges = liveAccountQuotaBadges(acctId, nowSec);
     if (badges.length === 0) continue;
-    entries.push({ accountId: acctId, meta: quotaAccountMeta(acctId), badges });
+    const _freqScore = accountRecentUsageScore(acctId, userId, null, acctOrderMap, cut7, cut14);
+    entries.push({ accountId: acctId, meta: quotaAccountMeta(acctId), badges, _freqScore });
   }
-  entries.sort((a, b) => quotaProviderSortRank(a.meta.provider) - quotaProviderSortRank(b.meta.provider));
+  if (userId && userId !== 'all') {
+    entries.sort((a, b) => compareScoreTuplesDesc(a._freqScore, b._freqScore));
+  } else {
+    entries.sort((a, b) => {
+      const aPinned = (acctOrderMap.get(a.accountId) ?? 9999) < PROFILE_QUOTA_MAX_INLINE ? 1 : 0;
+      const bPinned = (acctOrderMap.get(b.accountId) ?? 9999) < PROFILE_QUOTA_MAX_INLINE ? 1 : 0;
+      if (aPinned !== bPinned) return bPinned - aPinned;
+      if (aPinned && bPinned) return (acctOrderMap.get(a.accountId) ?? 9999) - (acctOrderMap.get(b.accountId) ?? 9999);
+      return compareScoreTuplesDesc(a._freqScore, b._freqScore);
+    });
+  }
   return entries;
 }
 
@@ -6336,7 +6388,7 @@ document.addEventListener('click', (event) => {
     else openQuotaMoreMenu('none');
     return;
   }
-  const target = event.target.closest('[data-profile-quota-account],[data-unattr-user],[data-user],[data-tab],[data-period],[data-view],[data-metric],[data-share-metric],[data-share-curve],[data-share-scope],[data-share-series],[data-share-cycle],[data-usage-cycle],[data-day],[data-sort],[data-series],[data-share-user],#share-select-all,#share-deselect-all,#share-legend-hide-all,#share-legend-reset,#legend-more,#legend-hide-all,#legend-reset');
+  const target = event.target.closest('[data-profile-quota-account],[data-unattr-user],[data-user],[data-tab],[data-period],[data-view],[data-metric],[data-share-metric],[data-share-curve],[data-share-scope],[data-share-series],[data-share-cycle],[data-usage-cycle],[data-day],[data-sort],[data-series],[data-share-user],#share-select-all,#share-invert-selection,#share-deselect-all,#share-legend-hide-all,#share-legend-invert,#share-legend-reset,#legend-more,#legend-hide-all,#legend-invert,#legend-reset');
   if (!target || target.disabled || !state.data) return;
   if (target.dataset.unattrUser !== undefined) {
     const uid = target.dataset.unattrUser;
@@ -6440,6 +6492,17 @@ document.addEventListener('click', (event) => {
     if (restoreFocus) ($('share-legend-reset') || $('share-chart-legend').querySelector('button[data-share-series]'))?.focus({ preventScroll: true });
     return;
   }
+  if (target.id === 'share-legend-invert') {
+    const restoreFocus = target.matches(':focus-visible');
+    for (const id of state.shareChartOrder) {
+      if (state.shareHiddenUsers.has(id)) state.shareHiddenUsers.delete(id);
+      else state.shareHiddenUsers.add(id);
+    }
+    savePrefs();
+    renderShareChart({ animate: false });
+    if (restoreFocus) ($('share-legend-invert') || $('share-chart-legend').querySelector('button[data-share-series]'))?.focus({ preventScroll: true });
+    return;
+  }
   if (target.id === 'share-legend-reset') {
     const restoreFocus = target.matches(':focus-visible');
     state.shareHiddenUsers.clear();
@@ -6459,6 +6522,16 @@ document.addEventListener('click', (event) => {
   }
   if (target.id === 'share-select-all') {
     for (const u of state.data.users || []) state.shareSelectedUsers.add(u.id);
+    state.shareUsersSaved = true;
+    savePrefs();
+    renderMonthlyShare();
+    return;
+  }
+  if (target.id === 'share-invert-selection') {
+    for (const u of state.data.users || []) {
+      if (state.shareSelectedUsers.has(u.id)) state.shareSelectedUsers.delete(u.id);
+      else state.shareSelectedUsers.add(u.id);
+    }
     state.shareUsersSaved = true;
     savePrefs();
     renderMonthlyShare();
@@ -6487,6 +6560,17 @@ document.addEventListener('click', (event) => {
     savePrefs();
     renderChart({ animate: false });
     if (restoreFocus) ($('legend-reset') || $('chart-legend').querySelector('button[data-series]'))?.focus({ preventScroll: true });
+    return;
+  }
+  if (target.id === 'legend-invert') {
+    const restoreFocus = target.matches(':focus-visible');
+    for (const label of state.chartOrder) {
+      if (state.hiddenSeries.has(label)) state.hiddenSeries.delete(label);
+      else state.hiddenSeries.add(label);
+    }
+    savePrefs();
+    renderChart({ animate: false });
+    if (restoreFocus) ($('legend-invert') || $('chart-legend').querySelector('button[data-series]'))?.focus({ preventScroll: true });
     return;
   }
   if (target.id === 'legend-reset') {
