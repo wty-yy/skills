@@ -2613,7 +2613,7 @@ h1 {
   z-index: 10;
   top: 12px;
   left: 0;
-  width: 320px;
+  width: 296px;
   max-width: calc(100% - 16px);
   background: var(--tooltip-bg);
   border: 1px solid var(--border-strong);

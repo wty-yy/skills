@@ -2372,7 +2372,9 @@ function measureChartRect() {
     left: svgRect.left,
     width: svgRect.width,
     height: svgRect.height,
+    containerLeft: cRect.left,
     containerWidth: cRect.width,
+    svgOffsetX: svgRect.left - cRect.left,
     scale,
     offsetX
   };
@@ -2534,13 +2536,32 @@ function renderChart({ animate = true } = {}) {
   hideChartTooltip();
 }
 
-function inspectChart(index) {
+function computeChartTooltipX(cursorX, tipWidth, containerWidth, pointerX = null) {
+  const margin = 8;
+  const maxX = Math.max(margin, containerWidth - margin - tipWidth);
+  const rightRef = pointerX !== null ? Math.max(cursorX, Math.min(cursorX + 14, pointerX)) : cursorX;
+  const leftRef = pointerX !== null ? Math.min(cursorX, Math.max(cursorX - 14, pointerX)) : cursorX;
+  const preferRight = rightRef + 20;
+  const preferLeft = leftRef - tipWidth - 16;
+  let x;
+  if (preferRight <= maxX) {
+    x = preferRight;
+  } else if (preferLeft >= margin) {
+    x = preferLeft;
+  } else {
+    const spaceRight = containerWidth - margin - rightRef;
+    const spaceLeft = leftRef - margin;
+    x = spaceRight >= spaceLeft ? maxX : margin;
+  }
+  return Math.round(Math.min(Math.max(margin, x), maxX));
+}
+
+function inspectChart(index, clientX = null) {
   const row = state.chartRows[index]; if (!row) return;
   if (!state.chartVisibleOrder.length) { hideChartTooltip(); return; }
   const rect = chartRectCache || measureChartRect();
   if (!rect) return;
   lastHoveredIndex = index;
-  const width = rect.width;
   const position = state.chartPlot.left + index / Math.max(1, state.chartRows.length - 1) * state.chartPlot.width;
   const format = (value) => state.metric === 'tokens' ? compact(value) + ' Tokens' : money(value);
   const tooltip = $('chart-tooltip');
@@ -2563,11 +2584,10 @@ function inspectChart(index) {
     const planHtml = planTag ? `<span class="share-plan-tag chart-tooltip-plan ${planTierClass(planTag)}">${esc(planTag)}</span>` : '';
     return `<div><dt><i class="color-dot" style="background:${chartColor(label)}"></i><span class="chart-tooltip-name">${esc(chartLabel(label))}</span>${planHtml}</dt><dd>${format(value)}</dd></div>`;
   }).join('')}</dl>`;
-  const tipWidth = Math.min(320, Math.max(0, rect.containerWidth - 16));
-  const preferRight = position + 16;
-  const preferLeft = position - tipWidth - 16;
-  const leftPos = preferRight + tipWidth <= width + 12 ? preferRight : Math.max(8, preferLeft);
-  const tipX = Math.round(Math.min(Math.max(8, leftPos), Math.max(8, width + 12 - tipWidth)));
+  const cursorX = rect.svgOffsetX + rect.offsetX + position * (rect.scale || 1);
+  const pointerX = Number.isFinite(clientX) ? clientX - rect.containerLeft : null;
+  const tipWidth = Math.min(296, Math.max(0, rect.containerWidth - 16));
+  const tipX = computeChartTooltipX(cursorX, tipWidth, rect.containerWidth, pointerX);
   lastTipX = tipX;
   if (wasHidden) {
     if (tipShowRaf) { cancelAnimationFrame(tipShowRaf); tipShowRaf = 0; }
@@ -3481,7 +3501,9 @@ function measureShareChartRect() {
     top: svgRect.top,
     width: svgRect.width,
     height: svgRect.height,
+    containerLeft: cRect.left,
     containerWidth: cRect.width,
+    svgOffsetX: svgRect.left - cRect.left,
     scale,
     offsetX,
     offsetY
@@ -3767,7 +3789,7 @@ function shareChartIndexFromClientX(clientX) {
   return Math.max(0, Math.min(n - 1, Math.round((localX - state.shareChartPlot.left) / state.shareChartPlot.width * (n - 1))));
 }
 
-function inspectShareChart(index) {
+function inspectShareChart(index, clientX = null) {
   const row = state.shareChartRows[index];
   if (!row || !state.shareChartVisibleOrder.length) {
     hideShareChartTooltip();
@@ -3776,7 +3798,6 @@ function inspectShareChart(index) {
   const rect = shareChartRectCache || measureShareChartRect();
   if (!rect) return;
   lastShareHoveredIndex = index;
-  const width = rect.width;
   const n = state.shareChartRows.length;
   const position = n <= 1
     ? state.shareChartPlot.left + state.shareChartPlot.width / 2
@@ -3800,11 +3821,10 @@ function inspectShareChart(index) {
     return `<div><dt><i class="color-dot" style="background:${userColor(id)}"></i><span>${esc(name)}</span></dt><dd>${fmt(value)}<span class="chart-tooltip-pct">${pct}%</span></dd></div>`;
   }).join('')}</dl>`;
 
-  const tipWidth = Math.min(288, Math.max(0, rect.containerWidth - 16));
-  const preferRight = position + 16;
-  const preferLeft = position - tipWidth - 16;
-  const leftPos = preferRight + tipWidth <= width + 12 ? preferRight : Math.max(8, preferLeft);
-  const tipX = Math.round(Math.min(Math.max(8, leftPos), Math.max(8, width + 12 - tipWidth)));
+  const cursorX = rect.svgOffsetX + rect.offsetX + position * (rect.scale || 1);
+  const pointerX = Number.isFinite(clientX) ? clientX - rect.containerLeft : null;
+  const tipWidth = Math.min(296, Math.max(0, rect.containerWidth - 16));
+  const tipX = computeChartTooltipX(cursorX, tipWidth, rect.containerWidth, pointerX);
   lastShareTipX = tipX;
 
   if (wasHidden) {
@@ -6600,7 +6620,7 @@ $('usage-chart').addEventListener('pointermove', (event) => {
     const x = pendingChartMoveX;
     pendingChartMoveX = null;
     const idx = chartIndexFromClientX(x);
-    if (idx !== lastHoveredIndex) inspectChart(idx);
+    if (idx !== lastHoveredIndex) inspectChart(idx, x);
   });
 });
 $('usage-chart').addEventListener('pointerleave', (event) => { if (event.pointerType !== 'touch') hideChartTooltip(); });
@@ -6608,7 +6628,7 @@ $('usage-chart').addEventListener('pointercancel', hideChartTooltip);
 $('usage-chart').addEventListener('click', (event) => {
   measureChartRect();
   const index = chartIndexFromClientX(event.clientX), row = state.chartRows[index];
-  if (row) { inspectChart(index); selectHeatDayInPlace(row.date); renderDay(); }
+  if (row) { inspectChart(index, event.clientX); selectHeatDayInPlace(row.date); renderDay(); }
 });
 $('usage-chart').addEventListener('keydown', (event) => { let index = Number(event.currentTarget.dataset.index || 0); if (event.key === 'ArrowRight') index++; else if (event.key === 'ArrowLeft') index--; else if (event.key === 'Home') index = 0; else if (event.key === 'End') index = state.chartRows.length - 1; else if (event.key === 'Escape') { hideChartTooltip(); return; } else return; event.preventDefault(); inspectChart(Math.max(0, Math.min(state.chartRows.length - 1, index))); });
 $('share-daily-chart').addEventListener('pointerdown', (event) => {
@@ -6633,7 +6653,7 @@ $('share-daily-chart').addEventListener('pointermove', (event) => {
       }
     }
     const idx = shareChartIndexFromClientX(x);
-    if (idx !== lastShareHoveredIndex) inspectShareChart(idx);
+    if (idx !== lastShareHoveredIndex) inspectShareChart(idx, x);
   });
 });
 $('share-daily-chart').addEventListener('pointerleave', (event) => { if (event.pointerType !== 'touch') hideShareChartTooltip(); });
@@ -6665,7 +6685,7 @@ $('share-daily-chart').addEventListener('click', (event) => {
     }
   }
   const index = shareChartIndexFromClientX(event.clientX);
-  if (state.shareChartRows[index]) inspectShareChart(index);
+  if (state.shareChartRows[index]) inspectShareChart(index, event.clientX);
 });
 $('share-daily-chart').addEventListener('keydown', (event) => {
   if (!state.shareChartRows.length) return;
