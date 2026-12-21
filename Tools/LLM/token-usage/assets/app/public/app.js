@@ -4904,6 +4904,63 @@ function resolveShareQuotaSeries() {
   return null;
 }
 
+function pickMostRecent7dSeries(userId = state.user, seriesList = getAll7dQuotaSeries(), providerFilter = '', allowedAcctSet = null) {
+  let pool = providerFilter ? seriesList.filter((s) => s.pr === providerFilter) : seriesList;
+  if (!pool.length) return null;
+  if (userId && userId !== 'all') {
+    const userAllowed = getUserQuotaAccountIds(userId);
+    if (!userAllowed || userAllowed.size === 0) return null;
+    pool = pool.filter((s) => userAllowed.has(s.a));
+    if (!pool.length) return null;
+  }
+  if (allowedAcctSet) {
+    pool = pool.filter((s) => allowedAcctSet.has(s.a));
+    if (!pool.length) return null;
+  }
+  const acctIds = [...new Set(pool.map((s) => s.a))];
+  const acctOrderMap = new Map((state.data?.quotaWindows?.accounts || []).map((a, idx) => [a.id, idx]));
+  const userIds = (userId && userId !== 'all')
+    ? [userId]
+    : (state.data?.users || []).map((u) => u.id);
+  let bestSeries = null;
+  let bestScore = null;
+  for (const acctId of acctIds) {
+    const candidate = pick7dSeriesForAccount(acctId, pool);
+    if (!candidate) continue;
+    const byDay = new Map();
+    let totalTok = 0;
+    for (const uid of userIds) {
+      for (const r of state.data?.history?.[uid]?.accounts?.daily?.[acctId] || []) {
+        const tok = r?.tokens || 0;
+        if (tok > 0 && typeof r.date === 'string') {
+          totalTok += tok;
+          byDay.set(r.date, (byDay.get(r.date) || 0) + tok);
+        }
+      }
+    }
+    let lastDate = '';
+    let lastDayTok = 0;
+    for (const [dt, tok] of byDay) {
+      if (dt > lastDate) {
+        lastDate = dt;
+        lastDayTok = tok;
+      }
+    }
+    let latestObs = 0;
+    for (const w of candidate.w || []) {
+      if ((w?.o || 0) > latestObs) latestObs = w.o;
+    }
+    const dateNum = lastDate ? Number(lastDate.replace(/-/g, '')) : 0;
+    const orderIdx = acctOrderMap.has(acctId) ? acctOrderMap.get(acctId) : 9999;
+    const score = [dateNum, lastDayTok, latestObs, totalTok, -orderIdx];
+    if (!bestScore || score.some((v, i) => v !== bestScore[i] && v > bestScore[i] && score.slice(0, i).every((x, j) => x === bestScore[j]))) {
+      bestScore = score;
+      bestSeries = candidate;
+    }
+  }
+  return bestSeries;
+}
+
 function resolveUsageQuotaSeries(visibleOrder = []) {
   const all7d = getAll7dQuotaSeries();
   if (!all7d.length || state.chartQuotaOverlay === 'off') return null;
@@ -4917,15 +4974,16 @@ function resolveUsageQuotaSeries(visibleOrder = []) {
   if (isOverviewAccountMode() || (state.user !== 'all' && state.chartGroup === 'account')) {
     const visibleAccts = (visibleOrder || []).filter((id) => id && id !== 'unattributed');
     if (visibleAccts.length === 1) return pick7dSeriesForAccount(visibleAccts[0], all7d);
-    for (const acctId of visibleAccts) {
-      const matched = pick7dSeriesForAccount(acctId, all7d);
+    if (visibleAccts.length > 1) {
+      const matched = pickMostRecent7dSeries(state.user, all7d, '', new Set(visibleAccts));
       if (matched) return matched;
     }
     return null;
   }
-  if (state.provider === 'codex') return pickPrimary7dSeriesByProvider('codex', state.user, all7d);
-  if (state.provider === 'antigravity') return pickPrimary7dSeriesByProvider('antigravity', state.user, all7d);
-  return null;
+  if (state.provider === 'codex' || state.provider === 'antigravity') {
+    return pickMostRecent7dSeries(state.user, all7d, state.provider);
+  }
+  return pickMostRecent7dSeries(state.user, all7d);
 }
 
 function buildQuotaCycleBands(series, dates, rows, visibleSet, metric, timeZone, newest, plot) {
