@@ -203,6 +203,7 @@ const ZH = {
   "Client version": "客户端版本",
   "Up to date": "最新",
   "All month": "全月",
+  "Show full month": "显示全月",
   "No usage in this cycle": "该周期暂无用量",
   "Reset to full month": "恢复整月占比"
 };
@@ -631,7 +632,7 @@ const initialShareUsersSet = hasQueryUsers
 const initialShareMetric = VALID_METRICS.includes(prefs?.shareMetric) ? prefs.shareMetric : 'tokens';
 const initialShareCurveMode = VALID_CURVE_MODES.includes(prefs?.shareCurveMode) ? prefs.shareCurveMode : 'daily';
 const initialShareShowCycles = typeof prefs?.shareShowCycles === 'boolean' ? prefs.shareShowCycles : true;
-const initialChartQuotaOverlay = typeof prefs?.chartQuotaOverlay === 'string' && prefs.chartQuotaOverlay ? prefs.chartQuotaOverlay : 'auto';
+const initialChartQuotaOverlay = typeof prefs?.chartQuotaOverlay === 'string' && prefs.chartQuotaOverlay && prefs.chartQuotaOverlay !== 'auto' ? prefs.chartQuotaOverlay : '';
 const initialDevicesUser = typeof prefs?.devicesUser === 'string' && prefs.devicesUser ? prefs.devicesUser : 'all';
 const initialShareHiddenUsers = Array.isArray(prefs?.shareHiddenUsers)
   ? new Set(prefs.shareHiddenUsers.filter((s) => typeof s === 'string' && s))
@@ -2451,7 +2452,6 @@ function renderChart({ animate = true } = {}) {
   const overviewAccountMode = isOverview && state.overviewChartGroup === 'account' && hasAccounts;
   const anyAccountMode = overviewAccountMode || (!isOverview && state.chartGroup === 'account' && hasAccounts);
   $('chart-provider').closest('.provider-label').hidden = false;
-  syncUsageQuotaOverlayControl();
   const { rows, order, rawTotal } = chartData();
   state.chartRows = rows;
   state.chartOrder = order;
@@ -2464,6 +2464,7 @@ function renderChart({ animate = true } = {}) {
   state.chartPlot = { left, width: Math.max(1, right - left) };
 
   const usageBandSeries = resolveUsageQuotaSeries(visibleOrder);
+  syncUsageQuotaOverlayControl(usageBandSeries);
   const usageBands = usageBandSeries
     ? buildQuotaCycleBands(
       usageBandSeries,
@@ -3531,10 +3532,11 @@ function renderShareDonut(report, { animate = true } = {}) {
       metaEl.classList.add('is-cycle-active');
       metaEl.removeAttribute('title');
       metaEl.innerHTML = `<span class="share-donut-cycle-pill" title="${esc(cycleTip)}">${esc(selBand.rangeLabel)}</span>`
-        + `<button type="button" class="share-donut-cycle-reset" data-share-cycle="" title="${esc(t('Reset to full month'))}">${esc(t('All month'))} <span aria-hidden="true">×</span></button>`;
+        + `<button type="button" class="share-donut-cycle-reset" data-share-cycle="" title="${esc(t('Reset to full month'))}">${esc(t('Show full month'))}</button>`;
     } else {
-      metaEl.classList.remove('is-cycle-active');
-      metaEl.textContent = t(isCost ? 'Share (cost)' : 'Share (tokens)');
+      metaEl.classList.add('is-cycle-active');
+      metaEl.innerHTML = `<span>${esc(t(isCost ? 'Share (cost)' : 'Share (tokens)'))}</span>`
+        + `<span class="share-donut-cycle-pill is-full-month">${esc(t('All month'))}</span>`;
       metaEl.removeAttribute('title');
     }
   }
@@ -4183,7 +4185,10 @@ function quotaProviderBadge(provider) {
 
 function isProfileQuotaEntryActive({ accountId }) {
   const isShareAccount = accountById.has(accountId);
-  return !isShareAccount && state.tab === 'usage' && state.chartQuotaOverlay === accountId;
+  const activeId = (state.chartQuotaOverlay && state.chartQuotaOverlay !== 'auto')
+    ? state.chartQuotaOverlay
+    : (state.usageActiveBandSeries?.a || '');
+  return !isShareAccount && state.tab === 'usage' && activeId === accountId;
 }
 
 function paletteSwatchColor(name) {
@@ -4752,11 +4757,14 @@ function getAvailable7dAccounts(userId = state.user) {
 }
 
 function ensureValidChartQuotaOverlay() {
-  if (state.chartQuotaOverlay === 'auto' || state.chartQuotaOverlay === 'off') return false;
+  if (!state.chartQuotaOverlay || state.chartQuotaOverlay === 'auto' || state.chartQuotaOverlay === 'off') {
+    if (state.chartQuotaOverlay === 'auto') state.chartQuotaOverlay = '';
+    return false;
+  }
   if (getAll7dQuotaSeries().length === 0) return false;
   const avail7d = getAvailable7dAccounts(state.user);
   if (!avail7d.some((a) => a.id === state.chartQuotaOverlay)) {
-    state.chartQuotaOverlay = 'auto';
+    state.chartQuotaOverlay = '';
     return true;
   }
   return false;
@@ -4803,14 +4811,14 @@ function pickPrimary7dSeriesByProvider(provider, userId = state.user, seriesList
   return bestSeries;
 }
 
-function syncUsageQuotaOverlayControl() {
+function syncUsageQuotaOverlayControl(activeSeries = state.usageActiveBandSeries) {
   const wrap = $('chart-quota-wrap');
   const select = $('chart-quota-overlay');
   if (!wrap || !select) return;
   const avail = getAvailable7dAccounts(state.user);
   if (avail.length === 0) {
-    if (state.chartQuotaOverlay !== 'auto' && state.chartQuotaOverlay !== 'off') {
-      state.chartQuotaOverlay = 'auto';
+    if (state.chartQuotaOverlay && state.chartQuotaOverlay !== 'off') {
+      state.chartQuotaOverlay = '';
     }
     wrap.hidden = true;
     return;
@@ -4825,18 +4833,21 @@ function syncUsageQuotaOverlayControl() {
   const selectKey = `${state.lang}|${state.user}|${items.map((it) => `${it.id}:${it.label}`).join('\0')}`;
   if (selectKey !== lastQuotaOverlaySelectKey) {
     lastQuotaOverlaySelectKey = selectKey;
-    const opts = [`<option value="auto">${esc(t('Auto'))}</option>`];
-    for (const it of items) {
-      opts.push(`<option value="${esc(it.id)}">${esc(it.label)}</option>`);
-    }
+    const opts = items.map((it) => `<option value="${esc(it.id)}">${esc(it.label)}</option>`);
     opts.push(`<option value="off">${esc(t('Off'))}</option>`);
     select.innerHTML = opts.join('');
   }
-  const validVal = state.chartQuotaOverlay === 'auto'
-    || state.chartQuotaOverlay === 'off'
-    || avail.some((a) => a.id === state.chartQuotaOverlay);
-  if (!validVal) state.chartQuotaOverlay = 'auto';
-  select.value = state.chartQuotaOverlay;
+  let displayVal = 'off';
+  if (state.chartQuotaOverlay === 'off') {
+    displayVal = 'off';
+  } else if (state.chartQuotaOverlay && state.chartQuotaOverlay !== 'auto' && avail.some((a) => a.id === state.chartQuotaOverlay)) {
+    displayVal = state.chartQuotaOverlay;
+  } else if (activeSeries?.a && avail.some((a) => a.id === activeSeries.a)) {
+    displayVal = activeSeries.a;
+  } else if (state.chartQuotaOverlay && state.chartQuotaOverlay !== 'auto') {
+    state.chartQuotaOverlay = '';
+  }
+  select.value = displayVal;
   select.setAttribute('aria-label', t('Reset cycle bands'));
   syncCustomSelect(select);
 }
@@ -5243,8 +5254,8 @@ function buildCycleDetailHtml(band, kind, metric, seriesLabelFn, seriesColorFn) 
   const resetPart = `(${t('Reset at')} ${band.resetLabel})`;
   const remLabel = band.remPct !== null
     ? (state.lang === 'zh'
-      ? `${t('Official')} 剩 ${Math.round(band.remPct)}%`
-      : `${t('Official')} ${Math.round(band.remPct)}% left`)
+      ? `剩 ${Math.round(band.remPct)}%`
+      : `${Math.round(band.remPct)}% left`)
     : '';
   const remTitle = band.remPct !== null
     ? (state.lang === 'zh'
@@ -5303,17 +5314,20 @@ function buildCycleDetailHtml(band, kind, metric, seriesLabelFn, seriesColorFn) 
       unattrBadgeHtml = `<span class="quota-cycle-detail-unattr" title="${esc(badgeTitle)}">${esc(badgeLabel)}</span>`;
     }
   }
-  const entries = Object.entries(band.bySeries || {})
-    .filter(([, vals]) => (isCost ? vals.cost : vals.tokens) > 0)
-    .sort((a, b) => ((isCost ? b[1].cost : b[1].tokens) - (isCost ? a[1].cost : a[1].tokens)) || (b[1].tokens - a[1].tokens));
   const denom = isCost ? band.cost : band.tokens;
+  const entries = Object.entries(band.bySeries || {})
+    .map(([id, vals]) => {
+      const val = isCost ? vals.cost : vals.tokens;
+      const pct = denom > 0 ? Math.round(val / denom * 100) : 0;
+      return { id, vals, val, pct };
+    })
+    .filter((item) => item.val > 0 && item.pct > 0)
+    .sort((a, b) => (b.val - a.val) || (b.vals.tokens - a.vals.tokens));
   const shown = entries.slice(0, 5);
   const extra = entries.length - shown.length;
-  const breakdownHtml = shown.map(([id, vals]) => {
-    const val = isCost ? vals.cost : vals.tokens;
-    const pct = denom > 0 ? Math.round(val / denom * 100) : 0;
-    return `<span class="quota-cycle-detail-member"><i class="color-dot" style="background:${seriesColorFn(id)}"></i><span>${esc(seriesLabelFn(id))}</span><b>${pct}%</b></span>`;
-  }).join('') + (extra > 0 ? `<span class="quota-cycle-detail-muted">+${extra}</span>` : '');
+  const breakdownHtml = shown.map(({ id, pct }) => (
+    `<span class="quota-cycle-detail-member"><i class="color-dot" style="background:${seriesColorFn(id)}"></i><span>${esc(seriesLabelFn(id))}</span><b>${pct}%</b></span>`
+  )).join('') + (extra > 0 ? `<span class="quota-cycle-detail-muted">+${extra}</span>` : '');
   return `<div class="quota-cycle-detail-main">`
     + `<strong class="quota-cycle-detail-range">${esc(band.rangeLabel)}</strong>`
     + `<span class="quota-cycle-detail-muted">${esc(resetPart)}</span>`
