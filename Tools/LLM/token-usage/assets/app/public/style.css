@@ -70,14 +70,19 @@
   --tier-default-border: rgba(255, 255, 255, 0.12);
   --tier-default-text: var(--text-secondary);
 
-  --band-even: rgba(255, 255, 255, 0.028);
-  --band-odd: rgba(255, 255, 255, 0.005);
+  --band-even: rgba(255, 255, 255, 0.032);
+  --band-odd: rgba(255, 255, 255, 0.014);
+  --band-hover: rgba(59, 130, 246, 0.095);
+  --band-header: rgba(255, 255, 255, 0.035);
+  --band-header-hover: rgba(59, 130, 246, 0.14);
+  --band-header-selected: rgba(59, 130, 246, 0.2);
   --band-current: rgba(59, 130, 246, 0.075);
   --band-selected: rgba(59, 130, 246, 0.145);
   --band-selected-stroke: rgba(96, 165, 250, 0.44);
   --band-divider: rgba(148, 163, 184, 0.28);
   --band-divider-current: rgba(96, 165, 250, 0.45);
-  --band-label: rgba(161, 169, 184, 0.86);
+  --band-label: rgba(186, 194, 208, 0.92);
+  --band-label-meta: rgba(148, 163, 184, 0.9);
   --band-label-current: #7db4ff;
 
   --chart-grid: rgba(255, 255, 255, 0.06);
@@ -169,14 +174,19 @@
   --tier-default-border: rgba(15, 23, 42, 0.12);
   --tier-default-text: var(--text-secondary);
 
-  --band-even: rgba(15, 23, 42, 0.032);
-  --band-odd: rgba(15, 23, 42, 0.006);
+  --band-even: rgba(15, 23, 42, 0.036);
+  --band-odd: rgba(15, 23, 42, 0.016);
+  --band-hover: rgba(37, 99, 235, 0.085);
+  --band-header: rgba(15, 23, 42, 0.032);
+  --band-header-hover: rgba(37, 99, 235, 0.12);
+  --band-header-selected: rgba(37, 99, 235, 0.17);
   --band-current: rgba(37, 99, 235, 0.068);
   --band-selected: rgba(37, 99, 235, 0.135);
   --band-selected-stroke: rgba(37, 99, 235, 0.40);
   --band-divider: rgba(15, 23, 42, 0.20);
   --band-divider-current: rgba(37, 99, 235, 0.38);
-  --band-label: rgba(71, 85, 105, 0.88);
+  --band-label: rgba(51, 65, 85, 0.94);
+  --band-label-meta: rgba(100, 116, 139, 0.95);
   --band-label-current: #1d4ed8;
 
   --chart-grid: rgba(15, 23, 42, 0.07);
@@ -2133,6 +2143,7 @@ h1 {
 .quota-band {
   pointer-events: none;
   shape-rendering: crispEdges;
+  transition: fill var(--transition-fast);
 }
 
 .quota-band.is-odd {
@@ -2147,10 +2158,33 @@ h1 {
   fill: var(--band-current);
 }
 
+.quota-band.is-hovered {
+  fill: var(--band-hover);
+}
+
 .quota-band.is-selected {
   fill: var(--band-selected);
   stroke: var(--band-selected-stroke);
   stroke-width: 1;
+}
+
+.quota-band-header {
+  fill: var(--band-header);
+  pointer-events: none;
+  shape-rendering: crispEdges;
+  transition: fill var(--transition-fast);
+}
+
+.quota-band-header.is-current {
+  fill: var(--band-current);
+}
+
+.quota-band-header.is-hovered {
+  fill: var(--band-header-hover);
+}
+
+.quota-band-header.is-selected {
+  fill: var(--band-header-selected);
 }
 
 .quota-band-divider {
@@ -2165,16 +2199,50 @@ h1 {
 }
 
 .quota-band-label {
-  font: 500 10px var(--font-sans);
-  fill: var(--band-label);
-  font-variant-numeric: tabular-nums;
   pointer-events: none;
   user-select: none;
 }
 
-.quota-band-label.is-current,
-.quota-band-label.is-selected {
+.quota-band-label-line {
+  font: 600 10px var(--font-sans);
+  fill: var(--band-label);
+  font-variant-numeric: tabular-nums;
+}
+
+.quota-band-label-line.is-meta {
+  font-weight: 500;
+  font-size: 9.5px;
+  fill: var(--band-label-meta);
+}
+
+.quota-band-label.is-current .quota-band-label-range,
+.quota-band-label.is-hovered .quota-band-label-range,
+.quota-band-label.is-selected .quota-band-label-range {
   fill: var(--band-label-current);
+  font-weight: 600;
+}
+
+.quota-band-label.is-selected .quota-band-val,
+.quota-band-label.is-hovered .quota-band-val {
+  fill: var(--band-label);
+}
+
+.quota-band-sep {
+  fill: var(--band-divider);
+}
+
+.quota-band-rem.quota-tone-ok {
+  fill: var(--success-text);
+  font-weight: 600;
+}
+
+.quota-band-rem.quota-tone-warn {
+  fill: var(--warning-text);
+  font-weight: 600;
+}
+
+.quota-band-rem.quota-tone-danger {
+  fill: var(--danger-text);
   font-weight: 600;
 }
 
@@ -2182,15 +2250,11 @@ h1 {
   fill: transparent;
   pointer-events: all;
   cursor: pointer;
-  transition: fill var(--transition-fast);
-}
-
-.quota-band-hit:hover {
-  fill: var(--accent-soft);
 }
 
 @media (hover: hover) {
-  #share-daily-chart.has-bands {
+  #usage-chart.is-band-hover,
+  #share-daily-chart.is-band-hover {
     cursor: pointer;
   }
 }
@@ -2216,7 +2280,6 @@ h1 {
   justify-content: space-between;
   flex-wrap: wrap;
   gap: 6px 10px;
-  margin-bottom: 6px;
   min-width: 0;
 }
 
