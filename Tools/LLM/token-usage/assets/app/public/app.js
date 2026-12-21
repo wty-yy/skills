@@ -283,7 +283,9 @@ let chartRectCache = null;
 let lastChartRenderWidth = 0;
 let lastHoveredIndex = -1;
 let chartMoveRaf = 0;
-let pendingChartMoveX = null;
+let pendingChartMove = null;
+let lastUsagePointerType = '';
+let lastUsageHoveredBandKey = '';
 let tipShowRaf = 0;
 let lastTipX = 0;
 let shareChartRectCache = null;
@@ -292,6 +294,7 @@ let lastShareHoveredIndex = -1;
 let shareChartMoveRaf = 0;
 let pendingShareChartMove = null;
 let lastSharePointerType = '';
+let lastShareHoveredBandKey = '';
 let shareTipShowRaf = 0;
 let lastShareTipX = 0;
 let resizeRaf = 0;
@@ -303,8 +306,6 @@ let lastQuotaOverlaySelectKey = '';
 let lastDeviceSelectKey = '';
 let lastDevicesUserSelectKey = '';
 let lastHeatYearKey = '';
-let lastUsageCycleStripKey = '';
-let lastShareCycleStripKey = '';
 let lastProfileQuotaHtml = '';
 let lastProfileQuotaVisible = false;
 let lastProfileQuotaOverflowEntries = [];
@@ -1410,8 +1411,26 @@ function accountPlanTag(acctOrId) {
   return normalizePlanTag(bestRaw, provider);
 }
 
+function formatAgentPlanBadge(provider, planTag) {
+  const prov = quotaProviderBadge(provider);
+  const plan = String(planTag || '').trim();
+  if (prov && plan) {
+    return plan.toLowerCase().startsWith(prov.toLowerCase() + ' ') ? plan : `${prov} ${plan}`;
+  }
+  return plan || prov || '';
+}
+
+function formatAccountTitleWithPlan(alias, provider, planTag) {
+  const cleanAlias = String(alias || '').trim();
+  const badge = formatAgentPlanBadge(provider, planTag);
+  if (!cleanAlias) return badge;
+  if (!badge) return cleanAlias;
+  if (!planTag && aliasHasProviderTag(cleanAlias, badge)) return cleanAlias;
+  return `${cleanAlias} · ${badge}`;
+}
+
 function planTierClass(planTag) {
-  const lower = String(planTag || '').trim().toLowerCase();
+  const lower = String(planTag || '').trim().toLowerCase().replace(/^(?:agy|codex)\s+/, '');
   if (!lower) return 'tier-default';
   if (lower.includes('ultra')) return 'tier-ultra';
   if (lower === 'pro' || lower === 'pro lite' || lower === 'pro max' || lower === 'promax' || lower.startsWith('pro ')) return 'tier-pro';
@@ -1448,9 +1467,7 @@ const accountDisplayLabel = (id) => {
 };
 const accountTooltipTitle = (id) => {
   if (id === 'unattributed') return t('Unattributed');
-  const label = accountDisplayLabel(id);
-  const planTag = accountPlanTag(id);
-  return [label, planTag].filter(Boolean).join(' · ');
+  return formatAccountTitleWithPlan(accountAlias(id), accountProvider(id), accountPlanTag(id));
 };
 const accountColor = (id) => {
   if (id === 'unattributed') return '#737e90';
@@ -1689,7 +1706,7 @@ function applyShareProfile(report) {
   $('profile-name').textContent = report.scopeLabel;
   $('profile-avatar').textContent = Array.from(String(report.scopeLabel || 'S').trim())[0]?.toUpperCase() || 'S';
   if ($('profile-badge')) $('profile-badge').textContent = report.badge || t('Monthly share');
-  setPlanBadgeEl($('profile-plan-badge'), report.planTag);
+  setPlanBadgeEl($('profile-plan-badge'), report.planBadge || report.planTag);
   const baseSubtitle = report.mode === 'accounts'
     ? t(report.provider === 'codex'
       ? 'Shared Codex monthly stats'
@@ -2368,17 +2385,30 @@ function measureChartRect() {
   const vbW = state.chartVbWidth || Math.max(220, svgRect.width);
   const scale = Math.min(svgRect.width / vbW, svgRect.height / 260);
   const offsetX = (svgRect.width - vbW * scale) / 2;
+  const offsetY = (svgRect.height - 260 * scale) / 2;
   chartRectCache = {
     left: svgRect.left,
+    top: svgRect.top,
     width: svgRect.width,
     height: svgRect.height,
     containerLeft: cRect.left,
     containerWidth: cRect.width,
     svgOffsetX: svgRect.left - cRect.left,
     scale,
-    offsetX
+    offsetX,
+    offsetY
   };
   return chartRectCache;
+}
+
+function usageChartLocalCoords(clientX, clientY) {
+  const rect = chartRectCache || measureChartRect();
+  if (!rect) return null;
+  const scale = rect.scale || 1;
+  return {
+    x: (clientX - rect.left - rect.offsetX) / scale,
+    y: (clientY - rect.top - rect.offsetY) / scale
+  };
 }
 
 function renderChart({ animate = true } = {}) {
@@ -2403,11 +2433,15 @@ function renderChart({ animate = true } = {}) {
     const scale = Math.min(svgRect.width / width, svgRect.height / 260);
     chartRectCache = {
       left: svgRect.left,
+      top: svgRect.top,
       width: svgRect.width,
       height: svgRect.height,
+      containerLeft: cRect.left,
       containerWidth: cRect.width,
+      svgOffsetX: svgRect.left - cRect.left,
       scale,
-      offsetX: (svgRect.width - width * scale) / 2
+      offsetX: (svgRect.width - width * scale) / 2,
+      offsetY: (svgRect.height - 260 * scale) / 2
     };
   } else {
     chartRectCache = null;
@@ -2449,8 +2483,11 @@ function renderChart({ animate = true } = {}) {
   }
 
   const hasBands = usageBands.length > 0;
-  const bandTop = 6;
-  const top = hasBands ? 26 : 16;
+  const bandTop = 4;
+  const top = hasBands ? 38 : 16;
+  state.chartPlot.top = top;
+  state.chartPlot.bandTop = bandTop;
+  state.chartPlot.bottom = bottom;
 
   svgEl.setAttribute('viewBox', `0 0 ${width} 260`);
   const maximum = visibleOrder.length
@@ -2459,8 +2496,14 @@ function renderChart({ animate = true } = {}) {
   const chartKey = `${state.user}|${state.device}|${state.period}|${state.metric}|${state.average}|${state.newest}|${state.provider}|${state.chartGroup}|${state.overviewChartGroup}`;
   const shouldAnimate = animate && !reducedMotion() && chartKey !== lastChartKey && visibleTotal > 0;
   lastChartKey = chartKey;
-  let svg = `<title>Usage over time</title><defs><clipPath id="chart-clip"><rect class="chart-clip-rect${shouldAnimate ? ' is-animating' : ''}" x="${left}" y="${top - 6}" width="${Math.max(1, right - left + 4)}" height="${bottom - top + 12}"/></clipPath></defs>`;
-  if (hasBands) svg += renderQuotaBandsSvg(usageBands, state.usageSelectedCycleKey, bandTop, bottom, state.chartPlot.left, state.chartPlot.width);
+  let svg = `<title>Usage over time</title><defs><clipPath id="chart-clip"><rect class="chart-clip-rect${shouldAnimate ? ' is-animating' : ''}" x="${left}" y="${hasBands ? top : top - 6}" width="${Math.max(1, right - left + 4)}" height="${bottom - (hasBands ? top : top - 6) + 6}"/></clipPath></defs>`;
+  if (hasBands) {
+    svg += renderQuotaBandsSvg(usageBands, state.usageSelectedCycleKey, bandTop, bottom, state.chartPlot.left, state.chartPlot.width, {
+      interactiveKind: 'usage',
+      headerBottom: top,
+      metric: state.metric
+    });
+  }
   for (let i = 0; i < 5; i++) { const y = top + (bottom - top) * i / 4, value = maximum * (1 - i / 4); svg += `<line x1="${left}" y1="${y}" x2="${right}" y2="${y}" class="chart-grid"/><text x="${left - 8}" y="${y + 4}" text-anchor="end" class="chart-axis-label">${state.metric === 'tokens' ? compact(value) : money(value)}</text>`; }
   const stacked = rows.map(() => 0), x = (index) => left + index / Math.max(1, rows.length - 1) * (right - left), y = (value) => bottom - value / maximum * (bottom - top);
   let series = '', curves = '';
@@ -2474,8 +2517,12 @@ function renderChart({ animate = true } = {}) {
     if (stackedView) series += curve; else curves += curve;
   }
   svg += `<g clip-path="url(#chart-clip)">${series}${curves}</g>`;
-  svg += `<line id="chart-cursor" class="chart-cursor" y1="${hasBands ? bandTop : top}" y2="${bottom}" style="display:none"/>`;
-  svgEl.innerHTML = svg; svgEl.setAttribute('tabindex', '0');
+  svg += `<line id="chart-cursor" class="chart-cursor" y1="${top}" y2="${bottom}" style="display:none"/>`;
+  svgEl.innerHTML = svg;
+  svgEl.classList.toggle('has-bands', hasBands);
+  svgEl.classList.remove('is-band-hover');
+  lastUsageHoveredBandKey = '';
+  svgEl.setAttribute('tabindex', '0');
   renderQuotaCyclesStrip({
     containerEl: $('usage-quota-cycles'),
     kind: 'usage',
@@ -2516,11 +2563,15 @@ function renderChart({ animate = true } = {}) {
   $('chart-legend').innerHTML = shown.map((label) => {
     const hidden = state.hiddenSeries.has(label);
     const titleAttr = anyAccountMode ? ` title="${esc(accountTooltipTitle(label))}"` : '';
-    const planTag = anyAccountMode ? accountPlanTag(label) : '';
-    const planHtml = planTag
-      ? `<span class="share-plan-tag chart-legend-plan ${planTierClass(planTag)}">${esc(planTag)}</span>`
+    const isRealAcct = anyAccountMode && label !== 'unattributed';
+    const planTag = isRealAcct ? accountPlanTag(label) : '';
+    const badgeText = isRealAcct ? formatAgentPlanBadge(accountProvider(label), planTag) : '';
+    const rawName = isRealAcct ? accountAlias(label) : chartLabel(label);
+    const showBadge = Boolean(badgeText && !(!planTag && aliasHasProviderTag(rawName, badgeText)));
+    const planHtml = showBadge
+      ? `<span class="share-plan-tag chart-legend-plan ${planTierClass(badgeText)}">${esc(badgeText)}</span>`
       : '';
-    return `<button type="button" class="legend-item${hidden ? ' is-hidden' : ''}" data-series="${esc(label)}" aria-pressed="${!hidden}"${titleAttr}><i class="color-dot" style="background:${chartColor(label)}"></i><span class="legend-item-name">${esc(chartLabel(label))}</span>${planHtml}</button>`;
+    return `<button type="button" class="legend-item${hidden ? ' is-hidden' : ''}" data-series="${esc(label)}" aria-pressed="${!hidden}"${titleAttr}><i class="color-dot" style="background:${chartColor(label)}"></i><span class="legend-item-name">${esc(rawName)}</span>${planHtml}</button>`;
   }).join('')
     + (order.length > legendLimit ? `<button type="button" class="legend-more" id="legend-more">${state.showAllLegend ? t('Show less') : '+ ' + (order.length - legendLimit) + ' ' + t('more')}</button>` : '')
     + (order.length > 0 && hasVisible ? `<button type="button" class="legend-action" id="legend-hide-all">${esc(t('Deselect all'))}</button>` : '')
@@ -2580,9 +2631,13 @@ function inspectChart(index, clientX = null) {
   const heading = isAvg ? `${dateLabel(row.date)} · ${t('30d average')}` : dateLabel(row.date);
   const totalLabel = t(isAvg ? '30d average total' : 'Total');
   tooltip.innerHTML = `<strong>${esc(heading)}</strong>${cycleRow}<div class="chart-tooltip-total"><span>${esc(totalLabel)}</span><b>${format(visibleTotal)}</b></div><dl>${entries.map(([label, value]) => {
-    const planTag = isAcctChart ? accountPlanTag(label) : '';
-    const planHtml = planTag ? `<span class="share-plan-tag chart-tooltip-plan ${planTierClass(planTag)}">${esc(planTag)}</span>` : '';
-    return `<div><dt><i class="color-dot" style="background:${chartColor(label)}"></i><span class="chart-tooltip-name">${esc(chartLabel(label))}</span>${planHtml}</dt><dd>${format(value)}</dd></div>`;
+    const isRealAcct = isAcctChart && label !== 'unattributed';
+    const planTag = isRealAcct ? accountPlanTag(label) : '';
+    const badgeText = isRealAcct ? formatAgentPlanBadge(accountProvider(label), planTag) : '';
+    const rawName = isRealAcct ? accountAlias(label) : chartLabel(label);
+    const showBadge = Boolean(badgeText && !(!planTag && aliasHasProviderTag(rawName, badgeText)));
+    const planHtml = showBadge ? `<span class="share-plan-tag chart-tooltip-plan ${planTierClass(badgeText)}">${esc(badgeText)}</span>` : '';
+    return `<div><dt><i class="color-dot" style="background:${chartColor(label)}"></i><span class="chart-tooltip-name">${esc(rawName)}</span>${planHtml}</dt><dd>${format(value)}</dd></div>`;
   }).join('')}</dl>`;
   const cursorX = rect.svgOffsetX + rect.offsetX + position * (rect.scale || 1);
   const pointerX = Number.isFinite(clientX) ? clientX - rect.containerLeft : null;
@@ -2635,7 +2690,7 @@ function chartIndex(event) {
 
 function hideChartTooltip() {
   if (chartMoveRaf) { cancelAnimationFrame(chartMoveRaf); chartMoveRaf = 0; }
-  pendingChartMoveX = null;
+  pendingChartMove = null;
   if (tipShowRaf) { cancelAnimationFrame(tipShowRaf); tipShowRaf = 0; }
   lastHoveredIndex = -1;
   const tooltip = $('chart-tooltip');
@@ -3168,8 +3223,11 @@ function computeMonthlyShareReport(scope, month, clientFilter) {
     };
   }
 
+  const singleProviderForBadge = accountProviderVal && accountProviderVal !== 'mixed' ? accountProviderVal : '';
+  const planBadge = planTag ? formatAgentPlanBadge(singleProviderForBadge, planTag) : '';
+
   return {
-    mode, scopeLabel, badge, provider: accountProviderVal, planTag, month, clientFilter,
+    mode, scopeLabel, badge, provider: accountProviderVal, planTag, planBadge, month, clientFilter,
     totalTokens, totalCostUsd, memberCount: members.length, deviceCount, members,
     dailyRows, elapsedDays, activeDays, dailyAvgTokens, dailyAvgCost, peakTokenDay, peakCostDay,
     unattributedSummary
@@ -3203,11 +3261,14 @@ function syncShareSegmentedIndicators(immediate = false) {
 
 function shareGroupMeta(group, nowSec = Math.floor(Date.now() / 1000)) {
   if (!group || group.mode !== 'accounts') {
-    return { acctIds: [], planTag: '', singleLive: null };
+    return { acctIds: [], provider: '', planTag: '', planBadge: '', singleLive: null };
   }
   const acctIds = [...new Set((group.accounts || []).filter((id) => id && id !== 'unattributed'))];
+  const provSet = new Set(acctIds.map((id) => accountProvider(id)).filter(Boolean));
+  const provider = provSet.size === 1 ? [...provSet][0] : '';
   const nonEmptyPlans = new Set(acctIds.map((id) => accountPlanTag(id)).filter(Boolean));
   const planTag = nonEmptyPlans.size === 1 ? [...nonEmptyPlans][0] : '';
+  const planBadge = formatAgentPlanBadge(provider, planTag);
   const liveAccts = [];
   for (const id of acctIds) {
     const badge = primaryLiveQuotaBadge(id, nowSec);
@@ -3216,7 +3277,7 @@ function shareGroupMeta(group, nowSec = Math.floor(Date.now() / 1000)) {
     }
   }
   const singleLive = liveAccts.length === 1 ? liveAccts[0] : null;
-  return { acctIds, planTag, singleLive };
+  return { acctIds, provider, planTag, planBadge, singleLive };
 }
 
 function renderShareScopePills(groups, accounts, nowSec = Math.floor(Date.now() / 1000)) {
@@ -3231,9 +3292,12 @@ function renderShareScopePills(groups, accounts, nowSec = Math.floor(Date.now() 
   const renderAccountPill = (a) => {
     const val = 'account:' + a.id;
     const active = state.shareScope === val;
+    const prov = accountProvider(a);
     const planTag = accountPlanTag(a);
-    const planHtml = planTag
-      ? `<span class="share-plan-tag ${planTierClass(planTag)}">${esc(planTag)}</span>`
+    const badgeText = formatAgentPlanBadge(prov, planTag);
+    const showBadge = Boolean(badgeText && !(!planTag && aliasHasProviderTag(a.alias, badgeText)));
+    const planHtml = showBadge
+      ? `<span class="share-plan-tag ${planTierClass(badgeText)}">${esc(badgeText)}</span>`
       : '';
     const liveBadge = primaryLiveQuotaBadge(a.id, nowSec);
     const remText = liveBadge
@@ -3244,7 +3308,7 @@ function renderShareScopePills(groups, accounts, nowSec = Math.floor(Date.now() 
     const remHtml = liveBadge
       ? `<span class="share-quota-rem quota-tone-${liveBadge.tone}">${esc(remText)}</span>`
       : '';
-    const titleParts = [formatAccountWithProvider(a.alias, accountProvider(a)), planTag];
+    const titleParts = [formatAccountTitleWithPlan(a.alias, prov, planTag)];
     if (liveBadge) {
       titleParts.push(state.lang === 'zh'
         ? `${liveBadge.kind} ${t('Remaining')} ${liveBadge.remPct.toFixed(1)}% / ${t('Used')} ${liveBadge.pct.toFixed(1)}% (${liveBadge.countdownStr}后重置)`
@@ -3273,8 +3337,8 @@ function renderShareScopePills(groups, accounts, nowSec = Math.floor(Date.now() 
     const val = 'group:' + g.id;
     const active = state.shareScope === val;
     const gMeta = shareGroupMeta(g, nowSec);
-    const planHtml = gMeta.planTag
-      ? `<span class="share-plan-tag ${planTierClass(gMeta.planTag)}">${esc(gMeta.planTag)}</span>`
+    const planHtml = gMeta.planBadge
+      ? `<span class="share-plan-tag ${planTierClass(gMeta.planBadge)}">${esc(gMeta.planBadge)}</span>`
       : '';
     const liveBadge = gMeta.singleLive?.badge || null;
     const remText = liveBadge
@@ -3289,7 +3353,7 @@ function renderShareScopePills(groups, accounts, nowSec = Math.floor(Date.now() 
     if (gMeta.acctIds.length > 0) {
       titleParts.push(gMeta.acctIds.map((id) => accountAlias(id)).join(' + '));
     }
-    if (gMeta.planTag) titleParts.push(gMeta.planTag);
+    if (gMeta.planBadge) titleParts.push(gMeta.planBadge);
     if (gMeta.singleLive) {
       const b = gMeta.singleLive.badge;
       const srcPrefix = gMeta.acctIds.length > 1 ? `${gMeta.singleLive.alias} ` : '';
@@ -3521,13 +3585,16 @@ function shareChartLocalCoords(clientX, clientY) {
   };
 }
 
-function findShareBandAtLocalX(localX) {
-  const bands = state.shareActiveBands;
+function findBandAtLocalX(bands, localX) {
   if (!bands || bands.length === 0) return null;
   for (const b of bands) {
     if (localX >= b.xStart && localX <= b.xStart + b.xWidth) return b;
   }
   return null;
+}
+
+function findShareBandAtLocalX(localX) {
+  return findBandAtLocalX(state.shareActiveBands, localX);
 }
 
 function hideShareChartTooltip() {
@@ -3625,10 +3692,11 @@ function renderShareChart({ animate = true } = {}) {
   }
 
   const hasBands = shareBands.length > 0;
-  const bandTop = 6;
-  const top = hasBands ? 26 : 16;
+  const bandTop = 4;
+  const top = hasBands ? 38 : 14;
   state.shareChartPlot.top = top;
   state.shareChartPlot.bandTop = bandTop;
+  state.shareChartPlot.bottom = bottom;
 
   let visibleMonthTokens = 0;
   let visibleMonthCost = 0;
@@ -3671,7 +3739,7 @@ function renderShareChart({ animate = true } = {}) {
   lastShareChartKey = chartKey;
 
   svgEl.setAttribute('viewBox', `0 0 ${width} ${height}`);
-  let defs = `<clipPath id="share-chart-clip"><rect class="chart-clip-rect${shouldAnimate ? ' is-animating' : ''}" x="${left - 4}" y="${top - 6}" width="${Math.max(1, right - left + 10)}" height="${bottom - top + 14}"/></clipPath>`;
+  let defs = `<clipPath id="share-chart-clip"><rect class="chart-clip-rect${shouldAnimate ? ' is-animating' : ''}" x="${left - 4}" y="${hasBands ? top : top - 6}" width="${Math.max(1, right - left + 10)}" height="${bottom - (hasBands ? top : top - 6) + 8}"/></clipPath>`;
   visibleOrder.forEach((id, idx) => {
     const c = memberById.get(id)?.color || userColor(id);
     defs += `<linearGradient id="share-grad-${idx}" x1="0" y1="0" x2="0" y2="1"><stop offset="0%" stop-color="${c}" stop-opacity="0.22"/><stop offset="100%" stop-color="${c}" stop-opacity="0.01"/></linearGradient>`;
@@ -3681,7 +3749,8 @@ function renderShareChart({ animate = true } = {}) {
   if (hasBands) {
     svg += renderQuotaBandsSvg(shareBands, state.shareSelectedCycleKey, bandTop, bottom, state.shareChartPlot.left, state.shareChartPlot.width, {
       interactiveKind: 'share',
-      headerBottom: top
+      headerBottom: top,
+      metric: state.shareMetric
     });
   }
   for (let i = 0; i < 5; i++) {
@@ -3711,9 +3780,11 @@ function renderShareChart({ animate = true } = {}) {
   }
 
   svg += `<g clip-path="url(#share-chart-clip)">${areas}${lines}</g>`;
-  svg += `<line id="share-chart-cursor" class="chart-cursor" y1="${hasBands ? bandTop : top}" y2="${bottom}" style="display:none"/>`;
+  svg += `<line id="share-chart-cursor" class="chart-cursor" y1="${top}" y2="${bottom}" style="display:none"/>`;
   svgEl.innerHTML = svg;
   svgEl.classList.toggle('has-bands', hasBands);
+  svgEl.classList.remove('is-band-hover');
+  lastShareHoveredBandKey = '';
   svgEl.setAttribute('tabindex', '0');
   svgEl.removeAttribute('data-index');
   renderQuotaCyclesStrip({
@@ -3899,7 +3970,7 @@ function renderMonthlyShare({ pushHistory = false } = {}) {
         ? `剩 ${formatQuotaPct(liveBadge.remPct)}`
         : `${formatQuotaPct(liveBadge.remPct)} left`)
       : '';
-    const label = [a.alias, planTag, remStr].filter(Boolean).join(' · ');
+    const label = [formatAccountTitleWithPlan(a.alias, accountProvider(a), planTag), remStr].filter(Boolean).join(' · ');
     return `<option value="account:${esc(a.id)}">${esc(label)}</option>`;
   };
   const formatGroupOpt = (g) => {
@@ -3910,7 +3981,7 @@ function renderMonthlyShare({ pushHistory = false } = {}) {
         ? `剩 ${formatQuotaPct(liveBadge.remPct)}`
         : `${formatQuotaPct(liveBadge.remPct)} left`)
       : '';
-    const label = [g.name, gMeta.planTag, remStr].filter(Boolean).join(' · ');
+    const label = [g.name, gMeta.planBadge, remStr].filter(Boolean).join(' · ');
     return `<option value="group:${esc(g.id)}">${esc(label)}</option>`;
   };
   let scopeHtml = '';
@@ -3949,7 +4020,7 @@ function renderMonthlyShare({ pushHistory = false } = {}) {
 
   $('share-badge').hidden = !report.badge;
   if (report.badge) $('share-badge').textContent = report.badge;
-  setPlanBadgeEl($('share-plan-badge'), report.planTag);
+  setPlanBadgeEl($('share-plan-badge'), report.planBadge || report.planTag);
   $('share-client-wrap').hidden = report.mode === 'accounts';
 
   const unattrEl = $('share-unattributed-note');
@@ -4436,10 +4507,10 @@ function buildQuotaMoreMenuHtml(overflowEntries) {
     const isShareAccount = accountById.has(accountId);
     const isActive = isProfileQuotaEntryActive({ accountId, meta });
     const tip = buildCompactQuotaChipTooltip(meta, badges, isShareAccount);
-    const provTag = quotaProviderBadge(meta.provider);
     const planTag = accountPlanTag(accountId) || formatCompactQuotaPlan(meta.plan || primary.plan, meta.provider);
-    const planHtml = planTag
-      ? `<span class="share-plan-tag quota-more-plan-tag ${planTierClass(planTag)}">${esc(planTag)}</span>`
+    const badgeText = formatAgentPlanBadge(meta.provider, planTag);
+    const planHtml = badgeText
+      ? `<span class="share-plan-tag quota-more-plan-tag ${planTierClass(badgeText)}">${esc(badgeText)}</span>`
       : '';
     const secondaryHtml = secondary
       ? `<span class="quota-more-item-sep">·</span><span class="quota-more-item-secondary">${esc(secondary.valPart)} · ${esc(secondary.countdownStr)}</span>`
@@ -4454,7 +4525,6 @@ function buildQuotaMoreMenuHtml(overflowEntries) {
       + `<span class="quota-more-item-name">${esc(meta.alias)}</span>`
       + `</span>`
       + `<span class="quota-more-item-sub">`
-      + `<span class="quota-more-item-tag">${esc(provTag)}</span>`
       + planHtml
       + secondaryHtml
       + `</span>`
@@ -4749,7 +4819,7 @@ function syncUsageQuotaOverlayControl() {
   const items = avail.map((acct) => {
     const cleanAlias = String(acct.alias || '').replace(/\s*\(7d\)\s*$/i, '').trim() || acct.id;
     const planTag = accountPlanTag(acct) || normalizePlanTag(acct.plan, acct.provider);
-    const label = [formatAccountWithProvider(cleanAlias, acct.provider), planTag].filter(Boolean).join(' · ');
+    const label = formatAccountTitleWithPlan(cleanAlias, acct.provider, planTag);
     return { id: acct.id, label };
   });
   const selectKey = `${state.lang}|${state.user}|${items.map((it) => `${it.id}:${it.label}`).join('\0')}`;
@@ -4879,62 +4949,14 @@ function buildQuotaCycleBands(series, dates, rows, visibleSet, metric, timeZone,
   }
   selectedObs.reverse();
 
+  // Only emit observed 7d windows overlapping the visible chart range (no projected bands without records)
   const rawBands = [];
-  const pushProjected = (slotStart, slotReset) => {
-    if (slotStart < slotReset && slotStart < lastDayEndSec && slotReset > firstDayStartSec) {
-      rawBands.push({
-        startSec: slotStart,
-        resetSec: slotReset,
-        peakUsedTenths: null,
-        observed: false,
-        officialTokens: 0,
-        officialCost: 0,
-        officialMembers: null,
-        src: 'projected'
-      });
-    }
-  };
-
-  // 1. Backward projected tail before oldest selected observed window
-  const oldestStart = selectedObs[0].startSec;
-  if (firstDayStartSec < oldestStart) {
-    const stepsBack = Math.min(MAX_PROJ_SLOTS, Math.ceil((oldestStart - firstDayStartSec) / QUOTA_7D_PERIOD_SEC));
-    for (let k = stepsBack; k >= 1; k--) {
-      const slotReset = oldestStart - (k - 1) * QUOTA_7D_PERIOD_SEC;
-      pushProjected(slotReset - QUOTA_7D_PERIOD_SEC, slotReset);
-    }
-  }
-
-  // 2. Selected observed backbone + projected slots strictly inside >=7d internal gaps
-  for (let i = 0; i < selectedObs.length; i++) {
-    if (i > 0) {
-      const gapStart = selectedObs[i - 1].resetSec;
-      const gapEnd = selectedObs[i].startSec;
-      const gapLen = gapEnd - gapStart;
-      if (gapLen >= QUOTA_7D_PERIOD_SEC) {
-        const gapSlots = Math.min(MAX_PROJ_SLOTS, Math.floor(gapLen / QUOTA_7D_PERIOD_SEC));
-        for (let k = gapSlots; k >= 1; k--) {
-          const slotReset = gapEnd - (k - 1) * QUOTA_7D_PERIOD_SEC;
-          const slotStart = slotReset - QUOTA_7D_PERIOD_SEC;
-          if (slotStart >= gapStart) pushProjected(slotStart, slotReset);
-        }
-      }
-    }
-    const b = selectedObs[i];
+  for (const b of selectedObs) {
     if (b.startSec < lastDayEndSec && b.resetSec > firstDayStartSec) {
       rawBands.push(b);
     }
   }
-
-  // 3. Forward projected tail after newest selected observed window
-  const newestReset = selectedObs[selectedObs.length - 1].resetSec;
-  if (lastDayEndSec > newestReset) {
-    const stepsFwd = Math.min(MAX_PROJ_SLOTS, Math.ceil((lastDayEndSec - newestReset) / QUOTA_7D_PERIOD_SEC));
-    for (let k = 1; k <= stepsFwd; k++) {
-      const slotStart = newestReset + (k - 1) * QUOTA_7D_PERIOD_SEC;
-      pushProjected(slotStart, slotStart + QUOTA_7D_PERIOD_SEC);
-    }
-  }
+  if (rawBands.length === 0) return [];
 
   const plotLeft = plot?.left ?? 50;
   const plotWidth = Math.max(1, plot?.width ?? 1);
@@ -5034,7 +5056,9 @@ function buildQuotaCycleBands(series, dates, rows, visibleSet, metric, timeZone,
       x2,
       xStart,
       xWidth,
+      xStartRaw: x1Raw,
       xResetRaw: x2Raw,
+      hasStartDivider: x1Raw > plotLeft + 2 && x1Raw < plotRight - 2,
       hasResetDivider: x2Raw > plotLeft + 2 && x2Raw < plotRight - 2,
       value: totalValue,
       tokens: totalTokens,
@@ -5066,79 +5090,150 @@ function estimateBandLabelWidth(text) {
   return w;
 }
 
-function renderQuotaBandsSvg(bands, selectedKey, bandTop, bottom, plotLeft = 50, plotWidth = 600, { interactiveKind = '', headerBottom = 26 } = {}) {
+function renderQuotaBandsSvg(bands, selectedKey, bandTop, bottom, plotLeft = 50, plotWidth = 600, { interactiveKind = '', headerBottom = 38, metric = 'tokens' } = {}) {
   if (!bands || bands.length === 0) return '';
   const bandH = Math.max(1, bottom - bandTop);
   const headerH = Math.max(1, headerBottom - bandTop);
   const plotRight = plotLeft + Math.max(1, plotWidth);
-  const LABEL_CLEARANCE = 10;
+  const LABEL_CLEARANCE = 6;
+  const isCost = metric === 'cost';
   let rects = '';
+  let headers = '';
   let dividers = '';
   let hitRects = '';
-  const seenDividers = new Set();
+  const seenDividerXs = [];
   const labelCandidates = [];
+
+  const pushDivider = (xRaw, isCurrent) => {
+    if (seenDividerXs.some((prev) => Math.abs(prev - xRaw) < 2)) return;
+    seenDividerXs.push(xRaw);
+    const xStr = xRaw.toFixed(1);
+    dividers += `<line class="quota-band-divider${isCurrent ? ' is-current' : ''}" x1="${xStr}" x2="${xStr}" y1="${bandTop}" y2="${bottom}"/>`;
+  };
 
   for (let i = 0; i < bands.length; i++) {
     const b = bands[i];
     const isSel = Boolean(selectedKey && b.cycleKey === selectedKey);
     const cls = `quota-band ${i % 2 === 0 ? 'is-even' : 'is-odd'}${b.isCurrent ? ' is-current' : ''}${isSel ? ' is-selected' : ''}`;
     rects += `<rect class="${cls}" data-cycle-key="${esc(b.cycleKey)}" x="${b.xStart.toFixed(1)}" y="${bandTop}" width="${b.xWidth.toFixed(1)}" height="${bandH}"/>`;
-    if (b.hasResetDivider) {
-      const xKey = b.xResetRaw.toFixed(1);
-      if (!seenDividers.has(xKey)) {
-        seenDividers.add(xKey);
-        dividers += `<line class="quota-band-divider${b.isCurrent ? ' is-current' : ''}" x1="${xKey}" x2="${xKey}" y1="${bandTop}" y2="${bottom}"/>`;
-      }
-    }
-    if (b.xWidth >= 72) {
+    const hdrCls = `quota-band-header${b.isCurrent ? ' is-current' : ''}${isSel ? ' is-selected' : ''}`;
+    const hdrW = Math.max(0, b.xWidth - 1);
+    const hdrH = Math.max(0, headerH - 0.5);
+    headers += `<rect class="${hdrCls}" data-cycle-header="${esc(b.cycleKey)}" x="${(b.xStart + 0.5).toFixed(1)}" y="${(bandTop + 0.5).toFixed(1)}" width="${hdrW.toFixed(1)}" height="${hdrH.toFixed(1)}"/>`;
+    if (b.hasStartDivider) pushDivider(b.xStartRaw, b.isCurrent);
+    if (b.hasResetDivider) pushDivider(b.xResetRaw, b.isCurrent);
+    if (b.xWidth >= 26) {
       labelCandidates.push({ b, isSel });
     }
-    if (interactiveKind === 'share' && b.xWidth >= 6) {
+    if (interactiveKind && b.xWidth >= 2) {
+      const valText = isCost ? money(b.cost) : compact(b.tokens);
       const remPart = b.remPct !== null
         ? (state.lang === 'zh' ? ` · 剩 ${Math.round(b.remPct)}%` : ` · ${Math.round(b.remPct)}% left`)
         : '';
-      const tip = `${b.rangeLabel}${remPart} · ${state.lang === 'zh' ? '点击筛选该周期占比分布' : 'Click to filter share breakdown'}`;
-      hitRects += `<rect class="quota-band-hit${isSel ? ' is-selected' : ''}" data-share-band="${esc(b.cycleKey)}" x="${b.xStart.toFixed(1)}" y="${bandTop}" width="${b.xWidth.toFixed(1)}" height="${headerH}"><title>${esc(tip)}</title></rect>`;
+      const actionHint = interactiveKind === 'share'
+        ? (state.lang === 'zh' ? '点击筛选该周期占比分布' : 'Click to filter share breakdown')
+        : (state.lang === 'zh' ? '点击查看该周期明细' : 'Click to inspect cycle details');
+      const tip = `${b.rangeLabel}${remPart} · ${valText} · ${actionHint}`;
+      const minHitW = 18;
+      let hitX = b.xStart;
+      let hitW = b.xWidth;
+      if (hitW < minHitW) {
+        const cx = b.xStart + b.xWidth / 2;
+        hitX = Math.max(plotLeft, Math.min(plotRight - minHitW, cx - minHitW / 2));
+        hitW = Math.min(minHitW, plotRight - hitX);
+      }
+      hitRects += `<rect class="quota-band-hit${isSel ? ' is-selected' : ''}" data-band-kind="${esc(interactiveKind)}" data-band-key="${esc(b.cycleKey)}" x="${hitX.toFixed(1)}" y="${bandTop}" width="${hitW.toFixed(1)}" height="${headerH}"><title>${esc(tip)}</title></rect>`;
     }
   }
 
   labelCandidates.sort((a, b) => {
     if (a.isSel !== b.isSel) return a.isSel ? -1 : 1;
     if (a.b.isCurrent !== b.b.isCurrent) return a.b.isCurrent ? -1 : 1;
-    if (a.b.observed !== b.b.observed) return a.b.observed ? -1 : 1;
     return b.b.xWidth - a.b.xWidth;
   });
 
   const placedLabels = [];
   for (const { b, isSel } of labelCandidates) {
+    const valText = isCost ? money(b.cost) : compact(b.tokens);
     const roundedRem = b.remPct !== null ? Math.round(b.remPct) : null;
-    const options = roundedRem !== null
-      ? (state.lang === 'zh'
-        ? [`${b.rangeLabel} · 剩 ${roundedRem}%`, `${b.rangeLabel} · ${roundedRem}%`, b.rangeLabel]
-        : [`${b.rangeLabel} · ${roundedRem}% left`, `${b.rangeLabel} · ${roundedRem}%`, b.rangeLabel])
-      : [b.rangeLabel];
+    const toneCls = b.peakPct !== null ? ` quota-tone-${quotaTone(b.peakPct)}` : '';
+    const remLong = roundedRem !== null
+      ? (state.lang === 'zh' ? `剩 ${roundedRem}%` : `${roundedRem}% left`)
+      : '';
+    const remShort = roundedRem !== null ? `${roundedRem}%` : '';
+
+    // Each option is an array of lines; each line is an array of { text, cls } segments
+    const options = [];
+    if (remLong) {
+      options.push([
+        [{ text: b.rangeLabel, cls: 'quota-band-label-range' }],
+        [{ text: remLong, cls: `quota-band-rem${toneCls}` }, { text: ' · ', cls: 'quota-band-sep' }, { text: valText, cls: 'quota-band-val' }]
+      ]);
+      options.push([
+        [{ text: b.rangeLabel, cls: 'quota-band-label-range' }],
+        [{ text: remShort, cls: `quota-band-rem${toneCls}` }, { text: ' · ', cls: 'quota-band-sep' }, { text: valText, cls: 'quota-band-val' }]
+      ]);
+      options.push([
+        [{ text: b.rangeLabel, cls: 'quota-band-label-range' }],
+        [{ text: remLong, cls: `quota-band-rem${toneCls}` }]
+      ]);
+      options.push([
+        [{ text: remLong, cls: `quota-band-rem${toneCls}` }],
+        [{ text: valText, cls: 'quota-band-val' }]
+      ]);
+      options.push([
+        [{ text: remShort, cls: `quota-band-rem${toneCls}` }],
+        [{ text: valText, cls: 'quota-band-val' }]
+      ]);
+      options.push([
+        [{ text: remShort, cls: `quota-band-rem${toneCls}` }]
+      ]);
+    } else {
+      options.push([
+        [{ text: b.rangeLabel, cls: 'quota-band-label-range' }],
+        [{ text: valText, cls: 'quota-band-val' }]
+      ]);
+      options.push([
+        [{ text: b.rangeLabel, cls: 'quota-band-label-range' }]
+      ]);
+      options.push([
+        [{ text: valText, cls: 'quota-band-val' }]
+      ]);
+    }
+
     const cx = b.xStart + b.xWidth / 2;
-    for (const text of options) {
-      const estW = estimateBandLabelWidth(text);
+    for (const lines of options) {
+      const estW = Math.max(...lines.map((segs) => estimateBandLabelWidth(segs.map((s) => s.text).join(''))));
       if (estW + 6 > b.xWidth) continue;
       const minX = cx - estW / 2;
       const maxX = cx + estW / 2;
-      if (minX < plotLeft + 4 || maxX > plotRight - 4) continue;
+      if (minX < plotLeft + 2 || maxX > plotRight - 2) continue;
       const collides = placedLabels.some((p) => !(maxX + LABEL_CLEARANCE <= p.minX || minX >= p.maxX + LABEL_CLEARANCE));
       if (collides) continue;
-      placedLabels.push({ b, isSel, cx, minX, maxX, text });
+      placedLabels.push({ b, isSel, cx, minX, maxX, lines });
       break;
     }
   }
 
   placedLabels.sort((a, b) => a.cx - b.cx);
   let labels = '';
-  for (const { b, isSel, cx, text } of placedLabels) {
+  for (const { b, isSel, cx, lines } of placedLabels) {
     const lblCls = `quota-band-label${b.isCurrent ? ' is-current' : ''}${isSel ? ' is-selected' : ''}`;
-    labels += `<text class="${lblCls}" data-cycle-label="${esc(b.cycleKey)}" x="${cx.toFixed(1)}" y="${bandTop + 12}" text-anchor="middle">${esc(text)}</text>`;
+    const cxStr = cx.toFixed(1);
+    const renderSegs = (segs) => segs.map((s) => `<tspan class="${s.cls}">${esc(s.text)}</tspan>`).join('');
+    if (lines.length === 2) {
+      labels += `<g class="${lblCls}" data-cycle-label="${esc(b.cycleKey)}">`
+        + `<text class="quota-band-label-line is-primary" x="${cxStr}" y="${bandTop + 13}" text-anchor="middle">${renderSegs(lines[0])}</text>`
+        + `<text class="quota-band-label-line is-meta" x="${cxStr}" y="${bandTop + 26}" text-anchor="middle">${renderSegs(lines[1])}</text>`
+        + `</g>`;
+    } else {
+      labels += `<g class="${lblCls}" data-cycle-label="${esc(b.cycleKey)}">`
+        + `<text class="quota-band-label-line is-primary" x="${cxStr}" y="${bandTop + 20}" text-anchor="middle">${renderSegs(lines[0])}</text>`
+        + `</g>`;
+    }
   }
 
-  return `<g class="quota-bands-layer">${rects}${dividers}${labels}${hitRects}</g>`;
+  return `<g class="quota-bands-layer">${rects}${headers}${dividers}${labels}${hitRects}</g>`;
 }
 
 function buildCycleDetailHtml(band, kind, metric, seriesLabelFn, seriesColorFn) {
@@ -5414,7 +5509,7 @@ function getProfileLiveQuotaEntries(userId = state.user, nowSec = Math.floor(Dat
 function buildCompactQuotaChipTooltip(meta, badges, isShareAccount) {
   const lines = [];
   const plan = accountPlanTag(meta.id) || normalizePlanTag(meta.plan || badges.find((b) => b.plan)?.plan, meta.provider);
-  lines.push([formatAccountWithProvider(meta.alias, meta.provider), plan].filter(Boolean).join(' · '));
+  lines.push(formatAccountTitleWithPlan(meta.alias, meta.provider, plan));
   for (const b of badges) {
     const dt = formatQuotaIsoDateTime(b.resetSec);
     if (state.lang === 'zh') {
@@ -5463,8 +5558,10 @@ function renderProfileQuotaRow(nowSec = Math.floor(Date.now() / 1000)) {
             const meta = quotaAccountMeta(codexAcctId);
             const shortAlias = formatCompactQuotaAlias(meta.alias);
             const planTag = accountPlanTag(codexAcctId) || normalizePlanTag(meta.plan, meta.provider);
-            const planHtml = planTag
-              ? `<span class="share-plan-tag profile-quota-plan-tag ${planTierClass(planTag)}">${esc(planTag)}</span>`
+            const badgeText = formatAgentPlanBadge(meta.provider, planTag);
+            const showBadge = Boolean(badgeText && !(!planTag && aliasHasProviderTag(shortAlias, badgeText)));
+            const planHtml = showBadge
+              ? `<span class="share-plan-tag profile-quota-plan-tag ${planTierClass(badgeText)}">${esc(badgeText)}</span>`
               : '';
             html = `<span class="profile-quota-label" title="${esc(meta.alias)}">${esc(shortAlias)}</span>${planHtml}`
               + renderLiveQuotaPillsHtml(badges);
@@ -5480,19 +5577,16 @@ function renderProfileQuotaRow(nowSec = Math.floor(Date.now() / 1000)) {
       const inlineHtml = inlineEntries.map(({ accountId, meta, badges }) => {
         const primary = badges.find((b) => b.kind === '7d') || badges[0];
         const shortAlias = formatCompactQuotaAlias(meta.alias);
-        const provTag = quotaProviderBadge(meta.provider);
         const planTag = accountPlanTag(accountId) || normalizePlanTag(meta.plan || primary.plan, meta.provider);
-        const planHtml = planTag
-          ? `<span class="share-plan-tag profile-quota-plan-tag ${planTierClass(planTag)}">${esc(planTag)}</span>`
+        const badgeText = formatAgentPlanBadge(meta.provider, planTag);
+        const showBadge = Boolean(badgeText && !(!planTag && aliasHasProviderTag(shortAlias, badgeText)));
+        const planHtml = showBadge
+          ? `<span class="share-plan-tag profile-quota-plan-tag ${planTierClass(badgeText)}">${esc(badgeText)}</span>`
           : '';
         const isShareAccount = accountById.has(accountId);
         const isActive = isProfileQuotaEntryActive({ accountId, meta });
         const tip = buildCompactQuotaChipTooltip(meta, badges, isShareAccount);
-        const acctSuffix = planTag ? '' : ':';
-        const showProvTag = Boolean(provTag && !aliasHasProviderTag(shortAlias, provTag));
-        const acctHtml = showProvTag
-          ? `${esc(shortAlias)}<span class="quota-live-pill-provider-sep" aria-hidden="true"> · </span><span class="quota-live-pill-provider">${esc(provTag)}</span>${acctSuffix}`
-          : `${esc(shortAlias)}${acctSuffix}`;
+        const acctHtml = showBadge ? esc(shortAlias) : `${esc(shortAlias)}:`;
         return `<button type="button" class="quota-live-pill is-clickable tone-${primary.tone}${isActive ? ' is-active' : ''}" data-profile-quota-account="${esc(accountId)}" data-profile-quota-provider="${esc(meta.provider)}" title="${esc(tip)}">`
           + `<i class="quota-live-pill-dot" aria-hidden="true"></i>`
           + `<span class="quota-live-pill-acct">${acctHtml}</span> `
@@ -5601,12 +5695,14 @@ function renderQuotaCyclesStrip({ containerEl, kind, series, bands, selectedKey,
     return;
   }
   const formatCycleStripAlias = (meta) => {
-    const cleanAlias = String(meta?.alias || '').replace(/\s*\(7d\)\s*$/i, '').trim() || meta?.id || '';
-    return formatAccountWithProvider(cleanAlias, meta?.provider);
+    return String(meta?.alias || '').replace(/\s*\(7d\)\s*$/i, '').trim() || meta?.id || '';
   };
   const cyclePlanBadgeHtml = (acctId, metaObj) => {
     const pt = accountPlanTag(acctId) || normalizePlanTag(metaObj?.plan, metaObj?.provider);
-    return pt ? `<span class="share-plan-tag quota-cycles-plan-tag ${planTierClass(pt)}">${esc(pt)}</span>` : '';
+    const badgeText = formatAgentPlanBadge(metaObj?.provider || accountProvider(acctId), pt);
+    const cleanAlias = formatCycleStripAlias(metaObj);
+    if (!badgeText || (!pt && aliasHasProviderTag(cleanAlias, badgeText))) return '';
+    return `<span class="share-plan-tag quota-cycles-plan-tag ${planTierClass(badgeText)}">${esc(badgeText)}</span>`;
   };
   if (!hasBands) {
     const meta = quotaAccountMeta(liveAcctId);
@@ -5617,41 +5713,7 @@ function renderQuotaCyclesStrip({ containerEl, kind, series, bands, selectedKey,
       + `</div>`;
     return;
   }
-  const MAX_CHIPS = 10;
-  const truncated = bands.length > MAX_CHIPS;
-  const shown = truncated ? bands.slice(-MAX_CHIPS) : bands.slice();
-  if (newest) shown.reverse();
   const meta = quotaAccountMeta(series.a, series);
-  const dataAttr = kind === 'share' ? 'data-share-cycle' : 'data-usage-cycle';
-  const isCost = metric === 'cost';
-
-  const allMonthChipHtml = kind === 'share'
-    ? `<button type="button" class="quota-cycle-chip is-all-month${!selectedKey ? ' is-selected' : ''}" data-share-cycle="" aria-pressed="${!selectedKey}" title="${esc(state.lang === 'zh' ? '查看整月成员占比分布' : 'View full-month member breakdown')}"><span class="quota-cycle-range">${esc(t('All month'))}</span></button>`
-    : '';
-  const chipsHtml = allMonthChipHtml + shown.map((b) => {
-    const isSel = Boolean(selectedKey && b.cycleKey === selectedKey);
-    const valText = isCost ? money(b.cost) : compact(b.tokens);
-    const statusText = b.observed && b.remPct !== null
-      ? (state.lang === 'zh'
-        ? `${t('Official')} ${t('Remaining')} ${b.remPct.toFixed(1)}% (${t('Used')} ${b.peakPct.toFixed(1)}%)`
-        : `${t('Official')} ${b.remPct.toFixed(1)}% ${t('Remaining').toLowerCase()} (${b.peakPct.toFixed(1)}% used)`)
-      : t('Projected');
-    const remBadgeText = b.remPct !== null
-      ? (state.lang === 'zh' ? `剩 ${Math.round(b.remPct)}%` : `${Math.round(b.remPct)}% left`)
-      : '';
-    const tip = `${t('Reset at')}: ${b.resetFullLabel} · ${statusText} · ${compact(b.tokens)} Tokens (${money(b.cost)})`;
-    return `<button type="button" class="quota-cycle-chip${b.isCurrent ? ' is-current' : ''}${isSel ? ' is-selected' : ''}${b.observed ? ' is-observed' : ' is-projected'}" ${dataAttr}="${esc(b.cycleKey)}" aria-pressed="${isSel}" title="${esc(tip)}">`
-      + (b.isCurrent ? '<i class="quota-cycle-dot" aria-hidden="true"></i>' : '')
-      + `<span class="quota-cycle-range">${esc(b.rangeLabel)}</span>`
-      + (b.isCurrent ? `<span class="quota-cycle-tag">${esc(t('Current'))}</span>` : '')
-      + (b.remPct !== null ? `<span class="quota-cycle-pct quota-tone-${quotaTone(b.peakPct)}">${esc(remBadgeText)}</span>` : '')
-      + `<span class="quota-cycle-val">${esc(valText)}</span>`
-      + `</button>`;
-  }).join('');
-
-  const countHint = truncated
-    ? (state.lang === 'zh' ? `${t('Latest')} ${shown.length}/${bands.length} ${t('cycles')}` : `${t('Latest')} ${shown.length} / ${bands.length}`)
-    : '';
   const selBand = selectedKey ? bands.find((b) => b.cycleKey === selectedKey) || null : null;
   const detailHtml = selBand ? buildCycleDetailHtml(selBand, kind, metric, seriesLabelFn, seriesColorFn) : '';
 
@@ -5660,25 +5722,32 @@ function renderQuotaCyclesStrip({ containerEl, kind, series, bands, selectedKey,
     + `<div class="quota-cycles-title">`
     + `<span class="quota-cycles-label">${esc(t('Reset cycles'))} · ${esc(formatCycleStripAlias(meta))}</span>`
     + cyclePlanBadgeHtml(series.a, meta)
-    + (countHint ? `<span class="quota-cycles-count">${esc(countHint)}</span>` : '')
     + `</div>`
     + liveBadgesHtml
     + `</div>`
-    + `<div class="quota-cycles-strip" role="group" aria-label="${esc(t('Reset cycles'))}">${chipsHtml}</div>`
     + `<div class="quota-cycle-detail" id="${kind}-quota-cycle-detail"${selBand ? '' : ' hidden=""'}>${detailHtml}</div>`;
+}
 
-  const stripKey = `${kind}|${series.a}|${bands.length}|${bands[bands.length - 1]?.cycleKey || ''}|${newest ? 1 : 0}`;
-  const prevKey = kind === 'share' ? lastShareCycleStripKey : lastUsageCycleStripKey;
-  if (stripKey !== prevKey) {
-    if (kind === 'share') lastShareCycleStripKey = stripKey;
-    else lastUsageCycleStripKey = stripKey;
-    const stripEl = containerEl.querySelector('.quota-cycles-strip');
-    if (stripEl && !newest) {
-      requestAnimationFrame(() => {
-        if (stripEl.scrollWidth > stripEl.clientWidth + 1) stripEl.scrollLeft = stripEl.scrollWidth;
-      });
-    }
-  }
+function setHoveredQuotaBand(kind, cycleKey) {
+  const isShare = kind === 'share';
+  const nextKey = cycleKey || '';
+  const prevKey = isShare ? lastShareHoveredBandKey : lastUsageHoveredBandKey;
+  if (nextKey === prevKey) return;
+  if (isShare) lastShareHoveredBandKey = nextKey;
+  else lastUsageHoveredBandKey = nextKey;
+
+  const svgEl = $(isShare ? 'share-daily-chart' : 'usage-chart');
+  if (!svgEl) return;
+  svgEl.classList.toggle('is-band-hover', Boolean(nextKey));
+  svgEl.querySelectorAll('.quota-band[data-cycle-key]').forEach((el) => {
+    el.classList.toggle('is-hovered', Boolean(nextKey && el.dataset.cycleKey === nextKey));
+  });
+  svgEl.querySelectorAll('.quota-band-header[data-cycle-header]').forEach((el) => {
+    el.classList.toggle('is-hovered', Boolean(nextKey && el.dataset.cycleHeader === nextKey));
+  });
+  svgEl.querySelectorAll('.quota-band-label[data-cycle-label]').forEach((el) => {
+    el.classList.toggle('is-hovered', Boolean(nextKey && el.dataset.cycleLabel === nextKey));
+  });
 }
 
 function toggleQuotaCycleSelection(kind, cycleKey) {
@@ -5693,23 +5762,14 @@ function toggleQuotaCycleSelection(kind, cycleKey) {
     svgEl.querySelectorAll('.quota-band[data-cycle-key]').forEach((el) => {
       el.classList.toggle('is-selected', Boolean(nextKey && el.dataset.cycleKey === nextKey));
     });
+    svgEl.querySelectorAll('.quota-band-header[data-cycle-header]').forEach((el) => {
+      el.classList.toggle('is-selected', Boolean(nextKey && el.dataset.cycleHeader === nextKey));
+    });
     svgEl.querySelectorAll('.quota-band-label[data-cycle-label]').forEach((el) => {
       el.classList.toggle('is-selected', Boolean(nextKey && el.dataset.cycleLabel === nextKey));
     });
-    svgEl.querySelectorAll('.quota-band-hit[data-share-band]').forEach((el) => {
-      el.classList.toggle('is-selected', Boolean(nextKey && el.dataset.shareBand === nextKey));
-    });
-  }
-
-  const containerEl = $(isShare ? 'share-quota-cycles' : 'usage-quota-cycles');
-  const attrName = isShare ? 'shareCycle' : 'usageCycle';
-  const chipSel = isShare ? '.quota-cycle-chip[data-share-cycle]' : '.quota-cycle-chip[data-usage-cycle]';
-  if (containerEl) {
-    containerEl.querySelectorAll(chipSel).forEach((btn) => {
-      const btnKey = btn.dataset[attrName] || '';
-      const active = btnKey === '' ? !nextKey : Boolean(nextKey && btnKey === nextKey);
-      btn.classList.toggle('is-selected', active);
-      btn.setAttribute('aria-pressed', active);
+    svgEl.querySelectorAll('.quota-band-hit[data-band-key]').forEach((el) => {
+      el.classList.toggle('is-selected', Boolean(nextKey && el.dataset.bandKey === nextKey));
     });
   }
 
@@ -6609,25 +6669,84 @@ $('chart-quota-overlay').addEventListener('change', (event) => {
   renderProfileQuotaRow();
 });
 $('newest-first').addEventListener('change', (event) => { state.newest = event.target.checked; savePrefs(); renderChart(); });
+$('usage-chart').addEventListener('pointerdown', (event) => {
+  lastUsagePointerType = event.pointerType || '';
+});
 $('usage-chart').addEventListener('pointerenter', (event) => { if (event.pointerType !== 'touch') measureChartRect(); });
 $('usage-chart').addEventListener('pointermove', (event) => {
   if (event.pointerType === 'touch' || !state.chartRows.length) return;
-  pendingChartMoveX = event.clientX;
+  const hitEl = event.target.closest?.('rect.quota-band-hit[data-band-kind="usage"]');
+  if (hitEl?.dataset?.bandKey) {
+    setHoveredQuotaBand('usage', hitEl.dataset.bandKey);
+    hideChartTooltip();
+    return;
+  }
+  pendingChartMove = { x: event.clientX, y: event.clientY };
   if (chartMoveRaf) return;
   chartMoveRaf = requestAnimationFrame(() => {
     chartMoveRaf = 0;
-    if (pendingChartMoveX === null) return;
-    const x = pendingChartMoveX;
-    pendingChartMoveX = null;
+    if (!pendingChartMove) return;
+    const { x, y } = pendingChartMove;
+    pendingChartMove = null;
+    if (state.usageActiveBands.length > 0) {
+      const pt = usageChartLocalCoords(x, y);
+      const plotTop = state.chartPlot.top || 38;
+      const bandTop = state.chartPlot.bandTop ?? 4;
+      const plotBottom = state.chartPlot.bottom || 246;
+      const band = (pt && pt.y >= bandTop && pt.y <= plotBottom) ? findBandAtLocalX(state.usageActiveBands, pt.x) : null;
+      setHoveredQuotaBand('usage', band ? band.cycleKey : '');
+      if (pt && pt.y < plotTop) {
+        hideChartTooltip();
+        return;
+      }
+    } else {
+      setHoveredQuotaBand('usage', '');
+    }
     const idx = chartIndexFromClientX(x);
     if (idx !== lastHoveredIndex) inspectChart(idx, x);
   });
 });
-$('usage-chart').addEventListener('pointerleave', (event) => { if (event.pointerType !== 'touch') hideChartTooltip(); });
-$('usage-chart').addEventListener('pointercancel', hideChartTooltip);
+$('usage-chart').addEventListener('pointerleave', (event) => {
+  if (event.pointerType !== 'touch') {
+    setHoveredQuotaBand('usage', '');
+    hideChartTooltip();
+  }
+});
+$('usage-chart').addEventListener('pointercancel', () => {
+  setHoveredQuotaBand('usage', '');
+  hideChartTooltip();
+});
 $('usage-chart').addEventListener('click', (event) => {
+  const hitEl = event.target.closest?.('rect.quota-band-hit[data-band-kind="usage"]');
+  if (hitEl && hitEl.dataset.bandKey) {
+    hideChartTooltip();
+    toggleQuotaCycleSelection('usage', hitEl.dataset.bandKey);
+    return;
+  }
   measureChartRect();
   const index = chartIndexFromClientX(event.clientX), row = state.chartRows[index];
+  if (state.usageActiveBands.length > 0 && lastUsagePointerType !== 'touch') {
+    const pt = usageChartLocalCoords(event.clientX, event.clientY);
+    const plotTop = state.chartPlot.top || 38;
+    const bandTop = state.chartPlot.bandTop ?? 4;
+    const plotLeft = state.chartPlot.left ?? 50;
+    const plotRight = plotLeft + (state.chartPlot.width || 0);
+    if (pt && pt.x >= plotLeft && pt.x <= plotRight && pt.y >= bandTop) {
+      let band = findBandAtLocalX(state.usageActiveBands, pt.x);
+      if (!band && pt.y >= plotTop && row) {
+        band = findBandForDate(state.usageActiveBands, row.date);
+      }
+      if (band) {
+        toggleQuotaCycleSelection('usage', band.cycleKey);
+        if (pt.y < plotTop) {
+          hideChartTooltip();
+          return;
+        }
+        if (row) { selectHeatDayInPlace(row.date); renderDay(); }
+        return;
+      }
+    }
+  }
   if (row) { inspectChart(index, event.clientX); selectHeatDayInPlace(row.date); renderDay(); }
 });
 $('usage-chart').addEventListener('keydown', (event) => { let index = Number(event.currentTarget.dataset.index || 0); if (event.key === 'ArrowRight') index++; else if (event.key === 'ArrowLeft') index--; else if (event.key === 'Home') index = 0; else if (event.key === 'End') index = state.chartRows.length - 1; else if (event.key === 'Escape') { hideChartTooltip(); return; } else return; event.preventDefault(); inspectChart(Math.max(0, Math.min(state.chartRows.length - 1, index))); });
@@ -6637,6 +6756,12 @@ $('share-daily-chart').addEventListener('pointerdown', (event) => {
 $('share-daily-chart').addEventListener('pointerenter', (event) => { if (event.pointerType !== 'touch') measureShareChartRect(); });
 $('share-daily-chart').addEventListener('pointermove', (event) => {
   if (event.pointerType === 'touch' || !state.shareChartRows.length) return;
+  const hitEl = event.target.closest?.('rect.quota-band-hit[data-band-kind="share"]');
+  if (hitEl?.dataset?.bandKey) {
+    setHoveredQuotaBand('share', hitEl.dataset.bandKey);
+    hideShareChartTooltip();
+    return;
+  }
   pendingShareChartMove = { x: event.clientX, y: event.clientY };
   if (shareChartMoveRaf) return;
   shareChartMoveRaf = requestAnimationFrame(() => {
@@ -6646,32 +6771,46 @@ $('share-daily-chart').addEventListener('pointermove', (event) => {
     pendingShareChartMove = null;
     if (state.shareActiveBands.length > 0) {
       const pt = shareChartLocalCoords(x, y);
-      const plotTop = state.shareChartPlot.top || 26;
+      const plotTop = state.shareChartPlot.top || 38;
+      const bandTop = state.shareChartPlot.bandTop ?? 4;
+      const plotBottom = state.shareChartPlot.bottom || 224;
+      const band = (pt && pt.y >= bandTop && pt.y <= plotBottom) ? findShareBandAtLocalX(pt.x) : null;
+      setHoveredQuotaBand('share', band ? band.cycleKey : '');
       if (pt && pt.y < plotTop) {
         hideShareChartTooltip();
         return;
       }
+    } else {
+      setHoveredQuotaBand('share', '');
     }
     const idx = shareChartIndexFromClientX(x);
     if (idx !== lastShareHoveredIndex) inspectShareChart(idx, x);
   });
 });
-$('share-daily-chart').addEventListener('pointerleave', (event) => { if (event.pointerType !== 'touch') hideShareChartTooltip(); });
-$('share-daily-chart').addEventListener('pointercancel', hideShareChartTooltip);
-$('share-daily-chart').addEventListener('click', (event) => {
-  const hitEl = event.target.closest?.('rect.quota-band-hit[data-share-band]');
-  if (hitEl && hitEl.dataset.shareBand) {
+$('share-daily-chart').addEventListener('pointerleave', (event) => {
+  if (event.pointerType !== 'touch') {
+    setHoveredQuotaBand('share', '');
     hideShareChartTooltip();
-    toggleQuotaCycleSelection('share', hitEl.dataset.shareBand);
+  }
+});
+$('share-daily-chart').addEventListener('pointercancel', () => {
+  setHoveredQuotaBand('share', '');
+  hideShareChartTooltip();
+});
+$('share-daily-chart').addEventListener('click', (event) => {
+  const hitEl = event.target.closest?.('rect.quota-band-hit[data-band-kind="share"]');
+  if (hitEl && hitEl.dataset.bandKey) {
+    hideShareChartTooltip();
+    toggleQuotaCycleSelection('share', hitEl.dataset.bandKey);
     return;
   }
   measureShareChartRect();
   if (state.shareActiveBands.length > 0 && lastSharePointerType !== 'touch') {
     const pt = shareChartLocalCoords(event.clientX, event.clientY);
-    const plotTop = state.shareChartPlot.top || 26;
+    const plotTop = state.shareChartPlot.top || 38;
     const plotLeft = state.shareChartPlot.left ?? 50;
     const plotRight = plotLeft + (state.shareChartPlot.width || 0);
-    if (pt && pt.x >= plotLeft && pt.x <= plotRight && pt.y >= (state.shareChartPlot.bandTop ?? 6)) {
+    if (pt && pt.x >= plotLeft && pt.x <= plotRight && pt.y >= (state.shareChartPlot.bandTop ?? 4)) {
       let band = findShareBandAtLocalX(pt.x);
       if (!band && pt.y >= plotTop) {
         const idx = shareChartIndexFromClientX(event.clientX);
@@ -6927,7 +7066,7 @@ $('share-copy').addEventListener('click', async () => {
     : r.provider === 'antigravity'
       ? 'AGY'
       : t('Shared accounts');
-  const acctMeta = [provLabel, r.planTag].filter(Boolean).join(' · ');
+  const acctMeta = r.planBadge || [provLabel, r.planTag].filter(Boolean).join(' ');
   const toolNote = isAcctMode
     ? acctMeta
     : r.clientFilter === 'all'
