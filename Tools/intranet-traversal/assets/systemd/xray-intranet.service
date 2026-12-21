@@ -1,0 +1,22 @@
+[Unit]
+Description=Standalone Pure-Intranet Xray VLESS Reality Gateway
+After=network-online.target easytier.service intranet-guard.service
+Wants=network-online.target easytier.service
+
+[Service]
+Type=simple
+User=xray-intranet
+Group=xray-intranet
+ExecStart=/usr/local/bin/xray run -c /etc/xray-intranet/config.json
+Restart=always
+RestartSec=3s
+MemoryMax=64M
+LimitNOFILE=65535
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectSystem=strict
+ProtectHome=yes
+ReadOnlyPaths=/etc/xray-intranet
+
+[Install]
+WantedBy=multi-user.target

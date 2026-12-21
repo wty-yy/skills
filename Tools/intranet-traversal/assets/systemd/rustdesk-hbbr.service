@@ -1,0 +1,25 @@
+[Unit]
+Description=RustDesk Relay Server (hbbr)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=rustdesk-srv
+Group=rustdesk-srv
+WorkingDirectory=/var/lib/rustdesk-server
+# `-k _` enforces mandatory Ed25519 key verification matching hbbs.
+ExecStart=/usr/local/bin/hbbr -k _
+Restart=always
+RestartSec=3
+UMask=0077
+MemoryMax=64M
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=true
+ReadWritePaths=/var/lib/rustdesk-server
+LimitNOFILE=65536
+
+[Install]
+WantedBy=multi-user.target

@@ -1,0 +1,19 @@
+[Unit]
+Description=EasyTier Mesh VPN (Linux Intranet Client Node)
+Documentation=https://easytier.cn/
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+# Replace <LAN_NIC>, <HUB_PUBLIC_IP>, and <BACKUP_HUB_IP> before installing to /etc/systemd/system/easytier.service.
+# Pinning /32 host routes onto the physical NIC ensures EasyTier control/data sockets
+# bypass Clash/Mihomo TUN (matched by ip rule `lookup main suppress_prefixlength 0`).
+ExecStartPre=/bin/sh -c 'GW=$(ip -4 route show default dev <LAN_NIC> | awk "{print \$3; exit}"); if [ -n "$GW" ]; then ip route replace <HUB_PUBLIC_IP>/32 via "$GW" dev <LAN_NIC>; ip route replace <BACKUP_HUB_IP>/32 via "$GW" dev <LAN_NIC>; fi'
+ExecStart=/usr/local/bin/easytier-core -c /etc/easytier/config.toml --rpc-portal 127.0.0.1:15888
+Restart=always
+RestartSec=5s
+LimitNOFILE=65536
+
+[Install]
+WantedBy=multi-user.target

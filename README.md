@@ -27,6 +27,7 @@ Categories follow `<category>/<skill>/SKILL.md`; the installers discover them au
 - [data-collection](Tools/data-collection/): deploy a Docker service that reserves GPU memory for one host user.
 - [doublecmd-setup](Tools/Linux/doublecmd-setup/): configure Double Commander as the default Linux file manager with D-Bus `FileManager1` takeover, single-instance tabs, full-filename columns, hidden files, and move-on-drag.
 - [get-wandb-data-from-chrome-cookie](Tools/Downloader/get-wandb-data-from-chrome-cookie/): download W&B run data.
+- [intranet-traversal](Tools/intranet-traversal/): deploy and maintain an EasyTier mesh, kernel-locked zero-public-egress Xray Reality intranet jump, native RustDesk `hbbs`/`hbbr`, SSOT whitelist sync, and isolated personal Clash subscription overlay.
 - [linux-vnc-remote-control](Tools/linux-vnc-remote-control/): configure SSH and multi-monitor X11 desktop sharing on Debian/Ubuntu with TigerVNC, noVNC, and optional ZeroTier setup guidance.
 - [server-space-sniffer](Tools/Linux/server-space-sniffer/): use `~/.local/bin/dust` to measure Linux user-directory and Docker storage usage, with container, image, log, and volume details.
 - [sshd-ip-config](Tools/sshd-ip-config/): deploy an independent SSH service with a source IP allowlist while preserving the existing SSH endpoint.

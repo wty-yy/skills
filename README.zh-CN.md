@@ -27,6 +27,7 @@
 - [data-collection](Tools/data-collection/)：部署为指定用户预留 GPU 显存的 Docker 服务。
 - [doublecmd-setup](Tools/Linux/doublecmd-setup/)：将 Double Commander 配置为 Linux 默认文件管理器，接管 D-Bus `FileManager1` 并统一单实例标签页、完整文件名列宽、隐藏文件显示与拖拽剪切。
 - [get-wandb-data-from-chrome-cookie](Tools/Downloader/get-wandb-data-from-chrome-cookie/)：下载 W&B 运行数据。
+- [intranet-traversal](Tools/intranet-traversal/)：部署与维护 EasyTier 组网、内核级零公网出站 Xray Reality 内网跳板、原生 RustDesk `hbbs`/`hbbr`、SSOT 白名单同步及独立个人 Clash 内网订阅覆盖。
 - [linux-vnc-remote-control](Tools/linux-vnc-remote-control/)：为 Debian/Ubuntu 配置 SSH 和 X11 多屏桌面共享，支持 TigerVNC、noVNC 及可选 ZeroTier 配置引导。
 - [server-space-sniffer](Tools/Linux/server-space-sniffer/)：使用 `~/.local/bin/dust` 统计 Linux 用户目录与 Docker 存储占用，生成容器、镜像、日志和卷明细。
 - [sshd-ip-config](Tools/sshd-ip-config/)：部署带来源 IP 白名单的独立 SSH 服务，保留现有 SSH 入口。

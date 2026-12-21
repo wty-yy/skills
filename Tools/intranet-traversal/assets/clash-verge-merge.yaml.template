@@ -1,0 +1,28 @@
+# Clash Verge Rev Global Merge template for EasyTier / RustDesk TUN coexistence.
+# Apply via: Clash Verge Rev -> Profiles -> Global Merge -> paste & save -> reactivate profile / TUN.
+#
+# WARNING — DO NOT add `prepend-rules` for `<VPN_SUBNET_CIDR>`, `<LAN_TARGET_IP>/32`,
+# `DST-PORT,21118`, or `PROCESS-NAME,rustdesk.exe` here!
+# `prepend-rules` is evaluated BEFORE subscription rules and would silently shadow
+# the private subscription's `🏠 内网通道` group (breaking GUI fallback when EasyTier is stopped).
+# Kernel-level bypass while EasyTier is running is handled cleanly by `tun.route-exclude-address`
+# below; emergency fallback via `🏠 内网通道` works either through local mixed-port (127.0.0.1:7890)
+# or by temporarily commenting out `10.0.0.0/8` in `route-exclude-address`.
+
+tcp-concurrent: true
+
+profile:
+  store-selected: true
+
+tun:
+  # Eliminates Symmetric NAT induced by Mihomo TUN so EasyTier & RustDesk P2P hole-punching succeeds
+  endpoint-independent-nat: true
+  route-exclude-address:
+    - 10.0.0.0/8
+    - 172.16.0.0/12
+    - 192.168.0.0/16
+    - 100.64.0.0/10
+    - <HUB_PUBLIC_IP>/32
+    - <BACKUP_HUB_IP>/32
+    - fc00::/7
+    - fe80::/10

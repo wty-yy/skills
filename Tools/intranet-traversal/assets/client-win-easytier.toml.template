@@ -1,0 +1,91 @@
+# EasyTier v2.6.4 Windows desktop node template.
+# Replace <...> placeholders from your mode-0600 secrets ledger before importing
+# into EasyTier GUI / service (store rendered config with restricted ACL / mode 600).
+# Validate with: easytier-core --check-config -c easytier-win.toml
+
+hostname = "win-node"
+ipv4 = "<WIN_NODE_VPN_IP>"
+dhcp = false
+listeners = [
+  "tcp://0.0.0.0:11010",
+  "udp://0.0.0.0:11010",
+]
+stun_servers = [
+  "stun.miwifi.com:3478",
+  "stun.chat.bilibili.com:3478",
+  "stun.hitv.com:3478",
+  "stun.cdnbye.com:3478",
+]
+
+[network_identity]
+network_name = "<NETWORK_NAME>"
+network_secret = "<NETWORK_SECRET>"
+
+# Primary domestic hub
+[[peer]]
+uri = "tcp://<HUB_PUBLIC_IP>:11010"
+
+[[peer]]
+uri = "udp://<HUB_PUBLIC_IP>:11010"
+
+# Optional secondary backup hub (remove if single-hub)
+[[peer]]
+uri = "tcp://<BACKUP_HUB_IP>:11010"
+
+[[peer]]
+uri = "wss://<BACKUP_HUB_IP>:11012/"
+
+[flags]
+dev_name = "easytier0"
+enable_ipv6 = false
+mtu = 1360
+bind_device = false
+proxy_forward_by_system = false
+private_mode = true
+
+[acl.acl_v1.group]
+members = ["trusted-pc"]
+
+[[acl.acl_v1.group.declares]]
+group_name = "trusted-pc"
+group_secret = "<GROUP_SECRET_PC>"
+
+[[acl.acl_v1.group.declares]]
+group_name = "vps-gateway"
+group_secret = "<GROUP_SECRET_VPS>"
+
+# Chain 1: Inbound to Windows node (default Drop)
+# Allow trusted-pc full access; allow vps-gateway ONLY RustDesk direct IP TCP 21118
+[[acl.acl_v1.chains]]
+name = "inbound"
+chain_type = 1
+default_action = 2
+enabled = true
+
+[[acl.acl_v1.chains.rules]]
+name = "allow-trusted-pc"
+priority = 200
+action = 1
+protocol = 5
+ports = []
+source_ports = []
+source_ips = []
+destination_ips = []
+source_groups = ["trusted-pc"]
+destination_groups = []
+stateful = true
+enabled = true
+
+[[acl.acl_v1.chains.rules]]
+name = "allow-vps-rustdesk-direct"
+priority = 100
+action = 1
+protocol = 1
+ports = ["21118"]
+source_ports = []
+source_ips = []
+destination_ips = []
+source_groups = ["vps-gateway"]
+destination_groups = []
+stateful = true
+enabled = true

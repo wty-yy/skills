@@ -1,0 +1,140 @@
+# EasyTier v2.6.4 Linux intranet node template (with LAN subnet proxy & Clash TUN coexistence).
+# Replace <...> placeholders from your mode-0600 secrets ledger before deploying
+# to /etc/easytier/config.toml (chmod 600, owned by root:root).
+# Validate with: easytier-core --check-config -c /etc/easytier/config.toml
+
+hostname = "linux-node"
+ipv4 = "<NODE_VPN_IP>"
+dhcp = false
+listeners = [
+  "tcp://0.0.0.0:11010",
+  "udp://0.0.0.0:11010",
+]
+# Top-level (NOT under [flags]); use domestic STUN servers for China mainland ISPs
+stun_servers = [
+  "stun.miwifi.com:3478",
+  "stun.chat.bilibili.com:3478",
+  "stun.hitv.com:3478",
+  "stun.cdnbye.com:3478",
+]
+
+[network_identity]
+network_name = "<NETWORK_NAME>"
+network_secret = "<NETWORK_SECRET>"
+
+# Primary domestic hub
+[[peer]]
+uri = "tcp://<HUB_PUBLIC_IP>:11010"
+
+[[peer]]
+uri = "udp://<HUB_PUBLIC_IP>:11010"
+
+# Optional secondary backup hub (remove if single-hub)
+[[peer]]
+uri = "tcp://<BACKUP_HUB_IP>:11010"
+
+[[peer]]
+uri = "wss://<BACKUP_HUB_IP>:11012/"
+
+# Optional: export an upstream LAN target via userspace NAT proxy
+# (proxy_forward_by_system = false bypasses Docker FORWARD DROP and missing LAN return routes)
+[[proxy_network]]
+cidr = "<LAN_TARGET_IP>/32"
+
+[flags]
+dev_name = "easytier0"
+enable_ipv6 = false
+mtu = 1360
+# CRITICAL on Linux hosts running Clash/Mihomo TUN (auto-route):
+# Keep bind_device = false; bind_device = true probes the default route and can force
+# SO_BINDTODEVICE("Mihomo"). Pair with ExecStartPre /32 host routes in easytier-client.service.
+bind_device = false
+proxy_forward_by_system = false
+private_mode = true
+
+[acl.acl_v1.group]
+members = ["trusted-pc"]
+
+[[acl.acl_v1.group.declares]]
+group_name = "trusted-pc"
+group_secret = "<GROUP_SECRET_PC>"
+
+[[acl.acl_v1.group.declares]]
+group_name = "vps-gateway"
+group_secret = "<GROUP_SECRET_VPS>"
+
+# EasyTier v2.6.4 ACL protobuf enum reference:
+#   chain_type: 1=Inbound, 2=Outbound, 3=Forward (subnet proxy)
+#   action / default_action: 1=Allow, 2=Drop
+#   protocol: 1=TCP, 2=UDP, 3=ICMP, 4=ICMPv6, 5=Any (NEVER use 0 or "TCP"!)
+#   ports: array of quoted strings (e.g. ["22", "21118"], or [] for all)
+
+# Chain 1: Inbound to this Linux node (default Drop)
+[[acl.acl_v1.chains]]
+name = "inbound"
+chain_type = 1
+default_action = 2
+enabled = true
+
+[[acl.acl_v1.chains.rules]]
+name = "allow-trusted-pc"
+priority = 200
+action = 1
+protocol = 5
+ports = []
+source_ports = []
+source_ips = []
+destination_ips = []
+source_groups = ["trusted-pc"]
+destination_groups = []
+stateful = true
+enabled = true
+
+[[acl.acl_v1.chains.rules]]
+name = "allow-vps-inbound-ports"
+priority = 100
+action = 1
+protocol = 1
+ports = ["22", "21118"]
+source_ports = []
+source_ips = []
+destination_ips = []
+source_groups = ["vps-gateway"]
+destination_groups = []
+stateful = true
+enabled = true
+
+# Chain 3: Subnet Proxy Forward to <LAN_TARGET_IP>/32 (default Drop)
+[[acl.acl_v1.chains]]
+name = "forward"
+chain_type = 3
+default_action = 2
+enabled = true
+
+[[acl.acl_v1.chains.rules]]
+name = "allow-trusted-pc-forward"
+priority = 200
+action = 1
+protocol = 5
+ports = []
+source_ports = []
+source_ips = []
+destination_ips = []
+source_groups = ["trusted-pc"]
+destination_groups = []
+stateful = true
+enabled = true
+
+[[acl.acl_v1.chains.rules]]
+name = "allow-vps-lan-ssh"
+priority = 100
+action = 1
+protocol = 1
+ports = ["2222"]
+source_ports = []
+source_ips = []
+destination_ips = ["<LAN_TARGET_IP>/32"]
+source_groups = ["vps-gateway"]
+destination_groups = []
+stateful = true
+enabled = true

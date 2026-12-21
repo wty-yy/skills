@@ -1,0 +1,39 @@
+# EasyTier v2.6.4 hub/gateway config template.
+# Replace <...> placeholders from your mode-0600 secrets ledger before deploying
+# to /etc/easytier/config.toml (chmod 600, owned by root:root).
+# Validate with: easytier-core --check-config -c /etc/easytier/config.toml
+
+instance_name = "intranet-hub"
+hostname = "intranet-hub"
+ipv4 = "<HUB_VPN_IP>"
+dhcp = false
+listeners = [
+  "tcp://0.0.0.0:11010",
+  "udp://0.0.0.0:11010",
+  "wss://0.0.0.0:11012/",
+]
+
+[network_identity]
+network_name = "<NETWORK_NAME>"
+network_secret = "<NETWORK_SECRET>"
+
+# Optional: peer with a secondary/backup hub for mesh redundancy (remove if single-hub)
+[[peer]]
+uri = "tcp://<BACKUP_HUB_IP>:11010"
+
+[flags]
+dev_name = "easytier0"
+enable_ipv6 = false
+mtu = 1360
+private_mode = true
+
+[acl.acl_v1.group]
+members = ["vps-gateway"]
+
+[[acl.acl_v1.group.declares]]
+group_name = "trusted-pc"
+group_secret = "<GROUP_SECRET_PC>"
+
+[[acl.acl_v1.group.declares]]
+group_name = "vps-gateway"
+group_secret = "<GROUP_SECRET_VPS>"

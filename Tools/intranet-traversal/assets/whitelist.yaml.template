@@ -1,0 +1,81 @@
+# Single Source of Truth (SSOT) whitelist template for an EasyTier pure-intranet hub.
+# Deploy to /etc/intranet-gateway/whitelist.yaml (mode 0644; contains NO secrets)
+# and synchronize via:
+#   /usr/local/sbin/sync-intranet-acl.py --whitelist /etc/intranet-gateway/whitelist.yaml
+
+version: 1
+
+hub:
+  name: intranet-hub
+  interface: easytier0
+  public_ip: "<HUB_PUBLIC_IP>"
+  vpn_ip: "<HUB_VPN_IP>"
+  vpn_subnet: "<VPN_SUBNET_CIDR>"
+
+xray:
+  user: xray-intranet
+  port: 24443
+  config_path: /etc/xray-intranet/config.json
+  service_name: xray-intranet.service
+  # MUST be a static literal anycast IPv4:443 (NEVER a rotating CDN hostname!).
+  # Verified China mainland example: "223.6.6.6:443" with reality_sni: "dns.alidns.com"
+  reality_dest: "<REALITY_DEST_IP>:443"
+  reality_sni: "<REALITY_SNI>"
+  # Required by Xray v26+ so Mihomo / Clash Meta / Stash / Shadowrocket clients can connect
+  min_client_ver: "1.8.0"
+
+firewall:
+  table: intranet_guard
+  config_path: /etc/nftables.d/intranet-guard.nft
+  service_name: intranet-guard.service
+  ssh_port: 22
+  # Ports explicitly dropped on iifname easytier0 (anti-loop)
+  easytier_protected_ports:
+    - 22
+    - 11010
+    - 11012
+    - 21115
+    - 21116
+    - 21117
+    - 24443
+  # Allowed inbound ports on public/VPC interface (match cloud Security Group)
+  public_tcp_ports:
+    - 11010
+    - 11012
+    - 21115
+    - 21116
+    - 21117
+    - 24443
+  public_udp_ports:
+    - 11010
+    - 21116
+
+# Intranet targets permitted from the hub's Xray Reality jump (and nftables output)
+targets:
+  - id: linux-node-ssh
+    ip: "<NODE_VPN_IP>/32"
+    proto: tcp
+    ports:
+      - 22
+    description: "Linux intranet node SSH"
+
+  - id: linux-node-rustdesk
+    ip: "<NODE_VPN_IP>/32"
+    proto: tcp
+    ports:
+      - 21118
+    description: "Linux intranet node RustDesk direct IP"
+
+  - id: win-node-rustdesk
+    ip: "<WIN_NODE_VPN_IP>/32"
+    proto: tcp
+    ports:
+      - 21118
+    description: "Windows intranet node RustDesk direct IP"
+
+  - id: lan-host-ssh
+    ip: "<LAN_TARGET_IP>/32"
+    proto: tcp
+    ports:
+      - 2222
+    description: "Upstream LAN host SSH via Linux node EasyTier proxy_network"
