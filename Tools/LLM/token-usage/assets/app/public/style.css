@@ -3774,6 +3774,13 @@ tbody tr:hover {
   white-space: nowrap;
 }
 
+.share-donut-cycle-pill.is-full-month {
+  border-color: var(--border-default);
+  background: var(--bg-elevated);
+  color: var(--text-secondary);
+  font-weight: 500;
+}
+
 .share-donut-cycle-reset {
   display: inline-flex;
   align-items: center;
