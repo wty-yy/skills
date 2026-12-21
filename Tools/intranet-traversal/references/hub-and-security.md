@@ -237,7 +237,12 @@ python3 /usr/local/sbin/sync-intranet-acl.py
 python3 /usr/local/sbin/sync-intranet-acl.py
 ```
 
-## Stage 4: Native RustDesk `hbbs` and `hbbr` (with zero-downtime key migration)
+## Stage 4: Native RustDesk `hbbs` and `hbbr` (default on our hub, with zero-downtime key migration)
+
+**Default policy**: Always deploy both `hbbs` (ID/rendezvous) and `hbbr` (relay)
+directly on our own domestic hub server (`<HUB_PUBLIC_IP>`) alongside EasyTier
+and the zero-public-egress Xray jump server, rather than relying on public
+overseas `rs-*.rustdesk.com` servers.
 
 1. Extract official `rustdesk-server` `1.1.16+` (`hbbs` and `hbbr` only) to
    `/usr/local/bin/` (`0755`).
@@ -261,6 +266,13 @@ install -d -m 700 -o rustdesk-srv -g rustdesk-srv /var/lib/rustdesk-server
 5. Check `journalctl -u rustdesk-hbbs -u rustdesk-hbbr -n 20` to confirm both
    logged `Private key comes from id_ed25519` and the expected public key, and
    `relay-servers=["<HUB_PUBLIC_IP>:21117"]`.
+6. **Verify live client registration**: After switching each Linux/Windows
+   workstation to `<HUB_PUBLIC_IP>` + `<RUSTDESK_PUBKEY>`, check
+   `journalctl -u rustdesk-hbbs -n 20 --no-pager` for
+   `update_pk <CLIENT_ID> [::ffff:<CLIENT_PUBLIC_IP>]:<PORT>` with zero
+   `invalid key` warnings — and confirm `<CLIENT_PUBLIC_IP>` is the workstation's
+   real ISP/campus public IP rather than a proxy VPS IP (proving Clash TUN did
+   not hijack UDP `21116`).
 
 *Lightweight staging note*: On RAM- or bandwidth-constrained overseas backup
 VPSes (`<=512 MB` RAM), run `hbbs -k _` **only** (omit `hbbr` and never open

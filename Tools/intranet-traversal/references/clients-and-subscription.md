@@ -119,6 +119,52 @@ When updating `/root/.config/rustdesk/RustDesk2.toml` and
      override profile rules, breaking `🏠 内网通道` when the PC is later moved
      off-LAN or testing the mobile profile. Let `route-exclude-address` bypass
      the TUN for LAN/VPN/hub IPs cleanly.
+   - **Clash Verge Rev in-memory `config.yaml` cache**: Clash Verge Rev merges
+     its in-memory `config.yaml` `tun:` block over `Script.js` / `Merge.yaml`.
+     If you edit `config.yaml` or `Script.js` on disk, fully exit Clash Verge
+     from the system tray and relaunch it so the updated `route-exclude-address`
+     takes effect in the generated `clash-verge.yaml`.
+
+### Switching Windows RustDesk to the self-hosted hub
+
+- **CLI `--option` pitfall (RustDesk v1.5+)**: Calling `rustdesk.exe --option`
+  without elevation fails with `Installation and administrative privileges required!`;
+  even when elevated, `--option` writes `relay-server` but **silently drops**
+  `custom-rendezvous-server` and `key` without error — leaving the service
+  registered on public `rs-ny.rustdesk.com` so mobile clients pointing at
+  `<HUB_PUBLIC_IP>` get `ID does not exist`.
+- **Reliable scripted update (elevated PowerShell)** — or unlock Network
+  settings manually in the RustDesk GUI and enter `<HUB_PUBLIC_IP>` +
+  `<RUSTDESK_PUBKEY>`:
+  1. Stop the Windows service first (`Stop-Service -Name RustDesk -Force`) so
+     the running daemon cannot overwrite the file.
+  2. Back up and update `%APPDATA%\RustDesk\config\RustDesk2.toml` (and, if
+     present, `C:\Windows\ServiceProfiles\LocalService\AppData\Roaming\RustDesk\config\RustDesk2.toml`
+     and `C:\Windows\System32\config\systemprofile\AppData\Roaming\RustDesk\config\RustDesk2.toml`):
+
+```toml
+rendezvous_server = '<HUB_PUBLIC_IP>:21116'
+nat_type = 1
+serial = 0
+unlock_pin = ''
+
+[options]
+custom-rendezvous-server = '<HUB_PUBLIC_IP>'
+relay-server = '<HUB_PUBLIC_IP>'
+key = '<RUSTDESK_PUBKEY>'
+local-ip-addr = '<NODE_LAN_IP>'
+approve-mode = 'password'
+av1-test = 'Y'
+verification-method = 'use-permanent-password'
+direct-server = 'Y'
+```
+
+  3. Make sure `local-ip-addr` is the real LAN IP (or cleared), never a stale
+     previous subnet or Clash TUN's `198.18.0.1` — otherwise same-LAN ID lookups
+     return an unreachable local IP.
+  4. Start the service (`Start-Service -Name RustDesk`), verify the persisted
+     `RustDesk2.toml`, and confirm `update_pk <CLIENT_ID>` appears in the hub's
+     `journalctl -u rustdesk-hbbs` with the workstation's real public IP.
 
 ## Stage 5: Isolated personal Clash subscription overlay
 

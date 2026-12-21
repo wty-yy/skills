@@ -77,11 +77,17 @@ All hub enforcement layers derive from a single SSOT file
      NetworkManager dispatcher hook if strict TUN routing without
      `route-exclude-address` is used).
 4. **RustDesk onboarding and quick verification**:
-   - Configure RustDesk ID and Relay server to `<HUB_PUBLIC_IP>` with the
-     existing `<RUSTDESK_PUBKEY>`.
-   - Confirm `easytier-cli peer` reports `p2p` to both the domestic hub and
-     existing workstations, and verify `ping <NODE_VPN_IP>` plus target SSH or
-     web access succeed.
+   - Point RustDesk ID and Relay server to our self-hosted hub `<HUB_PUBLIC_IP>`
+     with the existing `<RUSTDESK_PUBKEY>` (on Windows v1.5+, stop `RustDesk`
+     service and write `RustDesk2.toml` directly or use the unlocked GUI — do
+     not rely on `rustdesk.exe --option`, which silently ignores
+     `custom-rendezvous-server` and `key`; see
+     [clients-and-subscription.md](clients-and-subscription.md)).
+   - Confirm `journalctl -u rustdesk-hbbs` on the hub logs `update_pk <CLIENT_ID>`
+     from the client's real public IP (not a proxy VPS IP), confirm
+     `easytier-cli peer` reports `p2p` to both the domestic hub and existing
+     workstations, and verify `ping <NODE_VPN_IP>` plus target SSH or web
+     access succeed.
 
 ## Rotating secrets and credentials
 

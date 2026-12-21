@@ -152,7 +152,12 @@ Use [scripts/sync-intranet-acl.py](scripts/sync-intranet-acl.py) with
    `python3 -m unittest discover -s scripts -v` ([scripts/test_sync_intranet_acl.py](scripts/test_sync_intranet_acl.py))
    after any script edit.
 
-### 4. Deploy native RustDesk `hbbs` and `hbbr`
+### 4. Deploy native RustDesk `hbbs` and `hbbr` (default on our hub server)
+
+By default, co-locate both RustDesk `hbbs` (ID/rendezvous) and `hbbr` (relay)
+directly on our own domestic hub server so every desktop and mobile client
+avoids public overseas `rs-*.rustdesk.com` UDP loss and falls back cleanly to a
+low-latency domestic relay when cellular symmetric NAT blocks P2P.
 
 Follow [references/hub-and-security.md](references/hub-and-security.md) with
 [assets/systemd/rustdesk-hbbs.service](assets/systemd/rustdesk-hbbs.service)
@@ -167,7 +172,13 @@ and [assets/systemd/rustdesk-hbbr.service](assets/systemd/rustdesk-hbbr.service)
    exact same `<RUSTDESK_PUBKEY>`.
 3. Verify both daemons load the expected key and listen on TCP `21115/21116/21117`
    and UDP `21116`. Point Linux/Windows/mobile RustDesk clients to
-   `<HUB_PUBLIC_IP>` (ID + Relay) and `<RUSTDESK_PUBKEY>`.
+   `<HUB_PUBLIC_IP>` (ID + Relay) and `<RUSTDESK_PUBKEY>` — on Windows RustDesk
+   v1.5+, stop `RustDesk` service and write `RustDesk2.toml` directly (or unlock
+   Network settings in GUI) instead of using `rustdesk.exe --option`, which
+   silently drops `custom-rendezvous-server` and `key` (see
+   [references/clients-and-subscription.md](references/clients-and-subscription.md)).
+   Confirm client registration in hub `journalctl -u rustdesk-hbbs` (`update_pk
+   <CLIENT_ID>` from the client's real public IP, not a proxy VPS IP).
 
 ### 5. Mount an isolated personal Clash subscription overlay
 
