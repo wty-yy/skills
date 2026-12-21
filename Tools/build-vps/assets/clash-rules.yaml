@@ -1,10 +1,12 @@
 # Merge into clash-nodes.yaml.template for automatic regional split routing.
 # Also add these rule-set entries to dns.nameserver-policy and dns.fake-ip-filter
-# (keep "+.local": [rcode://name_error] FIRST — never use "system" under Linux TUN):
+# (keep "+.local": [rcode://name_error] FIRST — never use "system" under Linux TUN —
+# and keep "+.googleapis.cn" ahead of "rule-set:domestic-domain" and "+.cn"):
 #   dns.nameserver-policy:
 #     "+.local": [rcode://name_error]
 #     "+.lan": [223.5.5.5#DIRECT, 119.29.29.29#DIRECT]
 #     "rule-set:private-domain": [223.5.5.5#DIRECT, 119.29.29.29#DIRECT]
+#     "+.googleapis.cn": [tls://1.1.1.1:853#PROXY, tls://8.8.8.8:853#PROXY]
 #     "rule-set:domestic-domain": [https://223.5.5.5/dns-query#DIRECT, https://1.12.12.12/dns-query#DIRECT]
 #   dns.fake-ip-filter:
 #     - "rule-set:private-domain"
@@ -65,6 +67,8 @@ rules:
   - IP-ASN,139341,DIRECT,no-resolve
   - RULE-SET,private-domain,DIRECT
   - RULE-SET,private-address,DIRECT,no-resolve
+  - AND,((NETWORK,UDP),(DST-PORT,443),(DOMAIN-SUFFIX,googleapis.cn)),REJECT
+  - DOMAIN-SUFFIX,googleapis.cn,PROXY
   - RULE-SET,domestic-domain,DIRECT
   - AND,((NETWORK,UDP),(DST-PORT,443),(RULE-SET,foreign-domain)),REJECT
   - RULE-SET,foreign-domain,PROXY

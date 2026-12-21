@@ -39,8 +39,10 @@ dns:
     - https://223.5.5.5/dns-query#DIRECT
     - https://1.12.12.12/dns-query#DIRECT
   # Keep "+.local": [rcode://name_error] FIRST (never "system", which self-loops
-  # for 5-20s under Linux TUN + systemd-resolved). When merging clash-rules.yaml,
-  # also add:
+  # for 5-20s under Linux TUN + systemd-resolved). Keep "+.googleapis.cn" ahead
+  # of "rule-set:domestic-domain" and "+.cn" so Google Play on China-ROM devices
+  # never resolves services.googleapis.cn to mainland China GGC nodes. When merging
+  # clash-rules.yaml, also add:
   #   "rule-set:private-domain": [223.5.5.5#DIRECT, 119.29.29.29#DIRECT]
   #   "rule-set:domestic-domain": [https://223.5.5.5/dns-query#DIRECT, https://1.12.12.12/dns-query#DIRECT]
   nameserver-policy:
@@ -49,6 +51,9 @@ dns:
     "+.lan":
       - 223.5.5.5#DIRECT
       - 119.29.29.29#DIRECT
+    "+.googleapis.cn":
+      - tls://1.1.1.1:853#PROXY
+      - tls://8.8.8.8:853#PROXY
     "+.cn":
       - https://223.5.5.5/dns-query#DIRECT
       - https://1.12.12.12/dns-query#DIRECT

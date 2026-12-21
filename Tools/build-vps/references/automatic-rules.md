@@ -24,15 +24,21 @@ The fragment implements this ordered policy:
    `wechat.com`, `qpic.cn`, `qlogo.cn`) and Tencent CDN `IP-ASN` fallbacks
    (`132203`, `139341`, `no-resolve`).
 3. Private domains and private networks (`no-resolve`) go direct.
-4. Chinese domains go direct.
-5. Proxied QUIC (`UDP/443`) to known non-Chinese domains is rejected (`REJECT`)
+4. `googleapis.cn` (`services.googleapis.cn`) rejects proxied QUIC (`UDP/443`)
+   and routes via `PROXY` ahead of `domestic-domain` so Google Play on China-ROM
+   devices does not fetch mainland China GGC download URLs
+   (`rr*---sn-2x3e*.xn--ngstr-lra8j.com`) over `DIRECT` and then stall when
+   `foreign-domain` forwards those domestic GGC connections through an overseas
+   proxy.
+5. Chinese domains go direct.
+6. Proxied QUIC (`UDP/443`) to known non-Chinese domains is rejected (`REJECT`)
    so browsers fall back instantaneously to HTTP/2 over TCP (avoiding
    QUIC-over-TCP and QUIC-over-QUIC double congestion control).
-6. Known non-Chinese domains use `PROXY`.
-7. Other Chinese destination addresses (`domestic-address`, `no-resolve`) go direct.
-8. Remaining unmatched QUIC (`UDP/443`) is rejected (`REJECT`) ahead of
+7. Known non-Chinese domains use `PROXY`.
+8. Other Chinese destination addresses (`domestic-address`, `no-resolve`) go direct.
+9. Remaining unmatched QUIC (`UDP/443`) is rejected (`REJECT`) ahead of
    `MATCH,PROXY`.
-9. Unmatched traffic uses `PROXY`.
+10. Unmatched traffic uses `PROXY`.
 
 Domain rules alone do not catch WeChat image uploads/downloads that connect to
 bare Tencent IPs, so keep the `IP-ASN` rules (`132203`, `139341`, `no-resolve`)
@@ -112,8 +118,11 @@ Ask for service-specific exceptions only when they matter to the user's task.
   `rules:` sections **and** append these rule-set entries into the template's
   `dns:` block (do not overwrite `dns:` with a shallow merge):
   - `dns.nameserver-policy`: keep `"+.local": [rcode://name_error]` **first**,
-    then `"rule-set:private-domain": [223.5.5.5#DIRECT, 119.29.29.29#DIRECT]`
-    and `"rule-set:domestic-domain": [https://223.5.5.5/dns-query#DIRECT, https://1.12.12.12/dns-query#DIRECT]`
+    then `"rule-set:private-domain": [223.5.5.5#DIRECT, 119.29.29.29#DIRECT]`,
+    keep `"+.googleapis.cn": [tls://1.1.1.1:853#PROXY, tls://8.8.8.8:853#PROXY]`
+    **ahead of** `"rule-set:domestic-domain": [https://223.5.5.5/dns-query#DIRECT, https://1.12.12.12/dns-query#DIRECT]`
+    and `"+.cn"` so `services.googleapis.cn` resolves via overseas DNS even in
+    non-Fake-IP or direct-DNS paths
   - `dns.fake-ip-filter`: `"rule-set:private-domain"`
 - **Why `RULE-SET,domestic-address,DIRECT,no-resolve` includes `no-resolve`**:
   Omitting `no-resolve` forces every unmatched (`MATCH`, ~`20%` of flows) domain
@@ -130,9 +139,11 @@ HTTP/3 (QUIC over `UDP/443`) inside TCP triggers double congestion-control
 stalls, bypasses Reality `xtls-rprx-vision` TLS splicing, and floods Cloudflare
 XHTTP `packet-up` with POST bursts.
 
-Placing the two `AND,((NETWORK,UDP),(DST-PORT,443),...),REJECT` rules *after*
-`WeChat`, `private-*`, `domestic-domain`, and `domestic-address` rejects QUIC
-only for proxied traffic while preserving native domestic HTTP/3. **Keep
+Placing `AND,((NETWORK,UDP),(DST-PORT,443),(DOMAIN-SUFFIX,googleapis.cn)),REJECT`
+ahead of `DOMAIN-SUFFIX,googleapis.cn,PROXY`, and placing the two
+`AND,((NETWORK,UDP),(DST-PORT,443),...),REJECT` rules *after* `WeChat`,
+`private-*`, `domestic-domain`, and `domestic-address`, rejects QUIC only for
+proxied traffic while preserving native domestic HTTP/3. **Keep
 `sniffer.sniff.QUIC` enabled** so bare-IP UDP/443 flows to domestic CDNs still
 extract their SNI and match `RULE-SET,domestic-domain,DIRECT` instead of being
 rejected. Use `REJECT`
