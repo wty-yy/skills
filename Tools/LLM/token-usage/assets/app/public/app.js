@@ -2299,11 +2299,31 @@ function chartData() {
       values[label] = metricKey === 'cost' ? cVal : tVal;
       if (activeAccountLabels && (tVal > 0 || cVal > 0)) activeAccountLabels.add(label);
     };
+    const reconcileAccountGap = () => {
+      if (state.provider !== 'all' && state.provider !== 'antigravity' && state.provider !== 'codex') return;
+      const target = state.provider === 'all' ? row : row?.perClient?.[state.provider];
+      if (!target) return;
+      let sumTok = 0, sumCost = 0;
+      for (const label of Object.keys(tokensBySeries)) {
+        sumTok += tokensBySeries[label] || 0;
+        sumCost += costBySeries[label] || 0;
+      }
+      const remTok = Math.max(0, Math.round((target.tokens || 0) - sumTok));
+      const remCost = Math.max(0, (target.cost || 0) - sumCost);
+      if (remTok > 0 || remCost >= 0.005) {
+        addSeriesPair(
+          'unattributed',
+          (tokensBySeries.unattributed || 0) + remTok,
+          (costBySeries.unattributed || 0) + (remCost >= 1e-6 ? remCost : 0)
+        );
+      }
+    };
     if (overviewAccountMode) {
       for (const [acctId, map] of overviewAccountMaps.entries()) {
         const src = map.get(date);
         addSeriesPair(acctId, src?.tokens || 0, src?.cost || 0);
       }
+      reconcileAccountGap();
     } else if (state.user === 'all') {
       for (const user of selectedUsers) {
         const entry = row?.perUser[user.id];
@@ -2315,6 +2335,7 @@ function chartData() {
         const src = map.get(date);
         addSeriesPair(acctId, src?.tokens || 0, src?.cost || 0);
       }
+      reconcileAccountGap();
     } else if (deviceMode) {
       for (const device of selectedDevices) {
         const entry = deviceMaps.get(device.id)?.get(date);
@@ -2353,6 +2374,15 @@ function chartData() {
     }
     return { date, values, tokensBySeries, costBySeries, total };
   });
+  if (isAccountSeries && activeAccountLabels.has('unattributed')) {
+    for (const r of rows) {
+      if (!Object.hasOwn(r.values, 'unattributed')) {
+        r.values.unattributed = 0;
+        r.tokensBySeries.unattributed = 0;
+        r.costBySeries.unattributed = 0;
+      }
+    }
+  }
   const order = [...labels]
     .filter(([label]) => !activeAccountLabels || activeAccountLabels.has(label))
     .sort(isAccountSeries ? compareAccountEntries : (a, b) => b[1] - a[1])
@@ -4105,6 +4135,7 @@ function renderMonthlyShare({ pushHistory = false } = {}) {
     </tr>`;
   }).join('');
   $('share-empty').hidden = report.totalTokens > 0;
+  renderDevices();
 }
 
 const QUOTA_POOL_ORDER = { gemini: 0, claude_gpt: 1, gemini_argon: 2, codex: 0 };
@@ -4470,9 +4501,10 @@ function syncCustomSelect(selectEl) {
   const selectedOpt = opts.find((o) => o.value === selectEl.value && !o.hidden)
     || opts.find((o) => o.selected && !o.hidden)
     || opts.find((o) => !o.hidden);
-  const label = selectedOpt ? selectedOpt.textContent.trim() : '';
+  const fullLabel = selectedOpt ? selectedOpt.textContent.trim() : '';
+  const label = (selectedOpt?.dataset?.triggerLabel || fullLabel).trim();
   if (entry.valueEl.textContent !== label) entry.valueEl.textContent = label;
-  entry.trigger.title = label;
+  entry.trigger.title = fullLabel;
   entry.trigger.disabled = Boolean(selectEl.disabled);
   const ariaLabel = selectEl.getAttribute('aria-label');
   if (ariaLabel) entry.trigger.setAttribute('aria-label', ariaLabel);
@@ -4827,13 +4859,14 @@ function syncUsageQuotaOverlayControl(activeSeries = state.usageActiveBandSeries
   const items = avail.map((acct) => {
     const cleanAlias = String(acct.alias || '').replace(/\s*\(7d\)\s*$/i, '').trim() || acct.id;
     const planTag = accountPlanTag(acct) || normalizePlanTag(acct.plan, acct.provider);
+    const shortLabel = formatAccountWithProvider(cleanAlias, acct.provider);
     const label = formatAccountTitleWithPlan(cleanAlias, acct.provider, planTag);
-    return { id: acct.id, label };
+    return { id: acct.id, label, shortLabel };
   });
   const selectKey = `${state.lang}|${state.user}|${items.map((it) => `${it.id}:${it.label}`).join('\0')}`;
   if (selectKey !== lastQuotaOverlaySelectKey) {
     lastQuotaOverlaySelectKey = selectKey;
-    const opts = items.map((it) => `<option value="${esc(it.id)}">${esc(it.label)}</option>`);
+    const opts = items.map((it) => `<option value="${esc(it.id)}" data-trigger-label="${esc(it.shortLabel)}">${esc(it.label)}</option>`);
     opts.push(`<option value="off">${esc(t('Off'))}</option>`);
     select.innerHTML = opts.join('');
   }
@@ -5908,30 +5941,70 @@ async function refreshUploads() {
   }
 }
 
+function getShareDeviceAccountIds() {
+  if (state.tab !== 'share' || state.user !== 'all') return null;
+  if (state.shareScope.startsWith('account:')) {
+    const acctId = state.shareScope.slice(8);
+    return acctId ? [acctId] : null;
+  }
+  if (state.shareScope.startsWith('group:')) {
+    const group = (state.data?.groups || []).find((g) => g.id === state.shareScope.slice(6));
+    if (group?.mode === 'accounts') {
+      const ids = (group.accounts || []).filter((id) => id && id !== 'unattributed');
+      return ids.length > 0 ? ids : null;
+    }
+  }
+  return null;
+}
+
 function renderDevices() {
   const isShareMode = state.tab === 'share' && state.user === 'all';
+  const shareAccountIds = getShareDeviceAccountIds();
   const allUsers = state.data?.users || [];
-  const showUserFilter = state.user === 'all' && (isShareMode || state.device === 'all') && allUsers.length > 1;
+  let baseList;
+  if (shareAccountIds) {
+    const acctSet = new Set(shareAccountIds);
+    baseList = allDevicesList.filter((device) => {
+      const hist = device.accountHistory;
+      if (!hist || typeof hist !== 'object') return false;
+      for (const acctId of acctSet) {
+        const rows = hist[acctId];
+        if (Array.isArray(rows) && rows.some((r) => (r?.tokens || 0) > 0 || (r?.cost || 0) > 0)) return true;
+      }
+      return false;
+    });
+  } else {
+    baseList = isShareMode
+      ? allDevicesList
+      : users().flatMap((user) => user.devices.map((device) => ({ ...device, owner: user.name, ownerId: user.id })));
+  }
+  const filterUsers = shareAccountIds
+    ? (() => {
+      const ownerIds = new Set(baseList.map((d) => d.ownerId).filter(Boolean));
+      return allUsers.filter((u) => ownerIds.has(u.id));
+    })()
+    : allUsers;
+  const showUserFilter = state.user === 'all' && (isShareMode || state.device === 'all') && filterUsers.length > 1;
   const filterWrap = $('devices-user-wrap');
   const filterSelect = $('devices-user');
   if (filterWrap) filterWrap.hidden = !showUserFilter;
+  const activeDevicesUser = (showUserFilter && state.devicesUser !== 'all' && filterUsers.some((u) => u.id === state.devicesUser))
+    ? state.devicesUser
+    : 'all';
   if (showUserFilter && filterSelect) {
     if (state.devicesUser !== 'all' && !userById.has(state.devicesUser)) state.devicesUser = 'all';
-    const selKey = `${dataVersion}|${state.lang}`;
+    const selKey = `${dataVersion}|${state.lang}|${filterUsers.map((u) => u.id).join(',')}`;
     if (selKey !== lastDevicesUserSelectKey) {
       lastDevicesUserSelectKey = selKey;
       filterSelect.innerHTML = `<option value="all">${esc(t('All'))}</option>`
-        + allUsers.map((u) => `<option value="${esc(u.id)}">${esc(u.name)}</option>`).join('');
+        + filterUsers.map((u) => `<option value="${esc(u.id)}">${esc(u.name)}</option>`).join('');
     }
-    filterSelect.value = state.devicesUser;
+    filterSelect.value = activeDevicesUser;
     filterSelect.setAttribute('aria-label', state.lang === 'zh' ? '按用户筛选设备' : 'Filter devices by user');
     syncCustomSelect(filterSelect);
   }
-  const baseList = isShareMode
-    ? allDevicesList
-    : users().flatMap((user) => user.devices.map((device) => ({ ...device, owner: user.name, ownerId: user.id })));
-  const list = (showUserFilter && state.devicesUser !== 'all')
-    ? baseList.filter((device) => device.ownerId === state.devicesUser)
+  const list = activeDevicesUser !== 'all'
+    ? baseList.filter((device) => device.ownerId === activeDevicesUser)
     : baseList;
   $('devices-total').textContent = list.length + ' ' + t('connected'); $('devices-empty').hidden = list.length > 0;
   const deviceUploads = new Map((uploadData?.users || []).flatMap((user) => user.devices.map((device) => [device.id, device])));
@@ -6039,6 +6112,7 @@ function flushActiveTab() {
         syncUrl();
         syncShareSegmentedIndicators(true);
       }
+      renderDevices();
       return;
     }
     renderMonthlyShare();
@@ -6138,7 +6212,7 @@ function render({ immediateIndicators = false } = {}) {
   flushActiveTab();
   hasStaleQuotaQueryParams = false;
   syncUrl();
-  renderDevices();
+  if (state.tab !== 'share' || state.user !== 'all') renderDevices();
   triggerInitialEntrance();
 }
 
@@ -6419,7 +6493,7 @@ document.addEventListener('click', (event) => {
     syncUrl({ push: true });
     if (prevTab === 'share') renderProfile({ syncNav: false });
     else if (nextTab !== 'share') renderProfileQuotaRow();
-    if (prevTab === 'share' || nextTab === 'share') renderDevices();
+    if (prevTab === 'share') renderDevices();
     renderControls();
     flushActiveTab();
     return;
@@ -6761,9 +6835,15 @@ $('usage-chart').addEventListener('click', (event) => {
       }
     }
   }
+  if (state.usageSelectedCycleKey) {
+    const pt = lastUsagePointerType === 'touch' ? usageChartLocalCoords(event.clientX, event.clientY) : null;
+    if (lastUsagePointerType !== 'touch' || !pt || !findBandAtLocalX(state.usageActiveBands, pt.x)) {
+      toggleQuotaCycleSelection('usage', '');
+    }
+  }
   if (row) { inspectChart(index, event.clientX); selectHeatDayInPlace(row.date); renderDay(); }
 });
-$('usage-chart').addEventListener('keydown', (event) => { let index = Number(event.currentTarget.dataset.index || 0); if (event.key === 'ArrowRight') index++; else if (event.key === 'ArrowLeft') index--; else if (event.key === 'Home') index = 0; else if (event.key === 'End') index = state.chartRows.length - 1; else if (event.key === 'Escape') { hideChartTooltip(); return; } else return; event.preventDefault(); inspectChart(Math.max(0, Math.min(state.chartRows.length - 1, index))); });
+$('usage-chart').addEventListener('keydown', (event) => { let index = Number(event.currentTarget.dataset.index || 0); if (event.key === 'ArrowRight') index++; else if (event.key === 'ArrowLeft') index--; else if (event.key === 'Home') index = 0; else if (event.key === 'End') index = state.chartRows.length - 1; else if (event.key === 'Escape') { hideChartTooltip(); if (state.usageSelectedCycleKey) toggleQuotaCycleSelection('usage', ''); return; } else return; event.preventDefault(); inspectChart(Math.max(0, Math.min(state.chartRows.length - 1, index))); });
 $('share-daily-chart').addEventListener('pointerdown', (event) => {
   lastSharePointerType = event.pointerType || '';
 });
@@ -6837,6 +6917,12 @@ $('share-daily-chart').addEventListener('click', (event) => {
       }
     }
   }
+  if (state.shareSelectedCycleKey) {
+    const pt = lastSharePointerType === 'touch' ? shareChartLocalCoords(event.clientX, event.clientY) : null;
+    if (lastSharePointerType !== 'touch' || !pt || !findShareBandAtLocalX(pt.x)) {
+      toggleQuotaCycleSelection('share', '');
+    }
+  }
   const index = shareChartIndexFromClientX(event.clientX);
   if (state.shareChartRows[index]) inspectShareChart(index, event.clientX);
 });
@@ -6847,10 +6933,27 @@ $('share-daily-chart').addEventListener('keydown', (event) => {
   else if (event.key === 'ArrowLeft') index--;
   else if (event.key === 'Home') index = 0;
   else if (event.key === 'End') index = state.shareChartRows.length - 1;
-  else if (event.key === 'Escape') { hideShareChartTooltip(); return; }
+  else if (event.key === 'Escape') {
+    hideShareChartTooltip();
+    if (state.shareSelectedCycleKey) toggleQuotaCycleSelection('share', '');
+    return;
+  }
   else return;
   event.preventDefault();
   inspectShareChart(Math.max(0, Math.min(state.shareChartRows.length - 1, index)));
+});
+const CYCLE_BLANK_IGNORE_SEL = 'button,a,input,select,label,[role="button"],[role="option"],[role="menuitem"],.ui-select,#usage-chart,#usage-quota-cycle-detail,#chart-tooltip,#share-daily-chart,#share-quota-cycle-detail,#share-chart-tooltip';
+$('usage-chart')?.closest?.('.chart-panel')?.addEventListener('click', (event) => {
+  if (!state.usageSelectedCycleKey) return;
+  if (event.target.closest?.(CYCLE_BLANK_IGNORE_SEL)) return;
+  if (window.getSelection?.()?.toString?.()) return;
+  toggleQuotaCycleSelection('usage', '');
+});
+$('share-view')?.addEventListener('click', (event) => {
+  if (!state.shareSelectedCycleKey) return;
+  if (event.target.closest?.(CYCLE_BLANK_IGNORE_SEL)) return;
+  if (window.getSelection?.()?.toString?.()) return;
+  toggleQuotaCycleSelection('share', '');
 });
 document.addEventListener('pointerdown', (event) => {
   if (!event.target.closest('#usage-chart,#chart-tooltip')) hideChartTooltip();
