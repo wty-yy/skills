@@ -47,6 +47,7 @@ const ZH = {
   "Range total tokens": "所选范围 Token",
   "Display": "显示",
   "30d average": "30日均值",
+  "30d average total": "30日均值合计",
   "Daily": "每日",
   "Newest first": "最新在前",
   "Provider": "工具",
@@ -2324,7 +2325,7 @@ function chartData() {
       const avg = Object.create(null);
       const denom = Math.min(index + 1, 30);
       for (const label of order) {
-        sums[label] = (sums[label] || 0) + (row.values[label] || 0) - (old?.values[label] || 0);
+        sums[label] = Math.max(0, (sums[label] || 0) + (row.values[label] || 0) - (old?.values[label] || 0));
         avg[label] = sums[label] / denom;
       }
       row.average = avg;
@@ -2524,11 +2525,15 @@ function inspectChart(index) {
   const isAcctChart = isOverviewAccountMode() || (state.user !== 'all' && state.chartGroup === 'account');
   const showAll = state.user === 'all' || isAcctChart || state.chartGroup === 'device';
   const visibleSet = state.chartVisibleSet;
-  const entries = Object.entries(row.values).filter(([label, value]) => visibleSet.has(label) && (showAll || value > 0)).sort((a, b) => b[1] - a[1]);
+  const isAvg = Boolean(state.average && row.average);
+  const seriesValues = isAvg ? row.average : row.values;
+  const entries = Object.entries(seriesValues).filter(([label, value]) => visibleSet.has(label) && (showAll || value > 0)).sort((a, b) => b[1] - a[1]);
   let visibleTotal = 0;
-  for (const [label, value] of Object.entries(row.values)) if (visibleSet.has(label)) visibleTotal += value;
+  for (const [label, value] of Object.entries(seriesValues)) if (visibleSet.has(label)) visibleTotal += value;
   const cycleRow = tooltipCycleRowHtml(state.usageActiveBands, row.date);
-  tooltip.innerHTML = `<strong>${dateLabel(row.date)}</strong>${cycleRow}<div class="chart-tooltip-total"><span>${t('Total')}</span><b>${format(visibleTotal)}</b></div><dl>${entries.map(([label, value]) => {
+  const heading = isAvg ? `${dateLabel(row.date)} · ${t('30d average')}` : dateLabel(row.date);
+  const totalLabel = t(isAvg ? '30d average total' : 'Total');
+  tooltip.innerHTML = `<strong>${esc(heading)}</strong>${cycleRow}<div class="chart-tooltip-total"><span>${esc(totalLabel)}</span><b>${format(visibleTotal)}</b></div><dl>${entries.map(([label, value]) => {
     const planTag = isAcctChart ? accountPlanTag(label) : '';
     const planHtml = planTag ? `<span class="share-plan-tag chart-tooltip-plan ${planTierClass(planTag)}">${esc(planTag)}</span>` : '';
     return `<div><dt><i class="color-dot" style="background:${chartColor(label)}"></i><span class="chart-tooltip-name">${esc(chartLabel(label))}</span>${planHtml}</dt><dd>${format(value)}</dd></div>`;
