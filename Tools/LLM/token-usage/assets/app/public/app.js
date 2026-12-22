@@ -2230,8 +2230,11 @@ function renderDay() {
   const overall = cacheText(row.tokens, row.cacheReadTokens || 0, row.outputTokens || 0, row.unclassifiedTokens || 0);
   $('day-cache-hit').textContent = overall.label; $('day-cache-hit').title = overall.title;
   $('day-categories').innerHTML = categories(row, row.tokens).map(([label, value, fill]) => `<div class="category"><span class="category-label"${label === 'Output' ? ` title="${esc(t('Includes reasoning where reported together'))}"` : ''}><i class="color-dot" style="background:${fill}"></i>${t(label)}</span><strong title="${exact(value)}">${compact(value)}</strong></div>`).join('');
-  $('day-users-section').hidden = state.user !== 'all';
-  $('day-users').innerHTML = state.user === 'all' ? users().map((user) => ({ ...user, tokens: row.perUser?.[user.id]?.tokens || 0 })).sort((a, b) => b.tokens - a.tokens).map((user) => `<div class="breakdown-row"><i class="color-dot" style="background:${userColor(user.id)}"></i><span class="row-name">${esc(user.name)}</span><span class="row-value" title="${exact(user.tokens)}">${compact(user.tokens)}</span></div>`).join('') : '';
+  const activeDayUsers = state.user === 'all'
+    ? users().map((user) => ({ ...user, tokens: row.perUser?.[user.id]?.tokens || 0 })).filter((user) => user.tokens > 0).sort((a, b) => b.tokens - a.tokens)
+    : [];
+  $('day-users-section').hidden = state.user !== 'all' || activeDayUsers.length === 0;
+  $('day-users').innerHTML = activeDayUsers.map((user) => `<div class="breakdown-row"><i class="color-dot" style="background:${userColor(user.id)}"></i><span class="row-name">${esc(user.name)}</span><span class="row-value" title="${exact(user.tokens)}">${compact(user.tokens)}</span></div>`).join('');
   const section = (map, heading) => Object.keys(map).length ? `<div class="breakdown-label">${t(heading)}${heading === 'Models' ? `<span>${t('Cache hit')}</span>` : ''}</div>` + Object.entries(map).filter(([, value]) => value.tokens > 0).sort((a, b) => b[1].tokens - a[1].tokens).slice(0, 6).map(([label, value]) => {
     const rate = cacheText(value.tokens, value.cacheReadTokens || 0, value.outputTokens || 0, isV2 ? (value.unclassifiedTokens ?? 0) : (value.unclassifiedTokens ?? value.tokens));
     return `<div class="breakdown-row"><i class="color-dot" style="background:${color(label)}"></i><span class="row-name" title="${esc(label)}">${esc(LABELS[label] || label)}</span><span class="row-value">${compact(value.tokens)}</span>${heading === 'Models' ? `<span class="cache-rate" title="${esc(rate.title)}">${rate.label}</span>` : ''}</div>`;
@@ -2651,30 +2654,32 @@ function inspectChart(index, clientX = null) {
   const tooltip = $('chart-tooltip');
   const wasHidden = tooltip.hidden;
   const isAcctChart = isOverviewAccountMode() || (state.user !== 'all' && state.chartGroup === 'account');
-  const showAll = state.user === 'all' || isAcctChart || state.chartGroup === 'device';
   const visibleSet = state.chartVisibleSet;
   const isAvg = Boolean(state.average && row.average);
   const seriesValues = isAvg ? row.average : row.values;
   const entries = Object.entries(seriesValues)
-    .filter(([label, value]) => visibleSet.has(label) && (showAll || value > 0))
+    .filter(([label, value]) => visibleSet.has(label) && value > 0)
     .sort(isAcctChart ? compareAccountEntries : (a, b) => b[1] - a[1]);
   let visibleTotal = 0;
   for (const [label, value] of Object.entries(seriesValues)) if (visibleSet.has(label)) visibleTotal += value;
   const cycleRow = tooltipCycleRowHtml(state.usageActiveBands, row.date);
   const heading = isAvg ? `${dateLabel(row.date)} · ${t('30d average')}` : dateLabel(row.date);
   const totalLabel = t(isAvg ? '30d average total' : 'Total');
-  tooltip.innerHTML = `<strong>${esc(heading)}</strong>${cycleRow}<div class="chart-tooltip-total"><span>${esc(totalLabel)}</span><b>${format(visibleTotal)}</b></div><dl>${entries.map(([label, value]) => {
-    const isRealAcct = isAcctChart && label !== 'unattributed';
-    const planTag = isRealAcct ? accountPlanTag(label) : '';
-    const badgeText = isRealAcct ? formatAgentPlanBadge(accountProvider(label), planTag) : '';
-    const rawName = isRealAcct ? accountAlias(label) : chartLabel(label);
-    const showBadge = Boolean(badgeText && !(!planTag && aliasHasProviderTag(rawName, badgeText)));
-    const planHtml = showBadge ? `<span class="share-plan-tag chart-tooltip-plan ${planTierClass(badgeText)}">${esc(badgeText)}</span>` : '';
-    return `<div><dt><i class="color-dot" style="background:${chartColor(label)}"></i><span class="chart-tooltip-name">${esc(rawName)}</span>${planHtml}</dt><dd>${format(value)}</dd></div>`;
-  }).join('')}</dl>`;
+  const rowsHtml = entries.length > 0
+    ? `<dl>${entries.map(([label, value]) => {
+      const isRealAcct = isAcctChart && label !== 'unattributed';
+      const planTag = isRealAcct ? accountPlanTag(label) : '';
+      const badgeText = isRealAcct ? formatAgentPlanBadge(accountProvider(label), planTag) : '';
+      const rawName = isRealAcct ? accountAlias(label) : chartLabel(label);
+      const showBadge = Boolean(badgeText && !(!planTag && aliasHasProviderTag(rawName, badgeText)));
+      const planHtml = showBadge ? `<span class="share-plan-tag chart-tooltip-plan ${planTierClass(badgeText)}">${esc(badgeText)}</span>` : '';
+      return `<div><dt><i class="color-dot" style="background:${chartColor(label)}"></i><span class="chart-tooltip-name">${esc(rawName)}</span>${planHtml}</dt><dd>${format(value)}</dd></div>`;
+    }).join('')}</dl>`
+    : '';
+  tooltip.innerHTML = `<strong>${esc(heading)}</strong>${cycleRow}<div class="chart-tooltip-total"><span>${esc(totalLabel)}</span><b>${format(visibleTotal)}</b></div>${rowsHtml}`;
   const cursorX = rect.svgOffsetX + rect.offsetX + position * (rect.scale || 1);
   const pointerX = Number.isFinite(clientX) ? clientX - rect.containerLeft : null;
-  const tipWidth = Math.min(296, Math.max(0, rect.containerWidth - 16));
+  const tipWidth = Math.min(316, Math.max(0, rect.containerWidth - 16));
   const tipX = computeChartTooltipX(cursorX, tipWidth, rect.containerWidth, pointerX);
   lastTipX = tipX;
   if (wasHidden) {
@@ -3914,6 +3919,7 @@ function inspectShareChart(index, clientX = null) {
   const visibleTotal = row.total || 0;
   const entries = state.shareChartVisibleOrder
     .map((id) => [id, row.values[id] || 0])
+    .filter(([, value]) => value > 0)
     .sort((a, b) => b[1] - a[1]);
 
   const tooltip = $('share-chart-tooltip');
@@ -3921,15 +3927,18 @@ function inspectShareChart(index, clientX = null) {
   const heading = dateLabel(row.date) + (isCum ? ` · ${t('Cumulative')}` : '');
   const cycleRow = tooltipCycleRowHtml(state.shareActiveBands, row.date);
   const totalLabel = t(isCum ? 'Cumulative total' : 'Daily total');
-  tooltip.innerHTML = `<strong>${esc(heading)}</strong>${cycleRow}<div class="chart-tooltip-total"><span>${esc(totalLabel)}</span><b>${fmt(visibleTotal)}</b></div><dl>${entries.map(([id, value]) => {
-    const pct = visibleTotal > 0 ? (value / visibleTotal * 100).toFixed(1) : '0.0';
-    const name = userById.get(id)?.name || id;
-    return `<div><dt><i class="color-dot" style="background:${userColor(id)}"></i><span>${esc(name)}</span></dt><dd>${fmt(value)}<span class="chart-tooltip-pct">${pct}%</span></dd></div>`;
-  }).join('')}</dl>`;
+  const rowsHtml = entries.length > 0
+    ? `<dl>${entries.map(([id, value]) => {
+      const pct = visibleTotal > 0 ? (value / visibleTotal * 100).toFixed(1) : '0.0';
+      const name = userById.get(id)?.name || id;
+      return `<div><dt><i class="color-dot" style="background:${userColor(id)}"></i><span>${esc(name)}</span></dt><dd>${fmt(value)}<span class="chart-tooltip-pct">${pct}%</span></dd></div>`;
+    }).join('')}</dl>`
+    : '';
+  tooltip.innerHTML = `<strong>${esc(heading)}</strong>${cycleRow}<div class="chart-tooltip-total"><span>${esc(totalLabel)}</span><b>${fmt(visibleTotal)}</b></div>${rowsHtml}`;
 
   const cursorX = rect.svgOffsetX + rect.offsetX + position * (rect.scale || 1);
   const pointerX = Number.isFinite(clientX) ? clientX - rect.containerLeft : null;
-  const tipWidth = Math.min(296, Math.max(0, rect.containerWidth - 16));
+  const tipWidth = Math.min(316, Math.max(0, rect.containerWidth - 16));
   const tipX = computeChartTooltipX(cursorX, tipWidth, rect.containerWidth, pointerX);
   lastShareTipX = tipX;
 
@@ -4813,6 +4822,20 @@ function accountRecentUsageScore(acctId, userId = state.user, candidateSeries = 
   return [d7, d14, tok7, tok14, dateNum, latestObs, totalTok, -provRank, -orderIdx];
 }
 
+function accountHasUsageInRange(acctId, userId, startDate, endDate) {
+  const userIds = (userId && userId !== 'all')
+    ? [userId]
+    : (state.data?.users || []).map((u) => u.id);
+  for (const uid of userIds) {
+    for (const r of state.data?.history?.[uid]?.accounts?.daily?.[acctId] || []) {
+      if ((r?.tokens || 0) > 0 && typeof r.date === 'string' && r.date >= startDate && r.date <= endDate) {
+        return true;
+      }
+    }
+  }
+  return false;
+}
+
 function getAvailable7dAccounts(userId = state.user) {
   const all7d = getAll7dQuotaSeries();
   if (!all7d.length) return [];
@@ -4835,6 +4858,8 @@ function getAvailable7dAccounts(userId = state.user) {
       order.push(s.a);
     }
   }
+  const [rangeStart, rangeEnd] = bounds();
+  const nowSec = Math.floor(Date.now() / 1000);
   const todayStr = today();
   const cut7 = shift(todayStr, -6);
   const cut14 = shift(todayStr, -13);
@@ -4842,6 +4867,11 @@ function getAvailable7dAccounts(userId = state.user) {
     const chosen = pick7dSeriesForAccount(acctId, all7d);
     if (!chosen) continue;
     const meta = quotaAccountMeta(acctId, chosen);
+    const planTag = accountPlanTag(acctId) || normalizePlanTag(meta.plan, meta.provider);
+    const isFreePlan = planTag.toLowerCase() === 'free';
+    const hasRangeUsage = accountHasUsageInRange(acctId, userId, rangeStart, rangeEnd);
+    const hasLive = !isFreePlan && liveAccountQuotaBadges(acctId, nowSec).length > 0;
+    if (!hasRangeUsage && !hasLive) continue;
     const _freqScore = accountRecentUsageScore(acctId, userId, chosen, acctOrderMap, cut7, cut14);
     byAcct.set(acctId, { ...meta, series: chosen, _freqScore });
   }
@@ -4925,7 +4955,7 @@ function syncUsageQuotaOverlayControl(activeSeries = state.usageActiveBandSeries
     const label = formatAccountTitleWithPlan(cleanAlias, acct.provider, planTag);
     return { id: acct.id, label, shortLabel };
   });
-  const selectKey = `${state.lang}|${state.user}|${items.map((it) => `${it.id}:${it.label}`).join('\0')}`;
+  const selectKey = `${state.lang}|${state.user}|${state.period}|${items.map((it) => `${it.id}:${it.label}`).join('\0')}`;
   if (selectKey !== lastQuotaOverlaySelectKey) {
     lastQuotaOverlaySelectKey = selectKey;
     const opts = items.map((it) => `<option value="${esc(it.id)}" data-trigger-label="${esc(it.shortLabel)}">${esc(it.label)}</option>`);
@@ -4999,8 +5029,12 @@ function pickMostRecent7dSeries(userId = state.user, seriesList = getAll7dQuotaS
 }
 
 function resolveUsageQuotaSeries(visibleOrder = []) {
-  const all7d = getAll7dQuotaSeries();
-  if (!all7d.length || state.chartQuotaOverlay === 'off') return null;
+  if (state.chartQuotaOverlay === 'off') return null;
+  const availAccts = getAvailable7dAccounts(state.user);
+  if (!availAccts.length) return null;
+  const availSet = new Set(availAccts.map((a) => a.id));
+  const all7d = getAll7dQuotaSeries().filter((s) => availSet.has(s.a));
+  if (!all7d.length) return null;
   const userAllowed = state.user !== 'all' ? getUserQuotaAccountIds(state.user) : null;
   if (state.chartQuotaOverlay && state.chartQuotaOverlay !== 'auto') {
     if (!userAllowed || userAllowed.has(state.chartQuotaOverlay)) {

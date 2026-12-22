@@ -2680,12 +2680,12 @@ h1 {
   z-index: 10;
   top: 12px;
   left: 0;
-  width: 296px;
+  width: 316px;
   max-width: calc(100% - 16px);
   background: var(--tooltip-bg);
   border: 1px solid var(--border-strong);
   border-radius: 8px;
-  padding: 10px 12px;
+  padding: 10px 11px;
   font-size: 12px;
   pointer-events: none;
   box-shadow: var(--tooltip-shadow);
@@ -2727,6 +2727,12 @@ h1 {
   color: var(--text-muted);
 }
 
+.chart-tooltip-total:last-child {
+  padding-bottom: 0;
+  margin-bottom: 0;
+  border-bottom: 0;
+}
+
 .chart-tooltip-total b {
   font-size: 12px;
   font-weight: 600;
@@ -2744,13 +2750,20 @@ h1 {
 .chart-tooltip dt {
   display: flex;
   align-items: center;
-  gap: 5px;
+  gap: 4px;
   min-width: 0;
   color: var(--text-secondary);
 }
 
 .chart-tooltip dt span {
   overflow-wrap: anywhere;
+}
+
+.chart-tooltip dt .chart-tooltip-name {
+  overflow-wrap: normal;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
 }
 
 .chart-tooltip dd {
