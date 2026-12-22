@@ -1111,7 +1111,9 @@ test('run.cjs runs collectQuotaWindowsPayload before agy.enrichIngestPayload so 
  fs.writeFileSync(path.join(mockPkg, 'src/shared/providers/antigravity/oauth.js'), `
 module.exports = {
   _officialOAuthClient: () => ({ clientId: 'cid', clientSecret: 'csec' }),
-  async fetchRemoteSnapshot(account) {
+  async fetchRemoteSnapshot(account, deps) {
+    const r = await deps.fetch('http://oauth-proxy-check.invalid/v1');
+    if (!r || !r.ok) throw new Error('proxy fetch failed');
     return {
       accountEmail: account.accountEmail,
       accountPlan: 'Pro',
@@ -1127,6 +1129,12 @@ module.exports = { async probe() { return null; } };
 const http = require('node:http');
 const assert = require('node:assert/strict');
 const received = [];
+let proxyHits = 0;
+const proxySrv = http.createServer((req, res) => {
+  proxyHits += 1;
+  res.writeHead(200, { 'content-type': 'application/json' });
+  res.end(JSON.stringify({ ok: true, via: 'proxy', url: req.url }));
+});
 const server = http.createServer((req, res) => {
   const chunks = [];
   req.on('data', (c) => chunks.push(c));
@@ -1136,26 +1144,31 @@ const server = http.createServer((req, res) => {
     res.end(JSON.stringify({ ok: true, deviceId: 'dev-order', upload: { version: 1, revision: 'r1' }, capabilities: { quotaWindows: 1 } }));
   });
 });
-server.listen(0, '127.0.0.1', async () => {
-  try {
-    const res = await fetch('http://127.0.0.1:' + server.address().port + '/api/ingest', {
-      method: 'POST',
-      headers: { 'content-type': 'application/json' },
-      body: JSON.stringify({ deviceId: 'dev-order', history: { daily: [] } })
-    });
-    assert.equal(res.status, 200);
-    const body = received[0];
-    assert.ok(body.agyAccounts, 'agyAccounts must be attached on first /api/ingest');
-    assert.equal(body.agyAccounts.accounts[${JSON.stringify(agyKey)}].plan, 'Pro');
-    assert.ok(body.agyAccounts.accounts[${JSON.stringify(agyKey)}].planUpdatedAt);
-    assert.equal(Object.hasOwn(body, 'quotaWindows'), false, '0 extractable windows omits quotaWindows');
-    console.log('first-upload plan order verified');
-  } catch (e) {
-    console.error(e);
-    process.exitCode = 1;
-  } finally {
-    server.close();
-  }
+proxySrv.listen(0, '127.0.0.1', () => {
+  process.env.HTTP_PROXY = 'http://127.0.0.1:' + proxySrv.address().port;
+  server.listen(0, '127.0.0.1', async () => {
+    try {
+      const res = await fetch('http://127.0.0.1:' + server.address().port + '/api/ingest', {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ deviceId: 'dev-order', history: { daily: [] } })
+      });
+      assert.equal(res.status, 200);
+      assert.equal(proxyHits, 1, 'run.cjs must route OAuth probe through resilient proxy fetch');
+      const body = received[0];
+      assert.ok(body.agyAccounts, 'agyAccounts must be attached on first /api/ingest');
+      assert.equal(body.agyAccounts.accounts[${JSON.stringify(agyKey)}].plan, 'Pro');
+      assert.ok(body.agyAccounts.accounts[${JSON.stringify(agyKey)}].planUpdatedAt);
+      assert.equal(Object.hasOwn(body, 'quotaWindows'), false, '0 extractable windows omits quotaWindows');
+      console.log('first-upload plan order verified');
+    } catch (e) {
+      console.error(e);
+      process.exitCode = 1;
+    } finally {
+      server.close();
+      proxySrv.close();
+    }
+  });
 });
   `;
  const res = spawnSync(process.execPath, ['--require', path.join(root, 'run.cjs'), '-e', script], {

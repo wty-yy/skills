@@ -643,7 +643,7 @@ function patchGlobalFetch({ autoUpdateEnabled = false, isOnce = false, isDryRun 
               historyDaily,
               maxBytes: quotaBudget,
               collectWindowHashes: pendingQuotaHashes,
-              fetchFn: originalFetch,
+              baseFetch: originalFetch,
               skipLiveProbes: isDryRun
             });
             if (qw && Array.isArray(qw.windows) && qw.windows.length > 0) {
@@ -717,7 +717,7 @@ function patchGlobalFetch({ autoUpdateEnabled = false, isOnce = false, isDryRun 
             maxBytes: quotaBudget,
             ackedWindowHashes: ackedQuotaWindowHashes,
             collectWindowHashes: pendingQuotaHashes,
-            fetchFn: originalFetch,
+            baseFetch: originalFetch,
             skipLiveProbes: isDryRun
           });
           if (qw && Array.isArray(qw.windows) && qw.windows.length > 0) {

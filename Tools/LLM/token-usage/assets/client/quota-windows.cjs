@@ -2465,10 +2465,17 @@ function parseMacScutilProxy(text) {
 function extractShellProxyUrls(text) {
   let httpsUrl = null, httpUrl = null;
   const re = /(?:^|[\s;&"'({])(HTTPS_PROXY|https_proxy|HTTP_PROXY|http_proxy)\s*=\s*(?:"([^"]+)"|'([^']+)'|([^#\s;"')}]+))/g;
+  const fishRe = /^set\s+(?:-[a-zA-Z]+\s+)*(HTTPS_PROXY|https_proxy|HTTP_PROXY|http_proxy)\s+(?:"([^"]+)"|'([^']+)'|([^#\s;]+))/;
   for (const rawLine of String(text || '').split(/\r?\n/)) {
     const line = rawLine.trim();
     if (!line || line.startsWith('#')) continue;
     const stripped = line.replace(/\s+#.*$/, '');
+    const fm = stripped.match(fishRe);
+    if (fm) {
+      const fp = parseHttpProxyUrl(fm[2] ?? fm[3] ?? fm[4]);
+      if (fp) { if (fm[1].toLowerCase() === 'https_proxy') httpsUrl = fp; else httpUrl = fp; }
+      continue;
+    }
     re.lastIndex = 0;
     let m;
     while ((m = re.exec(stripped)) !== null) {
@@ -2533,10 +2540,13 @@ function discoverAutoProxyUrls(options = {}) {
     }
   } catch {}
   const shellRc = /zsh/i.test(String(env?.SHELL || ''))
-    ? ['.zshrc', '.bashrc', '.zprofile', '.bash_profile', '.profile', '.pam_environment']
-    : ['.bashrc', '.zshrc', '.bash_profile', '.zprofile', '.profile', '.pam_environment'];
+    ? ['.zshrc', '.zsh_aliases', '.bashrc', '.bash_aliases', '.zprofile', '.bash_profile', '.profile', '.pam_environment', '.config/fish/config.fish']
+    : ['.bashrc', '.bash_aliases', '.zshrc', '.zsh_aliases', '.bash_profile', '.zprofile', '.profile', '.pam_environment', '.config/fish/config.fish'];
   for (const name of shellRc) {
     for (const p of extractShellProxyUrls(readSmall(path.join(homeDir, name)))) add(p);
+  }
+  if (!options.homeDir) {
+    for (const p of extractShellProxyUrls(readSmall('/etc/environment'))) add(p);
   }
   if (out.length === 0 && env?.DBUS_SESSION_BUS_ADDRESS) {
     try {
@@ -2794,7 +2804,7 @@ async function probeAgyLiveSnapshots(sources, options = {}) {
   const homeDir = options.homeDir || os.homedir();
   const platform = options.platform || process.platform;
   const nowSec = Math.floor((options.nowMs ?? Date.now()) / 1000);
-  const fetchFn = options.fetchFn || createResilientProxyFetch(env, globalThis.fetch, { platform, homeDir });
+  const fetchFn = options.fetchFn || createResilientProxyFetch(env, options.baseFetch || globalThis.fetch, { platform, homeDir });
 
   const { oauthMod, probeMod, cliQuotaMod } = loadTokenMonitorAgyHelpers(options);
   const readings = [];
