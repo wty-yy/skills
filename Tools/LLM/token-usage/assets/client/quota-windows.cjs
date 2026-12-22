@@ -63,7 +63,8 @@ const CODEX_MAX_LINE_BYTES = 65536;
 const CODEX_CACHE_VERSION = 3;
 const AGY_STATE_VERSION = 1;
 const MEMO_TTL_MS = 60_000;
-const OAUTH_TIMEOUT_MS = 8000;
+const OAUTH_TIMEOUT_MS = 14_000;
+const ROUTE_ATTEMPT_TIMEOUT_MS = 3500;
 const RPC_TIMEOUT_MS = 5000;
 const CLI_TIMEOUT_MS = 15_000;
 
@@ -442,7 +443,6 @@ function maxPtsForKind(kind) {
   return kind === '5h' ? MAX_PTS_5H : MAX_PTS_7D;
 }
 
-// Monotonic running-max upper envelope + plateau collapse + importance thinning
 function normalizePoints(rawPts, windowMin, maxPts) {
   if (!Array.isArray(rawPts) || rawPts.length === 0) return [];
   const maxDt = Math.max(1, Math.round(windowMin)) + 15;
@@ -470,7 +470,6 @@ function normalizePoints(rawPts, windowMin, maxPts) {
     mono[i] = [dt, u];
   }
 
-  // Collapse flat interior plateaus while preserving plateau start & end corners
   const simplified = [];
   for (let i = 0; i < mono.length; i += 1) {
     if (
@@ -486,7 +485,6 @@ function normalizePoints(rawPts, windowMin, maxPts) {
 
   if (simplified.length <= maxPts) return simplified;
 
-  // Preserve first, last, and first point reaching peak usage; iteratively drop lowest-error interior points
   const peakVal = simplified[simplified.length - 1][1];
   let firstPeakIdx = -1;
   if (peakVal > simplified[0][1]) {
@@ -524,7 +522,6 @@ function normalizePoints(rawPts, windowMin, maxPts) {
   return keep.map((k) => k.pt);
 }
 
-// Per-stateDir in-memory caches (eliminates redundant disk reads on warm ticks)
 const memStateByDir = new Map();
 function getMemState(stateDir) {
   const key = path.resolve(stateDir);
@@ -547,12 +544,16 @@ function getMemState(stateDir) {
   return state;
 }
 
+const proxyRouteCache = new Map();
+
 function resetMemoryCaches(stateDir) {
   if (stateDir) memStateByDir.delete(path.resolve(stateDir));
-  else memStateByDir.clear();
+  else {
+    memStateByDir.clear();
+    proxyRouteCache.clear();
+  }
 }
 
-// --- Codex Auth & Fast 512KB Buffer Incremental Scanner ---
 
 function resolveCodexHome(options = {}) {
   const env = options.env || process.env;
@@ -706,7 +707,6 @@ function processCodexLine(lineBuf, fileState, nowSec, cutoffSec, timeZone, dayRl
   if (!fileState.firstSec || evSec < fileState.firstSec) fileState.firstSec = evSec;
   if (!fileState.lastSec || evSec > fileState.lastSec) fileState.lastSec = evSec;
 
-  // Extract token delta deduplicating repeated total_token_usage snapshots
   let deltaTokens = 0;
   let deltaInput = 0;
   let deltaCached = 0;
@@ -959,11 +959,9 @@ function scanCodexFileIncremental(fp, stat, prevEntry, readBuf, nowSec, cutoffSe
         chunkPos = nl + 1;
       }
 
-      // Preserve trailing partial line across chunk boundary (discarding lines > 65536 bytes)
       if (lineStart < bytesRead) {
         const remLen = bytesRead - lineStart;
         if (carryOversized) {
-          // stay oversized until next newline
         } else if (carry !== null) {
           if (carry.length + remLen > CODEX_MAX_LINE_BYTES) {
             carry = null;
@@ -981,7 +979,6 @@ function scanCodexFileIncremental(fp, stat, prevEntry, readBuf, nowSec, cutoffSe
       filePos += bytesRead;
     }
 
-    // Handle EOF without trailing newline only if valid complete JSON (avoid consuming mid-write truncations)
     if (!carryOversized && carry && carry.length >= CODEX_MIN_LINE_BYTES && carry.length <= CODEX_MAX_LINE_BYTES) {
       let validTail = false;
       try {
@@ -994,7 +991,6 @@ function scanCodexFileIncremental(fp, stat, prevEntry, readBuf, nowSec, cutoffSe
       }
     }
 
-    // Compact per-file pts & prune expired windows
     for (const [k, w] of Object.entries(fileState.windows)) {
       if (w.resetSec < cutoffSec || w.resetSec > nowSec + FUTURE_MAX_SEC) {
         delete fileState.windows[k];
@@ -1320,8 +1316,6 @@ function ensureCodexCacheScanned(options = {}) {
     }
   }
 
-  // Persist knownAccounts ({ [codexKey]: { hint, plan, planSec } }) using reattributed files so
-  // account switches preserve hints/plans and cross-account resumes never poison creator_account_id
   if (filesChanged) {
     const reattrCtx = buildCodexReattributionContext(cache);
     const newestPlanByAcct = new Map();
@@ -1390,7 +1384,6 @@ function codexDailyCostForDay(tsDay) {
   if (cc && Number(cc.cost) > 0 && Number(cc.tokens) > 0) {
     return { cost: Number(cc.cost), tokens: Number(cc.tokens) };
   }
-  // Fallback: sum Codex/GPT/O-series models in perModel when perClient.codex isn't present
   let cost = 0;
   let tokens = 0;
   for (const [model, m] of Object.entries(tsDay.perModel || {})) {
@@ -1422,7 +1415,6 @@ function scanCodexQuotaWindows(options = {}) {
 
   const reattrCtx = getCodexReattributionContext(cache, mem);
 
-  // Group per-file windows by (accountKey, pool, kind) after cross-account resume reattribution
   const grouped = new Map();
   const acctMeta = new Map();
   const recordAccount = (key, hint, plan, planSec) => {
@@ -1477,7 +1469,6 @@ function scanCodexQuotaWindows(options = {}) {
     }
   }
 
-  // Cluster cross-file windows within jitter tolerance and apply monotonic upper envelope
   const mergedWindows = [];
   const dayTotalsByKind = { '5h': new Map(), '7d': new Map() };
 
@@ -1598,7 +1589,6 @@ function scanCodexQuotaWindows(options = {}) {
     };
   }
 
-  // Scale USD cost proportionally from latestHistoryDaily
   const tokscaleByDate = new Map(dailyRows.map((row) => [row.date, row]));
   for (const w of mergedWindows) {
     let winCost = 0;
@@ -1882,7 +1872,6 @@ function getKnownAgyPlans(stateDirOrOptions) {
   return plans;
 }
 
-// --- Antigravity Multi-Account Live Probes + 429 Anchors + Persistent State ---
 
 function resolveTokenMonitorRoot(explicitRoot) {
   if (explicitRoot) return explicitRoot;
@@ -2046,7 +2035,6 @@ function extractAgyWindowsFromSnapshot(snapshot, source, nowSec) {
     });
   }
 
-  // Legacy OAuth fallback pools (when grouped retrieveUserQuotaSummary isn't available)
   if (out.length === 0 && Array.isArray(snapshot.pools)) {
     for (const p of snapshot.pools) {
       if (!p || typeof p !== 'object') continue;
@@ -2298,7 +2286,6 @@ function mergeAgyObservationIntoState(state, obs, nowSec, cutoffSec) {
     return true;
   }
 
-  // Merge into existing window
   const shiftMin = Math.round((obs.startSec - target.startSec) / 60);
   const dtMin = Math.round(clamp(obs.dtMin + shiftMin, 0, target.windowMin + 15));
   const usedTenths = Math.round(clamp(obs.usedTenths, 0, 1000));
@@ -2323,8 +2310,6 @@ function mergeAgyObservationIntoState(state, obs, nowSec, cutoffSec) {
   }
 
   const lastPt = target.pts.length > 0 ? target.pts[target.pts.length - 1] : null;
-  // Idle heartbeat preservation: if official curve has not increased (same monotonic plateau),
-  // defer the flat corner locally without mutating pts until usage actually increases.
   if (lastPt && dtMin >= lastPt[0] && usedTenths <= lastPt[1]) {
     if (dtMin > lastPt[0] && (target.pendingFlatDtMin === null || dtMin > target.pendingFlatDtMin)) {
       target.pendingFlatDtMin = dtMin;
@@ -2419,6 +2404,16 @@ function shouldBypassProxy(hostname, port, noProxyRaw) {
   return false;
 }
 
+function parseHttpProxyUrl(raw) {
+  const trimmed = String(raw || '').trim().replace(/;+$/, '');
+  if (!trimmed || /[\r\n\s$`]/.test(trimmed)) return null;
+  try {
+    const normalized = /^[a-z][a-z0-9+.-]*:\/\//i.test(trimmed) ? trimmed : `http://${trimmed}`;
+    const p = new URL(normalized);
+    return p.protocol === 'http:' && p.hostname ? p : null;
+  } catch { return null; }
+}
+
 function resolveProxyUrl(targetUrl, env = process.env) {
   let target;
   try { target = new URL(targetUrl); } catch { return null; }
@@ -2428,13 +2423,136 @@ function resolveProxyUrl(targetUrl, env = process.env) {
   const raw = target.protocol === 'https:'
     ? (env?.HTTPS_PROXY || env?.https_proxy || env?.HTTP_PROXY || env?.http_proxy || '')
     : (env?.HTTP_PROXY || env?.http_proxy || '');
-  const trimmed = String(raw).trim();
-  if (!trimmed) return null;
+  return parseHttpProxyUrl(raw);
+}
+
+function parseWinProxyServer(raw) {
+  const s = String(raw || '').trim();
+  if (!s) return [];
+  if (!s.includes('=')) {
+    const p = parseHttpProxyUrl(s);
+    return p ? [p] : [];
+  }
+  let httpsUrl = null, httpUrl = null;
+  for (const seg of s.split(';')) {
+    const idx = seg.indexOf('=');
+    if (idx <= 0) continue;
+    const k = seg.slice(0, idx).trim().toLowerCase();
+    const v = seg.slice(idx + 1).trim();
+    if (k === 'https') httpsUrl = parseHttpProxyUrl(v) || httpsUrl;
+    else if (k === 'http') httpUrl = parseHttpProxyUrl(v) || httpUrl;
+  }
+  return [httpsUrl, httpUrl].filter(Boolean);
+}
+
+function parseMacScutilProxy(text) {
+  const kv = Object.create(null);
+  for (const line of String(text || '').split(/\r?\n/)) {
+    const m = line.match(/^\s*([A-Za-z0-9_]+)\s*:\s*(.+?)\s*$/);
+    if (m) kv[m[1]] = m[2];
+  }
+  const out = [];
+  for (const [en, hk, pk] of [['HTTPSEnable', 'HTTPSProxy', 'HTTPSPort'], ['HTTPEnable', 'HTTPProxy', 'HTTPPort']]) {
+    if (kv[en] !== '1' || !kv[hk]) continue;
+    const host = kv[hk].includes(':') && !kv[hk].startsWith('[') ? `[${kv[hk]}]` : kv[hk];
+    const port = /^\d+$/.test(kv[pk] || '') ? `:${kv[pk]}` : '';
+    const p = parseHttpProxyUrl(`http://${host}${port}`);
+    if (p) out.push(p);
+  }
+  return out;
+}
+
+function extractShellProxyUrls(text) {
+  let httpsUrl = null, httpUrl = null;
+  const re = /(?:^|[\s;&"'({])(HTTPS_PROXY|https_proxy|HTTP_PROXY|http_proxy)\s*=\s*(?:"([^"]+)"|'([^']+)'|([^#\s;"')}]+))/g;
+  for (const rawLine of String(text || '').split(/\r?\n/)) {
+    const line = rawLine.trim();
+    if (!line || line.startsWith('#')) continue;
+    const stripped = line.replace(/\s+#.*$/, '');
+    re.lastIndex = 0;
+    let m;
+    while ((m = re.exec(stripped)) !== null) {
+      const p = parseHttpProxyUrl(m[2] ?? m[3] ?? m[4]);
+      if (!p) continue;
+      if (m[1].toLowerCase() === 'https_proxy') httpsUrl = p;
+      else httpUrl = p;
+    }
+  }
+  return [httpsUrl, httpUrl].filter(Boolean);
+}
+
+function discoverAutoProxyUrls(options = {}) {
+  const env = options.env || process.env;
+  if (String(env?.TOKEN_MONITOR_AUTO_PROXY ?? '1') === '0') return [];
+  const platform = options.platform || process.platform;
+  const homeDir = options.homeDir || os.homedir();
+  const execFileSyncFn = options.execFileSyncFn || childProcess.execFileSync;
+  const readFileSyncFn = options.readFileSyncFn || fs.readFileSync;
+  const readdirSyncFn = options.readdirSyncFn || fs.readdirSync;
+  const statSyncFn = options.statSyncFn || fs.statSync;
+  const out = [];
+  const seen = new Set();
+  const add = (p) => {
+    if (!p || seen.has(p.href) || out.length >= 4) return;
+    seen.add(p.href);
+    out.push(p);
+  };
+
+  if (platform === 'win32') {
+    try {
+      const raw = execFileSyncFn('reg', ['query', 'HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Internet Settings'], { encoding: 'utf8', timeout: 2000, windowsHide: true });
+      const en = raw.match(/ProxyEnable\s+REG_DWORD\s+0x([0-9a-f]+)/i);
+      const srv = raw.match(/ProxyServer\s+REG_SZ\s+([^\r\n]+)/i);
+      if (en && parseInt(en[1], 16) !== 0 && srv) {
+        for (const p of parseWinProxyServer(srv[1])) add(p);
+      }
+    } catch {}
+    return out;
+  }
+
+  if (platform === 'darwin') {
+    try {
+      const raw = execFileSyncFn('scutil', ['--proxy'], { encoding: 'utf8', timeout: 2000 });
+      for (const p of parseMacScutilProxy(raw)) add(p);
+    } catch {}
+    return out;
+  }
+
+  const readSmall = (fp) => {
+    try {
+      const st = statSyncFn(fp);
+      if (!st || !st.isFile() || st.size <= 0 || st.size > 262144) return '';
+      return String(readFileSyncFn(fp, 'utf8'));
+    } catch { return ''; }
+  };
   try {
-    const normalized = /^[a-z][a-z0-9+.-]*:\/\//i.test(trimmed) ? trimmed : `http://${trimmed}`;
-    const p = new URL(normalized);
-    return p.protocol === 'http:' ? p : null;
-  } catch { return null; }
+    const envDir = path.join(homeDir, '.config', 'environment.d');
+    const files = readdirSyncFn(envDir).filter((f) => f.endsWith('.conf')).sort().reverse();
+    for (const f of files) {
+      for (const p of extractShellProxyUrls(readSmall(path.join(envDir, f)))) add(p);
+    }
+  } catch {}
+  const shellRc = /zsh/i.test(String(env?.SHELL || ''))
+    ? ['.zshrc', '.bashrc', '.zprofile', '.bash_profile', '.profile', '.pam_environment']
+    : ['.bashrc', '.zshrc', '.bash_profile', '.zprofile', '.profile', '.pam_environment'];
+  for (const name of shellRc) {
+    for (const p of extractShellProxyUrls(readSmall(path.join(homeDir, name)))) add(p);
+  }
+  if (out.length === 0 && env?.DBUS_SESSION_BUS_ADDRESS) {
+    try {
+      const mode = String(execFileSyncFn('gsettings', ['get', 'org.gnome.system.proxy', 'mode'], { encoding: 'utf8', timeout: 1500 })).trim().replace(/^'|'$/g, '');
+      if (mode === 'manual') {
+        for (const sec of ['https', 'http']) {
+          try {
+            const h = String(execFileSyncFn('gsettings', ['get', `org.gnome.system.proxy.${sec}`, 'host'], { encoding: 'utf8', timeout: 1000 })).trim().replace(/^'|'$/g, '');
+            const pt = String(execFileSyncFn('gsettings', ['get', `org.gnome.system.proxy.${sec}`, 'port'], { encoding: 'utf8', timeout: 1000 })).trim();
+            if (h && /^\d+$/.test(pt) && Number(pt) > 0) add(parseHttpProxyUrl(`http://${h.includes(':') && !h.startsWith('[') ? `[${h}]` : h}:${pt}`));
+          } catch {}
+        }
+      }
+    } catch {}
+  }
+  return out;
 }
 
 function normalizeFetchHeaders(hdrs) {
@@ -2572,6 +2690,95 @@ function createProxyAwareFetch(env = process.env, baseFetch = globalThis.fetch) 
   };
 }
 
+function createResilientProxyFetch(env = process.env, baseFetch = globalThis.fetch, opts = {}) {
+  const platform = opts.platform || process.platform;
+  const homeDir = opts.homeDir || os.homedir();
+  const autoEnabled = String(env?.TOKEN_MONITOR_AUTO_PROXY ?? '1') !== '0';
+  const attemptMs = opts.attemptTimeoutMs ?? ROUTE_ATTEMPT_TIMEOUT_MS;
+  const cache = opts.routeCache instanceof Map ? opts.routeCache : proxyRouteCache;
+  const proxyFetchFn = opts.proxyFetchFn || fetchViaHttpProxy;
+  const discoverFn = opts.discoverFn || (() => discoverAutoProxyUrls({ platform, homeDir, env }));
+  const noProxy = env?.NO_PROXY || env?.no_proxy || '';
+  const envSig = [env?.HTTPS_PROXY, env?.https_proxy, env?.HTTP_PROXY, env?.http_proxy, noProxy].map((v) => String(v || '')).join('|');
+  const cacheKey = `${platform}|${homeDir}|${autoEnabled ? 1 : 0}|${envSig}`;
+
+  return async (url, init) => {
+    const targetUrl = typeof url === 'string' ? url : String(url?.url || url);
+    if (init?.signal?.aborted) throw (init.signal.reason || new Error('The operation was aborted'));
+    let target;
+    try { target = new URL(targetUrl); } catch { return baseFetch(url, init); }
+    const port = target.port || (target.protocol === 'https:' ? '443' : '80');
+    if (shouldBypassProxy(target.hostname, port, noProxy)) return baseFetch(url, init);
+
+    const runRoute = async (route, timeoutMs) => {
+      if (!timeoutMs) return route.proxyUrl ? proxyFetchFn(targetUrl, init, route.proxyUrl) : baseFetch(url, init);
+      const ac = new AbortController();
+      const onOuter = () => ac.abort(init.signal.reason || new Error('The operation was aborted'));
+      if (init?.signal) {
+        if (init.signal.aborted) onOuter();
+        else init.signal.addEventListener('abort', onOuter, { once: true });
+      }
+      const timer = setTimeout(() => ac.abort(Object.assign(new Error('The operation was aborted due to timeout'), { name: 'TimeoutError' })), timeoutMs);
+      try {
+        const nextInit = { ...init, signal: ac.signal };
+        return await (route.proxyUrl ? proxyFetchFn(targetUrl, nextInit, route.proxyUrl) : baseFetch(url, nextInit));
+      } finally {
+        clearTimeout(timer);
+        if (init?.signal) init.signal.removeEventListener('abort', onOuter);
+      }
+    };
+
+    const tried = new Set();
+    let lastErr = null;
+    const cached = cache.get(cacheKey);
+    if (cached) {
+      tried.add(cached.key);
+      try {
+        return await runRoute(cached, attemptMs);
+      } catch (err) {
+        if (init?.signal?.aborted) throw err;
+        lastErr = err;
+        if (cache.get(cacheKey)?.key === cached.key) cache.delete(cacheKey);
+      }
+    }
+
+    const tryCandidate = async (route, timeoutMs) => {
+      if (tried.has(route.key)) return null;
+      tried.add(route.key);
+      try {
+        const res = await runRoute(route, timeoutMs);
+        cache.set(cacheKey, route);
+        return res;
+      } catch (err) {
+        if (init?.signal?.aborted) throw err;
+        lastErr = err;
+        return null;
+      }
+    };
+
+    const envProxy = resolveProxyUrl(targetUrl, env);
+    if (envProxy) {
+      const r = await tryCandidate({ kind: 'env', key: `proxy:${envProxy.href}`, proxyUrl: envProxy }, attemptMs);
+      if (r) return r;
+    }
+
+    const rDirect = await tryCandidate({ kind: 'direct', key: 'direct', proxyUrl: null }, autoEnabled ? attemptMs : 0);
+    if (rDirect) return rDirect;
+
+    if (autoEnabled && !init?.signal?.aborted) {
+      const autoList = (discoverFn() || []).filter((p) => p && !tried.has(`proxy:${p.href}`));
+      for (let i = 0; i < autoList.length; i += 1) {
+        const p = autoList[i];
+        const isLast = i === autoList.length - 1;
+        const rAuto = await tryCandidate({ kind: 'auto', key: `proxy:${p.href}`, proxyUrl: p }, isLast ? 0 : attemptMs);
+        if (rAuto) return rAuto;
+      }
+    }
+
+    throw lastErr || new Error('All quota probe routes failed');
+  };
+}
+
 function createPosixUidSpawn(uid, spawnFn = childProcess.spawn) {
   const uidStr = String(uid);
   return (cmd, args, opts) => {
@@ -2587,7 +2794,7 @@ async function probeAgyLiveSnapshots(sources, options = {}) {
   const homeDir = options.homeDir || os.homedir();
   const platform = options.platform || process.platform;
   const nowSec = Math.floor((options.nowMs ?? Date.now()) / 1000);
-  const fetchFn = options.fetchFn || createProxyAwareFetch(env, globalThis.fetch);
+  const fetchFn = options.fetchFn || createResilientProxyFetch(env, globalThis.fetch, { platform, homeDir });
 
   const { oauthMod, probeMod, cliQuotaMod } = loadTokenMonitorAgyHelpers(options);
   const readings = [];
@@ -2595,7 +2802,6 @@ async function probeAgyLiveSnapshots(sources, options = {}) {
   const tasks = [];
   const taskMeta = [];
 
-  // Tier 1: Direct OAuth HTTPS in parallel across all discovered OAuth files (read-only, in-memory refresh only)
   if (oauthMod && typeof oauthMod.fetchRemoteSnapshot === 'function' && sources.cliOauthFiles.length > 0) {
     const byEmail = new Map();
     const anonymousEntries = [];
@@ -2674,7 +2880,6 @@ async function probeAgyLiveSnapshots(sources, options = {}) {
     }
   }
 
-  // Tier 2: Local RPC in parallel with Tier 1 (covers desktop agy1/agy2 with Keyring / Keychain / safeStorage)
   if (
     probeMod
     && typeof probeMod.probe === 'function'
@@ -2757,7 +2962,6 @@ async function probeAgyLiveSnapshots(sources, options = {}) {
     }
   }
 
-  // Tier 3: Optional opt-in CLI fallback (default OFF: TOKEN_MONITOR_QUOTA_CLI_FALLBACK=1)
   if (
     String(env.TOKEN_MONITOR_QUOTA_CLI_FALLBACK || '0') === '1'
     && cliQuotaMod
@@ -2792,7 +2996,6 @@ async function probeAgyLiveSnapshots(sources, options = {}) {
     }
   }
 
-  // Deduplicate live readings by (accountKey, pool, kind), preferring higher source priority (oauth > rpc > cli)
   const deduped = new Map();
   for (const r of readings) {
     const k = `${r.accountKey}|${r.pool}|${r.kind}`;
@@ -2842,7 +3045,6 @@ function attributeAgyWindowUsage(windows, options = {}) {
   const dailyRows = Array.isArray(options.historyDaily) ? options.historyDaily : [];
   const tokscaleByDate = new Map(dailyRows.map((row) => [row.date, row]));
 
-  // Precompute per-day weight & token totals matching agy-accounts.cjs cost scaling
   const dayStats = new Map();
   const genMeta = new Array(gens.length);
   for (let i = 0; i < gens.length; i += 1) {
@@ -2860,7 +3062,6 @@ function attributeAgyWindowUsage(windows, options = {}) {
     ds.modelTokens.set(g.model, (ds.modelTokens.get(g.model) || 0) + g.tokens);
   }
 
-  // Compute exact cost per weight unit for each (date, model)
   const unitCostByDateModel = new Map();
   for (const [date, ds] of dayStats.entries()) {
     const tsDay = tokscaleByDate.get(date);
@@ -2896,7 +3097,6 @@ function attributeAgyWindowUsage(windows, options = {}) {
     unitCostByDateModel.set(date, scaledMap);
   }
 
-  // Group windows by accountKey for fast single-pass attribution
   const windowsByAccount = new Map();
   for (const w of windows) {
     let list = windowsByAccount.get(w.accountKey);
@@ -2941,7 +3141,6 @@ async function collectAgyQuotaWindows(options = {}) {
   const { state, stateFile } = loadAgyWindowState(stateDir, mem);
   let stateDirty = false;
 
-  // 1. Incremental 429 anchor scan across cli-*.log
   const liveLogs = new Set();
   for (const dir of sources.cliLogDirs) {
     let entries;
@@ -2988,8 +3187,6 @@ async function collectAgyQuotaWindows(options = {}) {
     }
   }
 
-  // 2. Live multi-account official probes (Tier 1 OAuth + Tier 2 RPC + optional Tier 3 CLI)
-  // Memoized for 60s per stateDir so back-to-back flushes (e.g. 409 retry) never double-probe OAuth/RPC
   const skipLive = Boolean(options.skipLiveProbes) || String(env.TOKEN_MONITOR_QUOTA_LIVE_PROBES ?? '1') === '0';
   if (!skipLive) {
     const memoTtlMs = options.bypassMemo ? 0 : (options.memoTtlMs ?? MEMO_TTL_MS);
@@ -3027,7 +3224,6 @@ async function collectAgyQuotaWindows(options = {}) {
     }
   }
 
-  // One-time local auth fallback upgrade if any persisted account still holds a legacy or short-prefix hint
   if (
     !mem.legacyHintUpgradeDone
     && Object.values(state.accounts || {}).some((acct) => isUpgradeableHint(acct?.hint))
@@ -3057,7 +3253,6 @@ async function collectAgyQuotaWindows(options = {}) {
     }
   }
 
-  // 3. Prune expired windows (> 60d old)
   const beforeLen = state.windows.length;
   state.windows = state.windows.filter((w) => w && w.resetSec >= cutoffSec && w.resetSec <= nowSec + FUTURE_MAX_SEC && Array.isArray(w.pts) && w.pts.length > 0);
   if (state.windows.length !== beforeLen) stateDirty = true;
@@ -3069,7 +3264,6 @@ async function collectAgyQuotaWindows(options = {}) {
     } catch {}
   }
 
-  // 4. Build output windows and attribute exact (tokens, cost, messages) from agy-accounts cache
   const acctBuild = new Map();
   const windows = [];
   for (const w of state.windows) {
@@ -3147,7 +3341,6 @@ async function collectAgyQuotaWindows(options = {}) {
   return { accounts, windows };
 }
 
-// --- Validation, Content Hashing, Delta Filtering & Budget Trimming ---
 
 function sanitizeWindow(w, nowSec) {
   if (!w || typeof w !== 'object') return null;
@@ -3221,7 +3414,6 @@ function trimQuotaWindowsToBudget(payload, maxBytes, collectWindowHashes) {
   const allAccounts = payload.accounts || {};
   let windows = payload.windows.slice();
 
-  // Enforce hard server request window cap (128), keeping newest resetSec windows
   if (windows.length > MAX_WINDOWS_PER_REQ) {
     const dropped = windows.slice(0, windows.length - MAX_WINDOWS_PER_REQ);
     if (collectWindowHashes instanceof Map) {
@@ -3230,11 +3422,9 @@ function trimQuotaWindowsToBudget(payload, maxBytes, collectWindowHashes) {
     windows = windows.slice(windows.length - MAX_WINDOWS_PER_REQ);
   }
 
-  // Filter accounts to those referenced by remaining windows (and enforce 64-account cap)
   const buildReferencedAccounts = (winList) => {
     const out = {};
     const keptKeys = new Set();
-    // Walk newest-first so if >64 accounts ever exist, newest windows' accounts win
     for (let i = winList.length - 1; i >= 0; i -= 1) {
       const k = winList[i].accountKey;
       if (keptKeys.has(k)) continue;
@@ -3325,7 +3515,6 @@ async function collectQuotaWindowsPayload(options = {}) {
   }
   if (sanitized.length === 0) return null;
 
-  // Sort oldest -> newest by resetSec so newest windows survive any budget trimming
   sanitized.sort((a, b) => (
     a.resetSec - b.resetSec
     || a.provider.localeCompare(b.provider)
@@ -3392,6 +3581,8 @@ module.exports = {
   collectQuotaWindowsPayload,
   resetMemoryCaches,
   _resolveProxyUrl: resolveProxyUrl,
+  _discoverAutoProxyUrls: discoverAutoProxyUrls,
   _createProxyAwareFetch: createProxyAwareFetch,
+  _createResilientProxyFetch: createResilientProxyFetch,
   _createPosixUidSpawn: createPosixUidSpawn
 };
