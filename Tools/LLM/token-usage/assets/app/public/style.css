@@ -50,6 +50,14 @@
   --danger-border: rgba(239, 68, 68, 0.30);
   --danger-text: #f87171;
 
+  --stale-bg: rgba(148, 163, 184, 0.08);
+  --stale-border: rgba(245, 158, 11, 0.34);
+  --stale-dot: #eab308;
+  --stale-val: #b8c2d1;
+  --stale-tag-bg: rgba(245, 158, 11, 0.14);
+  --stale-tag-border: rgba(245, 158, 11, 0.34);
+  --stale-tag-text: #fbbf24;
+
   --tier-ultra-bg: rgba(168, 85, 247, 0.14);
   --tier-ultra-border: rgba(168, 85, 247, 0.30);
   --tier-ultra-text: #c4b5fd;
@@ -153,6 +161,14 @@
   --danger-soft: rgba(220, 38, 38, 0.08);
   --danger-border: rgba(220, 38, 38, 0.26);
   --danger-text: #b91c1c;
+
+  --stale-bg: rgba(100, 116, 139, 0.07);
+  --stale-border: rgba(217, 119, 6, 0.36);
+  --stale-dot: #d97706;
+  --stale-val: #475569;
+  --stale-tag-bg: rgba(217, 119, 6, 0.11);
+  --stale-tag-border: rgba(217, 119, 6, 0.32);
+  --stale-tag-text: #92400e;
 
   --tier-ultra-bg: rgba(124, 58, 237, 0.08);
   --tier-ultra-border: rgba(124, 58, 237, 0.24);
@@ -1057,6 +1073,19 @@ h1 {
   font-variant-numeric: tabular-nums;
 }
 
+.quota-more-item-stats {
+  display: inline-flex;
+  flex-direction: column;
+  align-items: flex-end;
+  gap: 3px;
+}
+
+.quota-more-item-primary {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+}
+
 .quota-more-item-val {
   font-weight: 600;
 }
@@ -1065,6 +1094,19 @@ h1 {
   color: var(--text-secondary);
   min-width: 50px;
   text-align: right;
+}
+
+.quota-more-item.is-stale .quota-more-item-dot {
+  background: transparent;
+  box-shadow: inset 0 0 0 1.5px var(--stale-dot);
+}
+
+.quota-more-item.is-stale .quota-more-item-val {
+  color: var(--stale-val);
+}
+
+.quota-more-item.is-stale .quota-more-item-reset {
+  color: var(--text-muted);
 }
 
 .quota-more-item-check {
@@ -2250,6 +2292,11 @@ h1 {
   font-weight: 600;
 }
 
+.quota-band-rem.is-stale {
+  fill: var(--stale-tag-text);
+  font-weight: 600;
+}
+
 .quota-band-hit {
   fill: transparent;
   pointer-events: all;
@@ -2455,6 +2502,53 @@ h1 {
   min-width: 0;
 }
 
+.quota-live-pill.is-stale {
+  background: var(--stale-bg);
+  border-style: dashed;
+  border-color: var(--stale-border);
+  color: var(--text-muted);
+}
+
+.quota-live-pill.is-clickable.is-stale:hover {
+  border-color: var(--warning);
+}
+
+.quota-live-pill.is-clickable.is-active.is-stale {
+  border-color: var(--accent);
+  box-shadow: inset 0 0 0 1px var(--accent-border);
+}
+
+.quota-live-pill.is-stale .quota-live-pill-dot {
+  background: transparent;
+  box-shadow: inset 0 0 0 1.5px var(--stale-dot);
+}
+
+.quota-live-pill.is-stale .quota-live-pill-val {
+  color: var(--stale-val);
+}
+
+.quota-live-pill.is-stale .quota-live-pill-reset {
+  color: var(--text-muted);
+}
+
+.quota-stale-tag {
+  display: inline-flex;
+  align-items: center;
+  height: 15px;
+  padding: 0 5px;
+  border-radius: 999px;
+  border: 1px solid var(--stale-tag-border);
+  background: var(--stale-tag-bg);
+  color: var(--stale-tag-text);
+  font-size: 10px;
+  font-weight: 600;
+  line-height: 1;
+  letter-spacing: 0.01em;
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+  flex-shrink: 0;
+}
+
 .quota-tone-ok {
   color: var(--success-text);
 }
@@ -2598,6 +2692,21 @@ h1 {
 
 .quota-cycle-detail-badge {
   font-weight: 600;
+}
+
+.quota-cycle-detail-badge.is-stale {
+  display: inline-flex;
+  align-items: center;
+  height: 18px;
+  padding: 0 6px;
+  border-radius: 999px;
+  border: 1px dashed var(--stale-border);
+  background: var(--stale-tag-bg);
+  color: var(--stale-tag-text);
+  font-size: 10.5px;
+  font-weight: 600;
+  line-height: 1;
+  white-space: nowrap;
 }
 
 .quota-cycle-detail-unattr {
@@ -3424,6 +3533,21 @@ tbody tr:hover {
 
 .share-scope-pill .share-quota-rem.quota-tone-danger {
   color: var(--danger-text);
+}
+
+.share-scope-pill .share-quota-rem.is-stale {
+  color: var(--stale-tag-text);
+  padding: 2px 5px;
+  border-radius: 4px;
+  border: 1px dashed var(--stale-border);
+  background: var(--stale-tag-bg);
+  font-weight: 500;
+}
+
+.share-scope-pill .share-quota-rem.is-stale::before {
+  background: transparent;
+  box-shadow: inset 0 0 0 1.3px currentColor;
+  opacity: 0.9;
 }
 
 .share-scope-pill.active .share-plan-tag.tier-pro {
@@ -5125,10 +5249,13 @@ html.theme-transitioning .share-plan-tag,
 html.theme-transitioning .cache-rate,
 html.theme-transitioning .tool-tags span,
 html.theme-transitioning .quota-live-pill,
+html.theme-transitioning .quota-stale-tag,
 html.theme-transitioning .quota-more-trigger,
 html.theme-transitioning .quota-cycle-chip,
 html.theme-transitioning .quota-cycle-detail,
+html.theme-transitioning .quota-cycle-detail-badge,
 html.theme-transitioning .quota-cycle-detail-unattr,
+html.theme-transitioning .share-quota-rem,
 html.theme-transitioning .share-unattributed-note,
 html.theme-transitioning .share-unattr-link,
 html.theme-transitioning .user-jump-link,

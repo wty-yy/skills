@@ -4,6 +4,12 @@ const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
 const crypto = require('node:crypto');
+const childProcess = require('node:child_process');
+const http = require('node:http');
+const https = require('node:https');
+const net = require('node:net');
+const tls = require('node:tls');
+const zlib = require('node:zlib');
 
 let agyAccountsMod;
 let agyAccountsAttempted = false;
@@ -2391,17 +2397,203 @@ function resolveIdeFallbackEmail(sources) {
   return '';
 }
 
+function shouldBypassProxy(hostname, port, noProxyRaw) {
+  const host = String(hostname || '').trim().toLowerCase().replace(/^\[|\]$/g, '');
+  if (!host || host === 'localhost' || host === '127.0.0.1' || host === '::1') return true;
+  if (!noProxyRaw) return false;
+  for (const part of String(noProxyRaw).split(',')) {
+    const raw = part.trim().toLowerCase();
+    if (!raw) continue;
+    if (raw === '*') return true;
+    const colon = raw.lastIndexOf(':');
+    let pat = raw;
+    let patPort = '';
+    if (colon > 0 && !raw.includes(']') && raw.indexOf(':') === colon) {
+      pat = raw.slice(0, colon);
+      patPort = raw.slice(colon + 1);
+    }
+    if (patPort && String(port || '') !== patPort) continue;
+    const clean = pat.replace(/^\.+/, '').replace(/^\[|\]$/g, '');
+    if (clean && (host === clean || host.endsWith('.' + clean))) return true;
+  }
+  return false;
+}
+
+function resolveProxyUrl(targetUrl, env = process.env) {
+  let target;
+  try { target = new URL(targetUrl); } catch { return null; }
+  if (target.protocol !== 'http:' && target.protocol !== 'https:') return null;
+  const port = target.port || (target.protocol === 'https:' ? '443' : '80');
+  if (shouldBypassProxy(target.hostname, port, env?.NO_PROXY || env?.no_proxy || '')) return null;
+  const raw = target.protocol === 'https:'
+    ? (env?.HTTPS_PROXY || env?.https_proxy || env?.HTTP_PROXY || env?.http_proxy || '')
+    : (env?.HTTP_PROXY || env?.http_proxy || '');
+  const trimmed = String(raw).trim();
+  if (!trimmed) return null;
+  try {
+    const normalized = /^[a-z][a-z0-9+.-]*:\/\//i.test(trimmed) ? trimmed : `http://${trimmed}`;
+    const p = new URL(normalized);
+    return p.protocol === 'http:' ? p : null;
+  } catch { return null; }
+}
+
+function normalizeFetchHeaders(hdrs) {
+  const out = Object.create(null);
+  if (!hdrs) return out;
+  if (typeof hdrs.forEach === 'function') {
+    hdrs.forEach((v, k) => { out[String(k).toLowerCase()] = String(v); });
+  } else if (Array.isArray(hdrs)) {
+    for (const pair of hdrs) if (Array.isArray(pair) && pair.length >= 2) out[String(pair[0]).toLowerCase()] = String(pair[1]);
+  } else if (typeof hdrs === 'object') {
+    for (const [k, v] of Object.entries(hdrs)) if (v !== undefined) out[k.toLowerCase()] = String(v);
+  }
+  return out;
+}
+
+function fetchViaHttpProxy(targetUrl, init = {}, proxyUrl) {
+  const target = new URL(targetUrl);
+  const method = String(init?.method || 'GET').toUpperCase();
+  const signal = init?.signal;
+  if (signal?.aborted) return Promise.reject(signal.reason || new Error('The operation was aborted'));
+  const headers = normalizeFetchHeaders(init?.headers);
+  if (!headers['accept-encoding']) headers['accept-encoding'] = 'identity';
+  let bodyBuf = null;
+  if (init?.body !== undefined && init?.body !== null) {
+    if (Buffer.isBuffer(init.body)) bodyBuf = init.body;
+    else if (init.body instanceof Uint8Array) bodyBuf = Buffer.from(init.body);
+    else bodyBuf = Buffer.from(String(init.body), 'utf8');
+    if (!headers['content-length']) headers['content-length'] = String(bodyBuf.length);
+  }
+  const decodeCred = (s) => { try { return decodeURIComponent(s); } catch { return s; } };
+  const proxyAuth = (proxyUrl.username || proxyUrl.password)
+    ? 'Basic ' + Buffer.from(`${decodeCred(proxyUrl.username)}:${decodeCred(proxyUrl.password)}`).toString('base64')
+    : '';
+  const proxyHost = proxyUrl.hostname.replace(/^\[|\]$/g, '');
+  const proxyPort = Number(proxyUrl.port) || 80;
+
+  return new Promise((resolve, reject) => {
+    let settled = false;
+    let outerReq = null;
+    let innerReq = null;
+    let tlsSock = null;
+    let tunnelSock = null;
+    const cleanup = () => { if (signal) signal.removeEventListener('abort', onAbort); };
+    const fail = (err) => {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      try { innerReq?.destroy(); } catch {}
+      try { outerReq?.destroy(); } catch {}
+      try { tlsSock?.destroy(); } catch {}
+      try { tunnelSock?.destroy(); } catch {}
+      reject(err);
+    };
+    const onAbort = () => fail(signal.reason || Object.assign(new Error('The operation was aborted due to timeout'), { name: 'TimeoutError' }));
+    if (signal) signal.addEventListener('abort', onAbort, { once: true });
+
+    const onResponse = (res) => {
+      const chunks = [];
+      res.on('data', (c) => chunks.push(c));
+      res.on('aborted', () => fail(new Error('Proxy response aborted')));
+      res.on('error', fail);
+      res.on('end', () => {
+        if (settled) return;
+        settled = true;
+        cleanup();
+        let buf = Buffer.concat(chunks);
+        const enc = String(res.headers['content-encoding'] || '').trim().toLowerCase();
+        const decompressed = enc === 'gzip' || enc === 'x-gzip' || enc === 'deflate' || enc === 'br';
+        try {
+          if (buf.length > 0 && (enc === 'gzip' || enc === 'x-gzip')) buf = zlib.gunzipSync(buf);
+          else if (buf.length > 0 && enc === 'deflate') buf = zlib.inflateSync(buf);
+          else if (buf.length > 0 && enc === 'br') buf = zlib.brotliDecompressSync(buf);
+          const resHeaders = new Headers();
+          for (const [k, v] of Object.entries(res.headers)) {
+            const kl = k.toLowerCase();
+            if (v === undefined || (decompressed && (kl === 'content-encoding' || kl === 'content-length'))) continue;
+            if (Array.isArray(v)) { for (const item of v) resHeaders.append(k, item); }
+            else resHeaders.set(k, String(v));
+          }
+          const status = res.statusCode || 502;
+          resolve(new Response(status === 204 || status === 205 || status === 304 ? null : buf, { status, statusText: res.statusMessage || '', headers: resHeaders }));
+        } catch (err) { reject(err); }
+      });
+    };
+
+    if (target.protocol === 'https:') {
+      const targetPort = Number(target.port) || 443;
+      const targetHost = target.hostname.replace(/^\[|\]$/g, '');
+      const authority = `${target.hostname}:${targetPort}`;
+      const connectHeaders = { host: authority };
+      if (proxyAuth) connectHeaders['proxy-authorization'] = proxyAuth;
+      outerReq = http.request({ host: proxyHost, port: proxyPort, method: 'CONNECT', path: authority, headers: connectHeaders, agent: false });
+      outerReq.on('error', fail);
+      outerReq.on('connect', (proxyRes, socket, head) => {
+        if (settled) { try { socket.destroy(); } catch {} return; }
+        tunnelSock = socket;
+        socket.on('error', fail);
+        if (proxyRes.statusCode !== 200) return fail(new Error(`Proxy CONNECT failed: HTTP ${proxyRes.statusCode}`));
+        if (head && head.length) socket.unshift(head);
+        const tlsOpts = { socket };
+        if (!net.isIP(targetHost)) tlsOpts.servername = targetHost;
+        innerReq = https.request({
+          host: targetHost,
+          port: targetPort,
+          path: target.pathname + target.search,
+          method,
+          headers: { host: target.host, ...headers },
+          createConnection: () => {
+            tlsSock = tls.connect(tlsOpts);
+            return tlsSock;
+          }
+        }, onResponse);
+        innerReq.on('error', fail);
+        if (bodyBuf) innerReq.end(bodyBuf);
+        else innerReq.end();
+      });
+      outerReq.end();
+    } else {
+      const reqHeaders = { host: target.host, ...headers };
+      if (proxyAuth) reqHeaders['proxy-authorization'] = proxyAuth;
+      outerReq = http.request({ host: proxyHost, port: proxyPort, method, path: target.toString(), headers: reqHeaders, agent: false }, onResponse);
+      outerReq.on('error', fail);
+      if (bodyBuf) outerReq.end(bodyBuf);
+      else outerReq.end();
+    }
+  });
+}
+
+function createProxyAwareFetch(env = process.env, baseFetch = globalThis.fetch) {
+  return (url, init) => {
+    const targetUrl = typeof url === 'string' ? url : String(url?.url || url);
+    const proxyUrl = resolveProxyUrl(targetUrl, env);
+    if (proxyUrl) return fetchViaHttpProxy(targetUrl, init, proxyUrl);
+    return baseFetch(url, init);
+  };
+}
+
+function createPosixUidSpawn(uid, spawnFn = childProcess.spawn) {
+  const uidStr = String(uid);
+  return (cmd, args, opts) => {
+    const nextArgs = (cmd === 'ps' && Array.isArray(args) && args[0] === '-ax')
+      ? ['-x', '-U', uidStr, ...args.slice(1)]
+      : args;
+    return spawnFn(cmd, nextArgs, opts);
+  };
+}
+
 async function probeAgyLiveSnapshots(sources, options = {}) {
   const env = options.env || process.env;
   const homeDir = options.homeDir || os.homedir();
   const platform = options.platform || process.platform;
   const nowSec = Math.floor((options.nowMs ?? Date.now()) / 1000);
-  const fetchFn = options.fetchFn || globalThis.fetch;
+  const fetchFn = options.fetchFn || createProxyAwareFetch(env, globalThis.fetch);
 
   const { oauthMod, probeMod, cliQuotaMod } = loadTokenMonitorAgyHelpers(options);
   const readings = [];
   const rawPlans = [];
   const tasks = [];
+  const taskMeta = [];
 
   // Tier 1: Direct OAuth HTTPS in parallel across all discovered OAuth files (read-only, in-memory refresh only)
   if (oauthMod && typeof oauthMod.fetchRemoteSnapshot === 'function' && sources.cliOauthFiles.length > 0) {
@@ -2424,6 +2616,7 @@ async function probeAgyLiveSnapshots(sources, options = {}) {
     if (client) {
       const oauthEntries = [...byEmail.values(), ...anonymousEntries];
       for (const entry of oauthEntries) {
+        taskMeta.push({ tier: 'oauth', accountKey: agyAccountKey(entry.email) || 'unknown' });
         tasks.push((async () => {
           const timeoutMs = options.oauthTimeoutMs ?? OAUTH_TIMEOUT_MS;
           const signal = typeof AbortSignal.timeout === 'function' ? AbortSignal.timeout(timeoutMs) : undefined;
@@ -2487,6 +2680,7 @@ async function probeAgyLiveSnapshots(sources, options = {}) {
     && typeof probeMod.probe === 'function'
     && (options.probeMod || hasLocalAgyArtifacts(sources, homeDir))
   ) {
+    taskMeta.push({ tier: 'rpc', accountKey: 'local' });
     tasks.push((async () => {
       let capturedRpcTierId = '';
       let capturedRpcPlanInfo = null;
@@ -2496,6 +2690,11 @@ async function probeAgyLiveSnapshots(sources, options = {}) {
         env,
         platform
       };
+      if (typeof options.probeSpawn === 'function') {
+        probeOpts.spawn = options.probeSpawn;
+      } else if (platform !== 'win32' && typeof process.getuid === 'function') {
+        probeOpts.spawn = createPosixUidSpawn(process.getuid());
+      }
       if (typeof probeMod.callLs === 'function') {
         const origCallLs = probeMod.callLs;
         probeOpts.callLs = async (callArgs) => {
@@ -2539,10 +2738,22 @@ async function probeAgyLiveSnapshots(sources, options = {}) {
   }
 
   const settled = await Promise.allSettled(tasks);
-  for (const res of settled) {
+  const warnFn = typeof options.warn === 'function' ? options.warn : (options.quiet ? null : console.warn);
+  const hasProxyEnv = Boolean(env?.HTTPS_PROXY || env?.https_proxy || env?.HTTP_PROXY || env?.http_proxy);
+  for (let i = 0; i < settled.length; i += 1) {
+    const res = settled[i];
     if (res.status === 'fulfilled' && res.value) {
       if (Array.isArray(res.value.items)) readings.push(...res.value.items);
       if (res.value.accountPlan) rawPlans.push(res.value.accountPlan);
+    } else if (res.status === 'rejected' && warnFn) {
+      const err = res.reason;
+      const meta = taskMeta[i] || { tier: 'probe', accountKey: 'unknown' };
+      if (err?.status === 'notConfigured') continue;
+      const msg = String(err?.cause?.code || err?.message || err || 'unknown error').slice(0, 160);
+      const hint = meta.tier === 'oauth' && !hasProxyEnv && /timeout|abort|ECONN|ENOTFOUND|ETIMEDOUT|fetch failed/i.test(msg)
+        ? ' (hint: set HTTPS_PROXY in .env if behind a proxy)'
+        : '';
+      try { warnFn(`[quota-windows] agy ${meta.tier} probe failed (${meta.accountKey}): ${msg}${hint}`); } catch {}
     }
   }
 
@@ -2551,9 +2762,15 @@ async function probeAgyLiveSnapshots(sources, options = {}) {
     String(env.TOKEN_MONITOR_QUOTA_CLI_FALLBACK || '0') === '1'
     && cliQuotaMod
     && typeof cliQuotaMod.readAntigravityCliQuota === 'function'
-    && sources.ideStates.length > 0
+    && (sources.ideStates.length > 0 || sources.cliOauthFiles.length > 0)
   ) {
-    const desktopEmail = resolveIdeFallbackEmail(sources);
+    let desktopEmail = resolveIdeFallbackEmail(sources);
+    if (!desktopEmail && sources.cliOauthFiles.length > 0) {
+      for (const fp of sources.cliOauthFiles) {
+        const entry = readOauthTokenEntry(fp);
+        if (entry?.email) { desktopEmail = entry.email; break; }
+      }
+    }
     const desktopKey = agyAccountKey(desktopEmail);
     const alreadyCovered = desktopKey && (
       readings.some((r) => r.accountKey === desktopKey)
@@ -3173,5 +3390,8 @@ module.exports = {
   hashWindowEntry,
   trimQuotaWindowsToBudget,
   collectQuotaWindowsPayload,
-  resetMemoryCaches
+  resetMemoryCaches,
+  _resolveProxyUrl: resolveProxyUrl,
+  _createProxyAwareFetch: createProxyAwareFetch,
+  _createPosixUidSpawn: createPosixUidSpawn
 };

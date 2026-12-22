@@ -48,9 +48,10 @@ npm run preview
 
 客户端内置 `quota-windows.cjs`，与上传周期同步执行（**零额外常驻定时器**，无窗口变化时自动省略字段并完整保留 ~78 B 空闲心跳；如需关闭可在 `.env` 设置 `TOKEN_MONITOR_QUOTA_WINDOWS_ENABLED=0`）：
 - **Codex 本地增量 JSONL 扫描与 `auth.json` 套餐同步（零网络请求）**：升级至 `CODEX_CACHE_VERSION=3`（首次自动一次性回填历史按账号每日用量与 `rate_limits`，后续按 `mtime/size` 增量扫描，热扫描 `< 5 ms`），支持跨账号续写线程重归因；同时读取 `~/.codex/auth.json` 同步最新订阅等级（`plan`）及修改时间戳（`planUpdatedAt`），即使本机无新增 Codex 会话也能将退订/升降级后的最新套餐刷新至服务端而不污染 `lastSeen`；账号仅以确定性哈希 `codex_<12位sha256>` 上报，不外传原始会话、账号 UUID 或邮箱。
-- **Antigravity 多账号分级探测、零窗口套餐持久化与历史锚点**：
-  - **Tier 1 直连 OAuth**：读取主目录与多配置目录（支持无头服务器与 `switch-agy` 切号账号）的本地凭证，仅在内存中刷新访问令牌（绝不改写磁盘 OAuth 文件），查询各模型池官方剩余配额、重置时刻与订阅等级（`Pro`/`Free`/`Ultra`）；
-  - **Tier 2 本地 RPC（含 Antigravity 2.0 归因回退）**：无直连 OAuth 凭证时回退查询本机运行的 Antigravity RPC；若 RPC 响应省略邮箱，自动按最新修改时间回退读取 `app_storage.json` / `state.vscdb` 中的登录邮箱完成账号归属；
+- **Antigravity 多账号分级探测、代理穿透、零窗口套餐持久化与历史锚点**：
+  - **Tier 1 直连 OAuth（原生支持 `.env` HTTP/HTTPS 代理）**：读取主目录与多配置目录（支持无头服务器与 `switch-agy` 切号账号）的本地凭证，仅在内存中刷新访问令牌（绝不改写磁盘 OAuth 文件），查询各模型池官方剩余配额、重置时刻与订阅等级（`Pro`/`Free`/`Ultra`）。内置零依赖 HTTP/CONNECT 代理通道，直接识别 `.env` 中的 `HTTPS_PROXY` / `HTTP_PROXY` / `NO_PROXY`（默认放行 `127.0.0.1`/`localhost`/`::1`，无需改动已有 systemd 配置即可生效）；新安装时 `manage.py client` 还会把当前 shell 的 HTTP/HTTPS 代理快照写入首次生成的 `.env`，并在 systemd 单元中写入 `Environment="NODE_USE_ENV_PROXY=1"`。
+  - **Tier 2 本地 RPC（POSIX UID 隔离 + Antigravity 2.0 归因回退）**：无直连 OAuth 凭证时回退查询本机运行的 Antigravity RPC；在 Linux/macOS 多用户宿主机上自动将进程发现收窄为当前 UID（`ps -x -U <uid>`），避免误扫其他系统用户的 Antigravity 进程；若 RPC 响应省略邮箱，自动按最新修改时间回退读取 `app_storage.json` / `state.vscdb` 中的登录邮箱完成账号归属。
+  - **Tier 3 可选 CLI 回退**：默认关闭；在需要时可在 `.env` 中显式设置 `TOKEN_MONITOR_QUOTA_CLI_FALLBACK=1`，当 Tier 1/Tier 2 未覆盖该账号时（同时兼容桌面 IDE 与纯 CLI 宿主机），回退调用本地 `agy` CLI 读取配额。
   - **零窗口 `accountPlan` 持久化**：当 OAuth 或 RPC 返回账号订阅等级（`Pro`/`Free`/`Ultra`）但暂无可用 `resetTime` 窗口（零窗口）时，仍独立上报 `accountPlan`（含 `planUpdatedAt`），确保服务端与页面持久展示准确套餐徽标；
   - **`log429` 历史锚点与池级归因**：结合本地日志中的 429 限流时间戳重建历史耗尽锚点，并关联每次配额窗口内的分模型池 Token / 估算费用消耗。
 - **按窗口哈希增量上报**：本地记录服务端已确认的窗口与套餐摘要（`ackedWindowHashes`），仅在服务端声明 `capabilities.quotaWindows: 1` 且窗口或套餐元数据发生变化时随 `/api/ingest` 或 `/api/ingest/delta` 附带 `quotaWindows`，避免重复上传与打破空闲心跳。
@@ -77,7 +78,7 @@ systemctl --user start token-usage-agent
 
 如果需要退出登录后继续运行，检查 `loginctl show-user "$USER" -p Linger`，按本次任务需要启用该用户的 linger。服务使用 `Restart=always`，因为官方 agent 在 SIGTERM/SIGHUP 后正常退出，`on-failure` 不会重新启动它。
 
-生成的用户级 systemd 单元默认写入温和的后台资源限制：`Environment="RAYON_NUM_THREADS=2"`、`Nice=15`、`IOSchedulingClass=idle`、`IOWeight=10`、`CPUQuota=50%`、`MemoryHigh=512M`（确保无旧 `limits.conf` drop-in 覆盖为 `25%`），且刻意**不设置**硬上限 `MemoryMax=`——因为 Tokscale 扫描大量历史日志时峰值常驻内存会短暂超过 `512M`，硬限制会触发 OOM 杀死采集器，而 `MemoryHigh` 仅做温和限速与回收。升级后的上游已复用 `source-message-cache-v2`（含 Antigravity CLI/IDE）并单次 `--window` 读取全周期，保持 `TOKEN_MONITOR_INTERVAL_MS=3600000`、`TOKEN_MONITOR_WATCH=0` 与 `TOKEN_MONITOR_LIMITS_ENABLED=0` 即可大幅降低磁盘写入；超大日志集可按需设置可选环境变量 `TOKEN_MONITOR_ALL_TIME_TIMEOUT_MS`（默认 `300000`），WSL 扫描 `TOKEN_MONITOR_WSL_SCAN` 默认已关闭（`0`）。
+生成的用户级 systemd 单元默认写入温和的后台资源限制与代理兼容变量：`Environment="RAYON_NUM_THREADS=2"`、`Environment="NODE_USE_ENV_PROXY=1"`、`Nice=15`、`IOSchedulingClass=idle`、`IOWeight=10`、`CPUQuota=50%`、`MemoryHigh=512M`（确保无旧 `limits.conf` drop-in 覆盖为 `25%`），且刻意**不设置**硬上限 `MemoryMax=`——因为 Tokscale 扫描大量历史日志时峰值常驻内存会短暂超过 `512M`，硬限制会触发 OOM 杀死采集器，而 `MemoryHigh` 仅做温和限速与回收。升级后的上游已复用 `source-message-cache-v2`（含 Antigravity CLI/IDE）并单次 `--window` 读取全周期，保持 `TOKEN_MONITOR_INTERVAL_MS=3600000`、`TOKEN_MONITOR_WATCH=0` 与 `TOKEN_MONITOR_LIMITS_ENABLED=0` 即可大幅降低磁盘写入；超大日志集可按需设置可选环境变量 `TOKEN_MONITOR_ALL_TIME_TIMEOUT_MS`（默认 `300000`），WSL 扫描 `TOKEN_MONITOR_WSL_SCAN` 默认已关闭（`0`）。
 
 macOS/Windows 使用相同 npm 客户端与 `.env`，持续运行交给 launchd 或 Task Scheduler；生成的 systemd 单元只用于 Linux。Windows/macOS 后台配置二选一，严禁混用或无间隔循环：
 - **单常驻进程**：运行单个不带 `--once` 的 `node run.cjs`（依赖内置 `intervalMs` 定时上传）；若配置守护重启，重启退避延迟必须 `>= 60` 秒。
@@ -126,6 +127,7 @@ python3 "$SKILL/scripts/manage.py" client \
 | 设备互相覆盖 | 同一用户下的设备 ID 必须唯一 |
 | 总量翻倍 | 双采集器、WSL 重叠、复制日志或重复的账号级导出 |
 | 缺少某工具 | 检查默认数据目录、当前系统用户（及 `HOME`/`XDG_*` 未被重定向到隔离目录）、`TOKEN_MONITOR_CLIENTS` 与自定义扫描路径；Antigravity CLI 读取 `~/.gemini/antigravity-cli/conversations/*.db`，Antigravity IDE 读取桌面 RPC 与 `~/.gemini/antigravity`。若辅助配置目录（如 `~/.agy2-home/.gemini/antigravity-cli/conversations`）已软链到默认目录，无需再通过 `TOKSCALE_EXTRA_DIRS` 重复添加 |
+| AGY 配额缺失/停滞（日志见 `[quota-windows] agy oauth probe failed`） | 受限网络或代理环境下在客户端 `.env` 添加 `HTTPS_PROXY=http://127.0.0.1:<端口>`（与可选 `HTTP_PROXY` / `NO_PROXY=127.0.0.1,localhost,::1`）并重启采集服务；`quota-windows.cjs` 原生走 HTTP CONNECT 隧道无需改动旧 systemd 单元。仅 CLI 且无法直连 OAuth 时可按需设置 `TOKEN_MONITOR_QUOTA_CLI_FALLBACK=1` |
 | 缺少 `node:sqlite` | Node.js 版本或服务实际使用的可执行文件 |
 | npm 安装包来源不符 | `package.json` 的依赖应为固定的官方 GitHub 提交，不是 registry 同名包 |
 | 原生二进制版本不符 | 检查 `assets/versions.json`、生成包中的 overrides 和上游 vendor manifest |

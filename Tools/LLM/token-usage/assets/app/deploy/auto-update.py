@@ -35,7 +35,7 @@ CLIENT_FILE_RE = re.compile(r'^[a-z0-9][a-z0-9._-]*\.cjs$')
 CLIENT_VERSION_RE = re.compile(r'^[0-9a-f]{16,64}$')
 CLIENT_SHA256_RE = re.compile(r'^[0-9a-f]{64}$')
 CLIENT_RELEASE_MAX_FILES = 16
-CLIENT_RELEASE_MAX_BYTES = 512 * 1024
+CLIENT_RELEASE_MAX_BYTES = 1024 * 1024
 REQUIRED_CLIENT_FILES = ('run.cjs', 'agy-accounts.cjs')
 
 REPO_RE = re.compile(r'^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$')

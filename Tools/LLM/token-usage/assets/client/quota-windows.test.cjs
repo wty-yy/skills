@@ -1,12 +1,10 @@
 'use strict';
-
 const test = require('node:test');
 const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
 const { DatabaseSync } = require('node:sqlite');
-
 const qw = require('./quota-windows.cjs');
 const agy = require('./agy-accounts.cjs');
 
@@ -72,15 +70,12 @@ function makeIsolatedEnv(home, extra = {}) {
 }
 
 test('Codex window classification, pool normalization, deterministic hashing, and point thinning', () => {
-  // Classify strictly by window_minutes (including DST 10081 and 7d-only primary)
   assert.deepEqual(qw.classifyCodexWindowMin(300), { kind: '5h', windowMin: 300 });
   assert.deepEqual(qw.classifyCodexWindowMin(299), { kind: '5h', windowMin: 300 });
   assert.deepEqual(qw.classifyCodexWindowMin(10080), { kind: '7d', windowMin: 10080 });
   assert.deepEqual(qw.classifyCodexWindowMin(10081), { kind: '7d', windowMin: 10080 });
   assert.equal(qw.classifyCodexWindowMin(null), null);
   assert.equal(qw.classifyCodexWindowMin(60), null);
-
-  // Pool slug normalization
   assert.deepEqual(qw.normalizeCodexPool('codex', null), { pool: 'codex', poolLabel: 'Codex' });
   assert.deepEqual(qw.normalizeCodexPool('codex_bengalfox', 'GPT-5.3 Codex Spark'), {
     pool: 'codex_bengalfox',
@@ -89,14 +84,10 @@ test('Codex window classification, pool normalization, deterministic hashing, an
   assert.deepEqual(qw.normalizeAgyPool('Gemini 5-hour'), { pool: 'gemini', poolLabel: 'Gemini' });
   assert.deepEqual(qw.normalizeAgyPool('Claude/GPT weekly'), { pool: 'claude_gpt', poolLabel: 'Claude / GPT' });
   assert.deepEqual(qw.normalizeAgyPool('Gemini 4 Argon 5-hour'), { pool: 'gemini_argon', poolLabel: 'Gemini 4 Argon' });
-
-  // Deterministic account keys (never raw UUID/email)
   const k1 = qw.codexAccountKey('AAAAAAAA-BBBB-CCCC-DDDD-EEEEEEEEEEEE');
   const k2 = qw.codexAccountKey('aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee');
   assert.equal(k1, k2);
   assert.match(k1, /^codex_[0-9a-f]{12}$/);
-
-  // Masked email hint matches agy-accounts.cjs across every prefix length
   for (const [raw, expected] of [
     ['x@example.com', '***@example.com'],
     ['ab@example.com', 'a***@example.com'],
@@ -111,8 +102,6 @@ test('Codex window classification, pool normalization, deterministic hashing, an
     assert.equal(qw.maskEmailHint(raw), expected);
     assert.equal(qw.maskEmailHint(raw), agy.maskEmailHint(raw));
   }
-
-  // preferBetterHint matches agy-accounts.cjs and never downgrades 2-char prefix hints
   for (const [incoming, existing, expected] of [
     ['al***th@gmail.com', 'a***h@g***', 'al***th@gmail.com'],
     ['a***h@g***', 'al***th@gmail.com', 'al***th@gmail.com'],
@@ -128,11 +117,8 @@ test('Codex window classification, pool normalization, deterministic hashing, an
     assert.equal(qw.preferBetterHint(incoming, existing), expected);
     assert.equal(qw.preferBetterHint(incoming, existing), agy.preferBetterHint(incoming, existing));
   }
-
-  // Monotonic upper envelope + thinning <= 20 for 5h and <= 36 for 7d
   const dense5h = [];
   for (let m = 0; m <= 300; m += 5) {
-    // Inject a stale regression dip at m=100
     const u = m === 100 ? 120 : Math.min(1000, m * 4);
     dense5h.push([m, u]);
   }
@@ -144,7 +130,6 @@ test('Codex window classification, pool normalization, deterministic hashing, an
     assert.ok(thinned5h[i][0] > thinned5h[i - 1][0], 'dtMin must be strictly increasing');
     assert.ok(thinned5h[i][1] >= thinned5h[i - 1][1], 'usedTenths must be monotonic non-decreasing');
   }
-
   const dense7d = [];
   for (let m = 0; m <= 10080; m += 60) {
     dense7d.push([m, Math.min(1000, Math.round((m / 10080) * 1000))]);
@@ -163,14 +148,11 @@ test('Codex incremental scanner handles 5h+7d, 7d-only, DST 10081, jitter cluste
     qw.resetMemoryCaches(stateDir);
     fs.rmSync(home, { recursive: true, force: true });
   });
-
   const acctMainUuid = '12345678-1234-4123-8123-123456789abc';
   const acctOldUuid = '99999999-8888-4777-8666-555555555555';
   const mainEmail = 'codex.owner@example.com';
   const mainKey = qw.codexAccountKey(acctMainUuid);
   const oldKey = qw.codexAccountKey(acctOldUuid);
-
-  // auth.json provides fallback accountKey + masked hint ONLY for acctMainUuid
   fs.writeFileSync(path.join(codexHome, 'auth.json'), JSON.stringify({
     auth_mode: 'chatgpt',
     tokens: {
@@ -184,17 +166,13 @@ test('Codex incremental scanner handles 5h+7d, 7d-only, DST 10081, jitter cluste
       })
     }
   }));
-
   const nowSec = Math.floor(Date.UTC(2026, 11, 11, 12, 0, 0) / 1000);
   const nowMs = nowSec * 1000;
-  const reset7d = nowSec + 2 * 86400; // active 7d window
-  const reset5h = nowSec + 2 * 3600;  // active 5h window
+  const reset7d = nowSec + 2 * 86400;
+  const reset5h = nowSec + 2 * 3600;
   const ev1Sec = nowSec - 7200;
   const ev2Sec = nowSec - 3600;
   const ev3Sec = nowSec - 1800;
-
-  // File 1: active session with oversized 80KB blob line (must be skipped cleanly), duplicate total_token_usage,
-  // 5h + DST 10081 7d slots, and null 'premium' slot (ignored)
   const f1 = path.join(sessDir, 'rollout-1.jsonl');
   const hugeLine = JSON.stringify({ type: 'response_item', payload: { image: 'A'.repeat(80000) } });
   fs.writeFileSync(f1, [
@@ -219,7 +197,6 @@ test('Codex incremental scanner handles 5h+7d, 7d-only, DST 10081, jitter cluste
         }
       }
     }),
-    // Exact duplicate total_token_usage (tokens must NOT double-count!)
     JSON.stringify({
       type: 'event_msg',
       timestamp: new Date((ev1Sec + 5) * 1000).toISOString(),
@@ -239,12 +216,8 @@ test('Codex incremental scanner handles 5h+7d, 7d-only, DST 10081, jitter cluste
       }
     })
   ].join('\n') + '\n');
-
-  // File 2: resumed stale session emitting stale 12% AFTER File 1's 60%, with +55s resets_at jitter!
-  // Also tests 7d-only schema (primary: 10080, secondary: null)
   const f2 = path.join(sessDir, 'rollout-2-stale.jsonl');
   fs.writeFileSync(f2, [
-    // No session_meta -> must fall back to auth.json account_id!
     JSON.stringify({
       type: 'event_msg',
       timestamp: new Date(ev2Sec * 1000).toISOString(),
@@ -264,8 +237,6 @@ test('Codex incremental scanner handles 5h+7d, 7d-only, DST 10081, jitter cluste
       }
     })
   ].join('\n') + '\n');
-
-  // File 3: historical different account (must NOT inherit auth.json's hint!)
   const f3 = path.join(sessDir, 'rollout-3-old-acct.jsonl');
   fs.writeFileSync(f3, [
     JSON.stringify({ type: 'session_meta', timestamp: new Date(ev1Sec * 1000).toISOString(), payload: { creator_account_id: acctOldUuid } }),
@@ -288,7 +259,6 @@ test('Codex incremental scanner handles 5h+7d, 7d-only, DST 10081, jitter cluste
       }
     })
   ].join('\n') + '\n');
-
   const dayStr = qw.readCodexAuth ? '2026-12-11' : '2026-12-11';
   const historyDaily = [{
     date: dayStr,
@@ -296,7 +266,6 @@ test('Codex incremental scanner handles 5h+7d, 7d-only, DST 10081, jitter cluste
     cost: 11.3,
     perClient: { codex: { tokens: 56500, cost: 11.3 } }
   }];
-
   const res1 = qw.scanCodexQuotaWindows({
     homeDir: home,
     codexHome,
@@ -306,33 +275,24 @@ test('Codex incremental scanner handles 5h+7d, 7d-only, DST 10081, jitter cluste
     timeZone: 'Asia/Shanghai',
     historyDaily
   });
-
-  // Zero raw email/UUID/local-part anywhere!
   const serialized = JSON.stringify(res1);
   assert.equal(serialized.includes(acctMainUuid), false);
   assert.equal(serialized.includes(acctOldUuid), false);
   assert.equal(serialized.includes(mainEmail), false);
   assert.equal(serialized.includes('codex.owner'), false);
-
   assert.equal(res1.accounts[mainKey].hint, 'co***er@example.com');
   assert.equal(res1.accounts[oldKey].hint, '', 'historical account must NOT inherit current auth.json hint');
   assert.equal(res1.accounts[oldKey].plan, 'Pro Lite');
-
   const win5h = res1.windows.find((w) => w.accountKey === mainKey && w.kind === '5h');
   const win7d = res1.windows.find((w) => w.accountKey === mainKey && w.kind === '7d');
   const winOld = res1.windows.find((w) => w.accountKey === oldKey && w.kind === '7d');
   assert.ok(win5h && win7d && winOld);
-
-  // Jitter clustering merged File 1 (reset7d) and File 2 (reset7d + 55) into ONE 7d window,
-  // and monotonic running-max eliminated the stale 12% drop (stays at 600)!
   assert.equal(res1.windows.filter((w) => w.accountKey === mainKey && w.kind === '7d').length, 1);
   assert.equal(win7d.tokens, 51000, '41000 (deduped) + 10000');
   assert.equal(win7d.messages, 2);
   assert.ok(win7d.pts.every(([, u]) => u >= 600), `stale 12% drop must be clamped to >= 600, got ${JSON.stringify(win7d.pts)}`);
-  assert.equal(Math.round(win7d.cost * 100) / 100, 10.2); // 51000 / 56500 * 11.3 = 10.2
-  assert.equal(Math.round(winOld.cost * 100) / 100, 1.1);  // 5500 / 56500 * 11.3 = 1.1
-
-  // Verify incremental byteOffset resume: append a new turn + a mid-write partial line (no \n, invalid JSON)
+  assert.equal(Math.round(win7d.cost * 100) / 100, 10.2);
+  assert.equal(Math.round(winOld.cost * 100) / 100, 1.1);
   const partialTail = '{"type":"event_msg","timestamp":"2026-12-11T11:50:00Z","payload":{"trun';
   fs.appendFileSync(f1, JSON.stringify({
     type: 'event_msg',
@@ -354,7 +314,6 @@ test('Codex incremental scanner handles 5h+7d, 7d-only, DST 10081, jitter cluste
   }) + '\n' + partialTail);
   const futureMtime = (Date.now() + 5000) / 1000;
   fs.utimesSync(f1, futureMtime, futureMtime);
-
   const res2 = qw.scanCodexQuotaWindows({
     homeDir: home,
     codexHome,
@@ -369,8 +328,6 @@ test('Codex incremental scanner handles 5h+7d, 7d-only, DST 10081, jitter cluste
   assert.equal(win7dAfter.tokens, 67000, '51000 + 16000 incremental delta only');
   assert.equal(win7dAfter.pts.at(-1)[1], 740);
   assert.equal(win5hAfter.pts.at(-1)[1], 480);
-
-  // Verify byteOffset stopped BEFORE partialTail
   const diskCache = JSON.parse(fs.readFileSync(path.join(stateDir, 'quota-codex-cache.json'), 'utf8'));
   assert.equal(diskCache.files[f1].byteOffset, fs.statSync(f1).size - Buffer.byteLength(partialTail, 'utf8'));
 });
@@ -383,13 +340,10 @@ test('AGY Tier 1 OAuth + Tier 2 RPC dedup, multi-tick curve + idle plateau defer
     agy.resetMemoryCaches(stateDir);
     fs.rmSync(home, { recursive: true, force: true });
   });
-
   const email1 = 'desktop.one@gmail.com';
   const email2 = 'oauth.two@gmail.com';
   const key1 = qw.agyAccountKey(email1);
   const key2 = qw.agyAccountKey(email2);
-
-  // Create OAuth token file for email2 (and verify it is NEVER mutated on disk!)
   const oauthDir = path.join(home, '.agy2-home', '.gemini', 'antigravity-cli');
   const oauthLogDir = path.join(oauthDir, 'log');
   const convDir = path.join(home, '.gemini', 'antigravity-cli', 'conversations');
@@ -397,26 +351,21 @@ test('AGY Tier 1 OAuth + Tier 2 RPC dedup, multi-tick curve + idle plateau defer
   fs.mkdirSync(oauthLogDir, { recursive: true });
   fs.mkdirSync(mainLogDir, { recursive: true });
   fs.mkdirSync(convDir, { recursive: true });
-
   const oauthFile = path.join(oauthDir, 'antigravity-oauth-token');
   const originalOauthContent = JSON.stringify({
     token: { access_token: 'secret-access-tok', refresh_token: 'secret-refresh-tok', expiry: '2026-12-10T00:00:00Z' },
     id_token_email: email2
   });
   fs.writeFileSync(oauthFile, originalOauthContent);
-
-  // Seed historical 429 exhaustion log anchor (two retry lines -> deduplicated to 1 anchor)
   fs.writeFileSync(path.join(oauthLogDir, 'cli-20261205_180000.log'), [
     `I1205 18:00:01.000 1 auth.go:1] applyAuthResult: email=${email2}`,
     'E1205 18:09:40.022 1 err.go:1] transport error (ResourceExhausted, HTTP 429): Third-party quota reached. Please switch to Gemini models. Resets in 142h58m27s.',
     'E1205 18:09:40.099 1 err.go:1] transport error (ResourceExhausted, HTTP 429): Third-party quota reached. Please switch to Gemini models. Resets in 142h58m27s.',
     'E1205 18:10:00.000 1 err.go:1] transport error (ResourceExhausted, HTTP 429): Gemini model quota reached. Resets in 2h15m0s.'
   ].join('\n'));
-
-  // Seed AGY conversation DB + CLI log for exact per-window token & cost attribution
-  const nowSec = Math.floor(Date.UTC(2026, 11, 11, 10, 0, 0) / 1000); // 18:00 CST
-  const reset5hSec = nowSec + 3 * 3600; // start = nowSec - 2h
-  const genTsSec = nowSec - 1800; // inside [start, reset5hSec]
+  const nowSec = Math.floor(Date.UTC(2026, 11, 11, 10, 0, 0) / 1000);
+  const reset5hSec = nowSec + 3 * 3600;
+  const genTsSec = nowSec - 1800;
   const convId = 'bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb';
   fs.writeFileSync(path.join(mainLogDir, 'cli-20261211_170000.log'), [
     `I1211 17:00:00.000 1 a.go:1] applyAuthResult: email=${email2}`,
@@ -426,16 +375,12 @@ test('AGY Tier 1 OAuth + Tier 2 RPC dedup, multi-tick curve + idle plateau defer
     { stepIndex: 1, responseId: 'agy-gem-1', modelId: 'gemini-4-neon', input: 10000, output: 2000, cacheRead: 88000, cacheWrite: 0 },
     { stepIndex: 2, responseId: 'agy-cl-1', modelId: 'claude-sonnet-5-5-medium', input: 20000, output: 4000, cacheRead: 176000, cacheWrite: 0 }
   ]);
-
   const env = makeIsolatedEnv(home);
-  // Warm agy-accounts v2 cache first (just like run.cjs does)
   agy.scanAgyAccounts({ homeDir: home, stateDir, env, platform: 'linux', timeZone: 'Asia/Shanghai', nowMs: nowSec * 1000 });
-
-  let oauthUsedFrac = 0.80; // 20% used
+  let oauthUsedFrac = 0.80;
   const mockOauthMod = {
     _officialOAuthClient: () => ({ clientId: 'cid', clientSecret: 'csec' }),
     async fetchRemoteSnapshot(account, deps) {
-      // Simulate in-memory token renewal callback
       await deps.onCredentialRenewed?.(account, { ...account.credential, accessToken: 'new-in-mem-tok' }, account.credential);
       return {
         accountEmail: account.accountEmail,
@@ -458,7 +403,6 @@ test('AGY Tier 1 OAuth + Tier 2 RPC dedup, multi-tick curve + idle plateau defer
       };
     }
   };
-
   const historyDaily = [{
     date: '2026-12-11',
     tokens: 300000,
@@ -469,8 +413,6 @@ test('AGY Tier 1 OAuth + Tier 2 RPC dedup, multi-tick curve + idle plateau defer
       'claude-sonnet-5-5-medium': { tokens: 200000, cost: 4.5 }
     }
   }];
-
-  // Tick 1: collects Tier 1 OAuth (email2), Tier 2 RPC (email1), and 2 log429 anchors!
   const tick1Hashes = new Map();
   const p1 = await qw.collectQuotaWindowsPayload({
     homeDir: home,
@@ -484,39 +426,29 @@ test('AGY Tier 1 OAuth + Tier 2 RPC dedup, multi-tick curve + idle plateau defer
     probeMod: mockProbeMod,
     collectWindowHashes: tick1Hashes
   });
-
-  // OAuth token file on disk must NEVER be mutated!
   assert.equal(fs.readFileSync(oauthFile, 'utf8'), originalOauthContent);
-  // Zero raw emails or tokens in payload!
   const p1Json = JSON.stringify(p1);
   assert.equal(p1Json.includes(email1), false);
   assert.equal(p1Json.includes(email2), false);
   assert.equal(p1Json.includes('secret-access-tok'), false);
   assert.equal(p1Json.includes('secret-refresh-tok'), false);
-
-  // Verify pool separation in token/cost attribution!
   const gem2 = p1.windows.find((w) => w.accountKey === key2 && w.pool === 'gemini' && w.kind === '5h' && w.source === 'oauth');
   const cl2 = p1.windows.find((w) => w.accountKey === key2 && w.pool === 'claude_gpt' && w.kind === '5h' && w.source === 'oauth');
   const gem1 = p1.windows.find((w) => w.accountKey === key1 && w.pool === 'gemini' && w.kind === '5h' && w.source === 'rpc');
   const log429_7d = p1.windows.find((w) => w.accountKey === key2 && w.pool === 'claude_gpt' && w.kind === '7d' && w.source === 'log429');
   const log429_5h = p1.windows.find((w) => w.accountKey === key2 && w.pool === 'gemini' && w.kind === '5h' && w.source === 'log429');
   assert.ok(gem2 && cl2 && gem1 && log429_7d && log429_5h);
-
   assert.equal(gem2.tokens, 100000);
   assert.equal(gem2.cost, 1.5);
   assert.equal(gem2.messages, 1);
   assert.equal(gem2.pts[0][1], 200);
-
   assert.equal(cl2.tokens, 200000);
   assert.equal(cl2.cost, 4.5);
   assert.equal(cl2.messages, 1);
   assert.equal(cl2.pts[0][1], 500);
-
   assert.equal(gem1.pts[0][1], 350);
   assert.equal(log429_7d.pts[0][1], 1000);
   assert.equal(log429_5h.pts[0][1], 1000);
-
-  // Tick 2 (+30 min): SAME usage %, NO new local tokens -> idle plateau deferred, delta returns null!
   const p2 = await qw.collectQuotaWindowsPayload({
     homeDir: home,
     stateDir,
@@ -530,8 +462,6 @@ test('AGY Tier 1 OAuth + Tier 2 RPC dedup, multi-tick curve + idle plateau defer
     ackedWindowHashes: tick1Hashes
   });
   assert.equal(p2, null, 'unchanged usage % and tokens must return null to preserve idle heartbeat');
-
-  // Tick 3 (+60 min): usage jumps from 20% -> 55% (remaining 0.45) -> emits ONLY changed gem2 window WITH plateau corner!
   oauthUsedFrac = 0.45;
   const tick3Hashes = new Map();
   const p3 = await qw.collectQuotaWindowsPayload({
@@ -551,10 +481,7 @@ test('AGY Tier 1 OAuth + Tier 2 RPC dedup, multi-tick curve + idle plateau defer
   assert.equal(p3.windows.length, 1, 'only the changed Gemini 5h window should be emitted on delta');
   assert.equal(p3.windows[0].accountKey, key2);
   assert.equal(p3.windows[0].pool, 'gemini');
-  // pts should contain [120, 200], plateau corner [150, 200], and jump [180, 550]!
   assert.deepEqual(p3.windows[0].pts, [[120, 200], [150, 200], [180, 550]]);
-
-  // Verify persistence across memory cache reset
   qw.resetMemoryCaches(stateDir);
   const reloaded = await qw.collectQuotaWindowsPayload({
     homeDir: home,
@@ -577,8 +504,6 @@ test('TOKEN_MONITOR_QUOTA_WINDOWS_ENABLED=0 disables collector and maxBytes/128-
     qw.resetMemoryCaches(stateDir);
     fs.rmSync(home, { recursive: true, force: true });
   });
-
-  // Opt-out returns null immediately
   const disabled = await qw.collectQuotaWindowsPayload({
     homeDir: home,
     stateDir,
@@ -586,8 +511,6 @@ test('TOKEN_MONITOR_QUOTA_WINDOWS_ENABLED=0 disables collector and maxBytes/128-
     skipLiveProbes: true
   });
   assert.equal(disabled, null);
-
-  // Build 140 synthetic windows -> >128 cap keeps 128 newest; tight maxBytes trims oldest and deletes dropped hashes
   const nowSec = Math.floor(Date.now() / 1000);
   const acctKey = qw.codexAccountKey('budget-acct');
   const windows = [];
@@ -615,15 +538,11 @@ test('TOKEN_MONITOR_QUOTA_WINDOWS_ENABLED=0 disables collector and maxBytes/128-
     collectHashes.set(qw.windowIdentityKey(w), qw.hashWindowEntry(w));
   }
   const accounts = { [acctKey]: { provider: 'codex', hint: 'bu***ct@example.com', plan: 'Pro' } };
-
-  // Test 128 hard cap
   const hashesCap = new Map(collectHashes);
   const capped = qw.trimQuotaWindowsToBudget({ version: 1, accounts, windows }, 512 * 1024, hashesCap);
   assert.equal(capped.windows.length, 128);
   assert.equal(capped.windows[0].resetSec, windows[12].resetSec, 'oldest 12 windows must be dropped');
   assert.equal(hashesCap.size, 128, 'dropped windows must be removed from collectWindowHashes');
-
-  // Test tight byte budget
   const hashesTight = new Map(collectHashes);
   const tightBudget = 1200;
   const trimmed = qw.trimQuotaWindowsToBudget({ version: 1, accounts, windows }, tightBudget, hashesTight);
@@ -648,34 +567,28 @@ test('auto-upgrades legacy ***-domain hints in quota-windows-state.json (live, l
     agy.resetMemoryCaches(stateDir);
     fs.rmSync(home, { recursive: true, force: true });
   });
-
   const agyEmail = 'oauth.upgrade@gmail.com';
   const agyKey = qw.agyAccountKey(agyEmail);
   const logEmail = 'log429.owner@example.com';
   const logKey = qw.agyAccountKey(logEmail);
   const codexUuid = '55555555-4444-4333-8222-111111111111';
   const codexKey = qw.codexAccountKey(codexUuid);
-
   const oauthFile = path.join(oauthDir, 'antigravity-oauth-token');
   fs.writeFileSync(oauthFile, JSON.stringify({
     token: { access_token: 'tok-a', refresh_token: 'tok-r', expiry: '2026-12-12T00:00:00Z' },
     id_token_email: agyEmail
   }));
-
   const logFile = path.join(logDir, 'cli-20261210_180000.log');
   fs.writeFileSync(logFile, [
     `I1210 18:00:01.000 1 auth.go:1] applyAuthResult: email=${logEmail}`,
     'E1210 18:05:00.000 1 err.go:1] transport error (ResourceExhausted, HTTP 429): Gemini model quota reached. Resets in 2h0m0s.'
   ].join('\n'));
   const logStat = fs.statSync(logFile);
-
   const nowSec = Math.floor(Date.UTC(2026, 11, 11, 10, 0, 0) / 1000);
   const reset5h = nowSec + 3 * 3600;
   const start5h = reset5h - 300 * 60;
   const resetLog = Math.floor(new Date(2026, 11, 10, 20, 5, 0).getTime() / 1000);
   const startLog = resetLog - 300 * 60;
-
-  // Seed persisted quota-windows-state.json with OLD legacy ***-domain hints & matching log429Cache stamp
   const stateFile = path.join(stateDir, 'quota-windows-state.json');
   const seedLegacyState = () => {
     fs.writeFileSync(stateFile, JSON.stringify({
@@ -739,8 +652,6 @@ test('auto-upgrades legacy ***-domain hints in quota-windows-state.json (live, l
     }));
   };
   seedLegacyState();
-
-  // Seed Codex session + auth.json
   const codexAuthFile = path.join(codexHome, 'auth.json');
   fs.writeFileSync(codexAuthFile, JSON.stringify({
     auth_mode: 'chatgpt',
@@ -768,7 +679,6 @@ test('auto-upgrades legacy ***-domain hints in quota-windows-state.json (live, l
       }
     })
   ].join('\n') + '\n');
-
   const env = makeIsolatedEnv(home);
   const mockOauthMod = {
     _officialOAuthClient: () => ({ clientId: 'cid', clientSecret: 'csec' }),
@@ -780,8 +690,6 @@ test('auto-upgrades legacy ***-domain hints in quota-windows-state.json (live, l
       };
     }
   };
-
-  // Pre-seed ackedWindowHashes with the OLD legacy hint hash to verify hint upgrade busts delta filter!
   const legacyAgyWin = {
     provider: 'antigravity', accountKey: agyKey, pool: 'gemini', poolLabel: 'Gemini', kind: '5h',
     windowMin: 300, startSec: start5h, resetSec: reset5h, plan: 'Google AI Ultra', source: 'oauth',
@@ -796,7 +704,6 @@ test('auto-upgrades legacy ***-domain hints in quota-windows-state.json (live, l
     [qw.windowIdentityKey(legacyAgyWin), qw.hashWindowEntry(legacyAgyWin, 'o***e@g***')],
     [qw.windowIdentityKey(legacyLogWin), qw.hashWindowEntry(legacyLogWin, 'l***r@e***')]
   ]);
-
   const collectedHashes = new Map();
   const res = await qw.collectQuotaWindowsPayload({
     homeDir: home,
@@ -814,13 +721,9 @@ test('auto-upgrades legacy ***-domain hints in quota-windows-state.json (live, l
   assert.equal(res.accounts[agyKey].hint, 'oa***de@gmail.com');
   assert.equal(res.accounts[logKey].hint, 'lo***er@example.com');
   assert.equal(res.accounts[codexKey].hint, 'co***ne@example.com');
-
-  // Persisted state must now hold full-domain hints
   const persisted = JSON.parse(fs.readFileSync(stateFile, 'utf8'));
   assert.equal(persisted.accounts[agyKey].hint, 'oa***de@gmail.com');
   assert.equal(persisted.accounts[logKey].hint, 'lo***er@example.com');
-
-  // Next idle tick with updated hashes returns null
   const idleRes = await qw.collectQuotaWindowsPayload({
     homeDir: home,
     codexHome,
@@ -833,8 +736,6 @@ test('auto-upgrades legacy ***-domain hints in quota-windows-state.json (live, l
     ackedWindowHashes: collectedHashes
   });
   assert.equal(idleRes, null);
-
-  // Codex auth.json email change emits upgraded hint without modifying session JSONL
   fs.writeFileSync(codexAuthFile, JSON.stringify({
     auth_mode: 'chatgpt',
     tokens: {
@@ -858,8 +759,6 @@ test('auto-upgrades legacy ***-domain hints in quota-windows-state.json (live, l
   });
   assert.ok(codexHintChanged);
   assert.equal(codexHintChanged.accounts[codexKey].hint, 'co***wo@example.org');
-
-  // Offline skipLiveProbes fallback also upgrades legacy hint in quota-windows-state.json from local OAuth file
   qw.resetMemoryCaches(stateDir);
   seedLegacyState();
   const offlineRes = await qw.collectAgyQuotaWindows({
@@ -883,12 +782,10 @@ test('AGY IDE fallback prefers freshest app_storage.json over stale state.vscdb 
     agy.resetMemoryCaches(stateDir);
     fs.rmSync(home, { recursive: true, force: true });
   });
-
   const staleEmail = 'stale.v1@example.com';
   const freshEmail = 'fresh.v2@example.org';
   const staleKey = qw.agyAccountKey(staleEmail);
   const freshKey = qw.agyAccountKey(freshEmail);
-
   const stateDb = path.join(home, '.config', 'Antigravity', 'User', 'globalStorage', 'state.vscdb');
   const appStorage = path.join(home, '.config', 'Antigravity', 'app_storage.json');
   fs.mkdirSync(path.dirname(stateDb), { recursive: true });
@@ -897,7 +794,6 @@ test('AGY IDE fallback prefers freshest app_storage.json over stale state.vscdb 
   db.prepare("INSERT OR REPLACE INTO ItemTable (key, value) VALUES ('antigravityAuthStatus', ?)")
     .run(JSON.stringify({ name: 'Stale User', email: staleEmail }));
   db.close();
-
   const nowSec = Math.floor(Date.UTC(2026, 11, 13, 12, 0, 0) / 1000);
   const reset5hSec = nowSec + 3 * 3600;
   const tOldSec = Math.floor(Date.UTC(2026, 3, 10, 9, 0, 0) / 1000);
@@ -905,13 +801,10 @@ test('AGY IDE fallback prefers freshest app_storage.json over stale state.vscdb 
   fs.utimesSync(stateDb, tOldSec, tOldSec);
   fs.writeFileSync(appStorage, JSON.stringify({ 'agy.onboarding.lastLoginUsername': freshEmail }));
   fs.utimesSync(appStorage, tNewSec, tNewSec);
-
   const env = makeIsolatedEnv(home);
   const sources = agy.discoverAgySources({ homeDir: home, env, platform: 'linux' });
   assert.equal(sources.ideStates.length, 2);
   assert.equal(qw.resolveIdeFallbackEmail(sources), freshEmail);
-
-  // 1. Tier 2 RPC snapshot WITHOUT accountEmail falls back to freshest app_storage.json (NOT stale state.vscdb)
   const fallbackRes = await qw.collectAgyQuotaWindows({
     homeDir: home,
     stateDir,
@@ -934,8 +827,6 @@ test('AGY IDE fallback prefers freshest app_storage.json over stale state.vscdb 
   assert.ok(fallbackRes.accounts[freshKey], 'freshest app_storage.json account must win in RPC fallback');
   assert.equal(fallbackRes.accounts[freshKey].hint, 'fr***v2@example.org');
   assert.equal(Object.hasOwn(fallbackRes.accounts, staleKey), false, 'stale state.vscdb must not be used');
-
-  // 2. Tier 3 CLI fallback with coexisting state.vscdb + app_storage.json also picks freshest app_storage.json
   const cliStateDir = path.join(home, 'state-cli');
   t.after(() => qw.resetMemoryCaches(cliStateDir));
   const cliRes = await qw.collectAgyQuotaWindows({
@@ -958,8 +849,6 @@ test('AGY IDE fallback prefers freshest app_storage.json over stale state.vscdb 
   });
   assert.ok(cliRes.accounts[freshKey]);
   assert.equal(Object.hasOwn(cliRes.accounts, staleKey), false);
-
-  // 3. Tier 2 RPC snapshot WITH valid accountEmail feeds recordObservedIdeAccount() even with ZERO IDE state files
   const rpcHome = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'qw-rpc-feed-')));
   const rpcStateDir = path.join(rpcHome, 'state');
   t.after(() => {
@@ -967,12 +856,9 @@ test('AGY IDE fallback prefers freshest app_storage.json over stale state.vscdb 
     agy.resetMemoryCaches(rpcStateDir);
     fs.rmSync(rpcHome, { recursive: true, force: true });
   });
-
   const rpcEmail = 'rpc.desktop@example.com';
   const rpcKey = qw.agyAccountKey(rpcEmail);
   const rpcEnv = makeIsolatedEnv(rpcHome);
-
-  // Pre-populate tokscale IDE session cache (no state.vscdb and no app_storage.json exist!)
   const ideCacheDir = path.join(rpcHome, '.config', 'tokscale', 'antigravity-cache', 'sessions');
   fs.mkdirSync(ideCacheDir, { recursive: true });
   fs.writeFileSync(path.join(ideCacheDir, '56565656-5656-4565-8565-565656565656-rpc.jsonl'), [
@@ -986,10 +872,7 @@ test('AGY IDE fallback prefers freshest app_storage.json over stale state.vscdb 
       timestamp: new Date((nowSec - 120) * 1000).toISOString()
     })
   ].join('\n'));
-
-  // Warm agy-accounts v2 cache before RPC runs (like run.cjs does when no IDE state file exists)
   agy.scanAgyAccounts({ homeDir: rpcHome, stateDir: rpcStateDir, env: rpcEnv, platform: 'linux', timeZone: 'Asia/Shanghai', nowMs: (nowSec - 60) * 1000 });
-
   const rpcProbeMod = {
     async probe() {
       return {
@@ -1001,7 +884,6 @@ test('AGY IDE fallback prefers freshest app_storage.json over stale state.vscdb 
       };
     }
   };
-
   const rpcRes = await qw.collectAgyQuotaWindows({
     homeDir: rpcHome,
     stateDir: rpcStateDir,
@@ -1011,20 +893,15 @@ test('AGY IDE fallback prefers freshest app_storage.json over stale state.vscdb 
     nowMs: nowSec * 1000,
     probeMod: rpcProbeMod
   });
-
   const timelineFile = path.join(rpcStateDir, 'agy-auth-timeline.json');
   const persistedTl = JSON.parse(fs.readFileSync(timelineFile, 'utf8'));
   assert.equal(persistedTl.sources['rpc:antigravity'].accountKey, rpcKey);
   assert.equal(persistedTl.sources['rpc:antigravity'].hint, 'rp***op@example.com');
   assert.equal(persistedTl.events.some((e) => e.kind === 'ide' && e.source === 'rpc' && e.accountKey === rpcKey), true);
-
-  // Window usage attribution immediately picks up the RPC-recorded IDE account!
   const rpcWin = rpcRes.windows.find((w) => w.accountKey === rpcKey && w.pool === 'gemini' && w.kind === '5h');
   assert.ok(rpcWin);
   assert.equal(rpcWin.tokens, 20000);
   assert.equal(rpcWin.messages, 1);
-
-  // Subsequent steady RPC tick causes ZERO rewrites to agy-auth-timeline.json
   const pinned = new Date((nowSec - 300) * 1000);
   fs.utimesSync(timelineFile, pinned, pinned);
   const tlMtimeBefore = fs.statSync(timelineFile).mtimeMs;
@@ -1052,7 +929,6 @@ test('collectCodexAccountDaily handles multi-account attribution, thread_setting
     qw.resetMemoryCaches(stateDir);
     fs.rmSync(home, { recursive: true, force: true });
   });
-
   const uuidA = 'aaaaaaaa-1111-4111-8111-111111111111';
   const uuidB = 'bbbbbbbb-2222-4222-8222-222222222222';
   const emailA = 'codex.alpha@example.com';
@@ -1060,7 +936,6 @@ test('collectCodexAccountDaily handles multi-account attribution, thread_setting
   const keyA = qw.codexAccountKey(uuidA);
   const keyB = qw.codexAccountKey(uuidB);
   const authPath = path.join(codexHome, 'auth.json');
-
   const writeAuth = (uuid, email, planType) => {
     fs.writeFileSync(authPath, JSON.stringify({
       auth_mode: 'chatgpt',
@@ -1074,25 +949,19 @@ test('collectCodexAccountDaily handles multi-account attribution, thread_setting
     }));
   };
   writeAuth(uuidA, emailA, 'pro');
-
-  // Seed legacy v1 cache to verify bump to CODEX_CACHE_VERSION=3 forces clean one-time backfill
   fs.mkdirSync(stateDir, { recursive: true });
   const cachePath = path.join(stateDir, 'quota-codex-cache.json');
   fs.writeFileSync(cachePath, JSON.stringify({ version: 1, files: { '/stale/v1.jsonl': { mtimeMs: 1, size: 1 } } }));
-
-  const nowSec = Math.floor(Date.UTC(2026, 11, 14, 4, 0, 0) / 1000); // 2026-12-14 12:00 CST
+  const nowSec = Math.floor(Date.UTC(2026, 11, 14, 4, 0, 0) / 1000);
   const nowMs = nowSec * 1000;
   const reset5h = nowSec + 3 * 3600;
   const t1Sec = nowSec - 3600;
   const t2Sec = nowSec - 1800;
-  const tOldSec = nowSec - 90 * 86400; // 90d ago: > 60d window retention, < 365d daily retention
-
-  // File A1: explicit creator_account_id=uuidA, thread_settings_applied fallback model, turn_context override, and token_count WITHOUT rate_limits
+  const tOldSec = nowSec - 90 * 86400;
   const fA1 = path.join(sessDir, 'rollout-a1.jsonl');
   fs.writeFileSync(fA1, [
     JSON.stringify({ type: 'session_meta', timestamp: new Date(t1Sec * 1000).toISOString(), payload: { creator_account_id: uuidA } }),
     JSON.stringify({ type: 'event_msg', timestamp: new Date(t1Sec * 1000).toISOString(), payload: { type: 'thread_settings_applied', thread_settings: { model: 'gpt-6.2-sol' } } }),
-    // Token count WITHOUT rate_limits -> must still count in daily under gpt-6.2-sol!
     JSON.stringify({
       type: 'event_msg',
       timestamp: new Date(t1Sec * 1000).toISOString(),
@@ -1105,7 +974,6 @@ test('collectCodexAccountDaily handles multi-account attribution, thread_setting
         rate_limits: null
       }
     }),
-    // turn_context overrides model, and subsequent thread_settings_applied must NOT clobber turn_context
     JSON.stringify({ type: 'turn_context', timestamp: new Date((t1Sec + 60) * 1000).toISOString(), payload: { model: 'gpt-6-astra' } }),
     JSON.stringify({ type: 'event_msg', timestamp: new Date((t1Sec + 61) * 1000).toISOString(), payload: { type: 'thread_settings_applied', thread_settings: { model: 'should-not-override' } } }),
     JSON.stringify({
@@ -1125,8 +993,6 @@ test('collectCodexAccountDaily handles multi-account attribution, thread_setting
       }
     })
   ].join('\n') + '\n');
-
-  // File B1: creator_account_id=uuidB, same day, higher output weight on gpt-6.2-sol, plan_type='plus'
   const fB1 = path.join(sessDir, 'rollout-b1.jsonl');
   fs.writeFileSync(fB1, [
     JSON.stringify({ type: 'session_meta', timestamp: new Date(t1Sec * 1000).toISOString(), payload: { creator_account_id: uuidB } }),
@@ -1148,8 +1014,6 @@ test('collectCodexAccountDaily handles multi-account attribution, thread_setting
       }
     })
   ].join('\n') + '\n');
-
-  // File Old: 90 days ago, no model set -> codex-unknown in daily, pruned from 60d quotaWindows!
   const fOld = path.join(oldSessDir, 'rollout-old-90d.jsonl');
   fs.writeFileSync(fOld, [
     JSON.stringify({ type: 'session_meta', timestamp: new Date(tOldSec * 1000).toISOString(), payload: { creator_account_id: uuidA } }),
@@ -1171,7 +1035,6 @@ test('collectCodexAccountDaily handles multi-account attribution, thread_setting
     })
   ].join('\n') + '\n');
   fs.utimesSync(fOld, tOldSec, tOldSec);
-
   const oldDate = agy.localDateKey(tOldSec * 1000, 'Asia/Shanghai');
   const historyDaily = [
     {
@@ -1191,7 +1054,6 @@ test('collectCodexAccountDaily handles multi-account attribution, thread_setting
       perClient: { codex: { tokens: 5000, cost: 1.25 } }
     }
   ];
-
   const env = makeIsolatedEnv(home);
   const res1 = qw.collectCodexAccountDaily({ homeDir: home, codexHome, stateDir, env, nowMs, timeZone: 'Asia/Shanghai', historyDaily });
   const serialized1 = JSON.stringify({ accounts: res1.accounts, days: [...res1.dailyByDate.entries()] });
@@ -1199,7 +1061,6 @@ test('collectCodexAccountDaily handles multi-account attribution, thread_setting
   assert.equal(serialized1.includes(emailB), false);
   assert.equal(serialized1.includes(uuidA), false);
   assert.equal(serialized1.includes(uuidB), false);
-
   assert.equal(res1.accounts[keyA].provider, 'codex');
   assert.equal(res1.accounts[keyA].hint, 'co***ha@example.com');
   assert.equal(res1.accounts[keyA].plan, 'Pro');
@@ -1207,7 +1068,6 @@ test('collectCodexAccountDaily handles multi-account attribution, thread_setting
   assert.equal(res1.accounts[keyA].lastSeen, new Date(t2Sec * 1000).toISOString());
   assert.equal(res1.accounts[keyB].plan, 'Plus');
   assert.equal(res1.accounts[keyB].hint, '');
-
   const dec14 = res1.dailyByDate.get('2026-12-14');
   assert.ok(dec14);
   assert.equal(dec14[keyA].tokens, 33000);
@@ -1218,20 +1078,13 @@ test('collectCodexAccountDaily handles multi-account attribution, thread_setting
   assert.equal(dec14[keyA].perModel['gpt-6.2-sol'].tokens, 21000);
   assert.equal(dec14[keyA].perModel['gpt-6-astra'].tokens, 12000);
   assert.equal(Object.hasOwn(dec14[keyA].perModel, 'should-not-override'), false);
-
-  // Weighted cost split on gpt-6.2-sol: A weight = 10000*1 + 10000*0.1 + 1000*5 = 16000; B weight = 20000*1 + 6000*5 = 50000 (total 66000)
-  // So A gets 6.6*(16/66) = 1.6 on gpt-6.2-sol + 5.4 on gpt-6-astra = 7.0; B gets 6.6*(50/66) = 5.0! Total = 12.0 exact!
   assert.equal(Math.round(dec14[keyA].cost * 1e6) / 1e6, 7.0);
   assert.equal(Math.round(dec14[keyB].cost * 1e6) / 1e6, 5.0);
   assert.equal(Math.round((dec14[keyA].cost + dec14[keyB].cost) * 1e6) / 1e6, 12.0);
-
-  // 90-day-old file appears in daily (under codex-unknown) with scaled cost, but NOT in 60d quotaWindows!
   const oldRow = res1.dailyByDate.get(oldDate);
   assert.equal(oldRow[keyA].tokens, 5000);
   assert.equal(oldRow[keyA].cost, 1.25);
   assert.equal(oldRow[keyA].perModel['codex-unknown'].tokens, 5000);
-
-  // Verify shared mem.codexCache: scanCodexQuotaWindows reuses cache with ZERO openSync calls on unchanged files
   const origOpenSync = fs.openSync;
   let openCalls = 0;
   fs.openSync = (...args) => { openCalls += 1; return origOpenSync.apply(fs, args); };
@@ -1243,8 +1096,6 @@ test('collectCodexAccountDaily handles multi-account attribution, thread_setting
   }
   assert.equal(openCalls, 0, 'scanCodexQuotaWindows must reuse mem.codexCache with 0 file opens');
   assert.equal(qwRes.windows.every((w) => w.resetSec >= nowSec - 60 * 86400), true, '90d-old window must be pruned from quotaWindows');
-
-  // Verify persisted v3 cache & knownAccounts preservation across auth.json switch from A -> B!
   const diskCache1 = JSON.parse(fs.readFileSync(cachePath, 'utf8'));
   assert.equal(diskCache1.version, 3);
   assert.equal(diskCache1.knownAccounts[keyA].hint, 'co***ha@example.com');
@@ -1252,15 +1103,12 @@ test('collectCodexAccountDaily handles multi-account attribution, thread_setting
   assert.ok(diskCache1.knownAccounts[keyA].planSec > 0);
   assert.equal(diskCache1.knownAccounts[keyB].plan, 'Plus');
   assert.ok(diskCache1.knownAccounts[keyB].planSec > 0);
-
   writeAuth(uuidB, emailB, 'team');
   const resSwitched = qw.collectCodexAccountDaily({ homeDir: home, codexHome, stateDir, env, nowMs: nowMs + 10_000, timeZone: 'Asia/Shanghai', historyDaily });
   assert.equal(resSwitched.accounts[keyA].hint, 'co***ha@example.com', 'switching to B must preserve A masked hint');
   assert.equal(resSwitched.accounts[keyA].plan, 'Pro', 'switching to B must preserve A plan');
   assert.equal(resSwitched.accounts[keyB].hint, 'co***ta@example.org');
   assert.equal(resSwitched.accounts[keyB].plan, 'Team');
-
-  // Cold reload from disk preserves both knownAccounts AND incremental append does NOT double-count
   qw.resetMemoryCaches(stateDir);
   fs.appendFileSync(fA1, JSON.stringify({
     type: 'event_msg',
@@ -1276,19 +1124,15 @@ test('collectCodexAccountDaily handles multi-account attribution, thread_setting
   }) + '\n');
   const bumped = (Date.now() + 5000) / 1000;
   fs.utimesSync(fA1, bumped, bumped);
-
   const resIncr = qw.collectCodexAccountDaily({ homeDir: home, codexHome, stateDir, env, nowMs: nowMs + 120_000, timeZone: 'Asia/Shanghai', historyDaily });
   assert.equal(resIncr.accounts[keyA].hint, 'co***ha@example.com');
   assert.equal(resIncr.accounts[keyB].hint, 'co***ta@example.org');
   assert.equal(resIncr.dailyByDate.get('2026-12-14')[keyA].tokens, 39000, '33000 + 6000 incremental only, no double-counting');
   assert.equal(resIncr.dailyByDate.get('2026-12-14')[keyA].messages, 3);
   assert.equal(resIncr.dailyByDate.get('2026-12-14')[keyA].perModel['gpt-6-astra'].tokens, 18000);
-
-  // getKnownAgyPlans reads quota-windows-state.json read-only (and returns {} on empty dir without writing)
   const emptyPlansDir = path.join(home, 'no-state');
   assert.deepEqual(qw.getKnownAgyPlans(emptyPlansDir), {});
   assert.equal(fs.existsSync(emptyPlansDir), false);
-
   const agyKey = qw.agyAccountKey('ultra.plan@gmail.com');
   fs.writeFileSync(path.join(stateDir, 'quota-windows-state.json'), JSON.stringify({
     version: 1,
@@ -1312,19 +1156,16 @@ test('Bug 1: Codex auth.json fresher plan (Pro -> Free) syncs with planUpdatedAt
     agy.resetMemoryCaches(stateDir);
     fs.rmSync(home, { recursive: true, force: true });
   });
-
   const uuidA = '11111111-aaaa-4111-8111-aaaaaaaaaaaa';
   const uuidB = '22222222-bbbb-4222-8222-bbbbbbbbbbbb';
   const keyA = qw.codexAccountKey(uuidA);
   const keyB = qw.codexAccountKey(uuidB);
   const authPath = path.join(codexHome, 'auth.json');
-
   const nov25Sec = Math.floor(Date.UTC(2026, 10, 25, 3, 25, 56) / 1000);
   const nov30ResetSec = Math.floor(Date.UTC(2026, 10, 30, 3, 25, 56) / 1000);
   const dec09Sec = Math.floor(Date.UTC(2026, 11, 9, 1, 20, 27) / 1000);
   const dec14Sec = Math.floor(Date.UTC(2026, 11, 14, 12, 0, 0) / 1000);
   const dec09Iso = new Date(dec09Sec * 1000).toISOString();
-
   const writeAuthAt = (uuid, email, planType, tsSec) => {
     fs.writeFileSync(authPath, JSON.stringify({
       auth_mode: 'chatgpt',
@@ -1339,8 +1180,6 @@ test('Bug 1: Codex auth.json fresher plan (Pro -> Free) syncs with planUpdatedAt
     }));
     fs.utimesSync(authPath, tsSec, tsSec);
   };
-
-  // Account A ran a Pro session on Nov 25, then auth.json stayed Pro initially
   writeAuthAt(uuidA, 'owner.alpha@example.com', 'pro', nov25Sec);
   const f1 = path.join(sessDir, 'rollout-nov25.jsonl');
   fs.writeFileSync(f1, [
@@ -1364,12 +1203,10 @@ test('Bug 1: Codex auth.json fresher plan (Pro -> Free) syncs with planUpdatedAt
     })
   ].join('\n') + '\n');
   fs.utimesSync(f1, nov25Sec, nov25Sec);
-
   const env = makeIsolatedEnv(home);
   const dailyBefore = qw.collectCodexAccountDaily({ homeDir: home, codexHome, stateDir, env, nowMs: dec14Sec * 1000, timeZone: 'Asia/Shanghai' });
   assert.equal(dailyBefore.accounts[keyA].plan, 'Pro');
   assert.equal(dailyBefore.accounts[keyA].planUpdatedAt, new Date(nov25Sec * 1000).toISOString());
-
   const ackedDayHashes = new Map();
   let ackedAccountsKey = '';
   agy.enrichIngestPayload({ deviceId: 'alpha-dev', history: { daily: [] } }, {
@@ -1383,7 +1220,6 @@ test('Bug 1: Codex auth.json fresher plan (Pro -> Free) syncs with planUpdatedAt
     collectDayHashes: ackedDayHashes,
     onAccountsKey: (k) => { ackedAccountsKey = k; }
   });
-
   const ackedWinHashes = new Map();
   const qwBefore = await qw.collectQuotaWindowsPayload({
     homeDir: home,
@@ -1396,24 +1232,18 @@ test('Bug 1: Codex auth.json fresher plan (Pro -> Free) syncs with planUpdatedAt
     collectWindowHashes: ackedWinHashes
   });
   assert.equal(qwBefore.accounts[keyA].plan, 'Pro');
-
-  // Now auth.json refreshes on Dec 9 to Free with ZERO new Codex sessions!
   writeAuthAt(uuidA, 'owner.alpha@example.com', 'free', dec09Sec);
   const authRead = qw.readCodexAuth(codexHome, dec14Sec);
   assert.equal(authRead.plan, 'Free');
   assert.equal(authRead.planSec, dec09Sec);
-
   const dailyAfter = qw.collectCodexAccountDaily({ homeDir: home, codexHome, stateDir, env, nowMs: dec14Sec * 1000, timeZone: 'Asia/Shanghai' });
   assert.equal(dailyAfter.accounts[keyA].plan, 'Free');
   assert.equal(dailyAfter.accounts[keyA].planUpdatedAt, dec09Iso);
   assert.equal(dailyAfter.accounts[keyA].lastSeen, new Date(nov25Sec * 1000).toISOString(), 'lastSeen must stay Nov 25');
-
   const scanAfter = qw.scanCodexQuotaWindows({ homeDir: home, codexHome, stateDir, env, nowMs: dec14Sec * 1000, timeZone: 'Asia/Shanghai' });
   assert.equal(scanAfter.accounts[keyA].plan, 'Free');
   assert.equal(scanAfter.accounts[keyA].planUpdatedAt, dec09Iso);
   assert.equal(scanAfter.windows[0].plan, 'Pro', 'historical Nov 25 window keeps its original plan');
-
-  // Delta agyAccounts MUST fire because plan + planUpdatedAt changed (with 0 daily rows resent!)
   const deltaAgy = agy.enrichIngestPayload({ deviceId: 'alpha-dev', history: { daily: [] } }, {
     homeDir: home,
     stateDir,
@@ -1429,8 +1259,6 @@ test('Bug 1: Codex auth.json fresher plan (Pro -> Free) syncs with planUpdatedAt
   assert.equal(deltaAgy.agyAccounts.daily.length, 0);
   assert.equal(deltaAgy.agyAccounts.accounts[keyA].plan, 'Free');
   assert.equal(deltaAgy.agyAccounts.accounts[keyA].planUpdatedAt, dec09Iso);
-
-  // Delta quotaWindows ALSO emits updated accounts[keyA] with planUpdatedAt preserved through budget trimmer
   const qwAfter = await qw.collectQuotaWindowsPayload({
     homeDir: home,
     codexHome,
@@ -1444,15 +1272,11 @@ test('Bug 1: Codex auth.json fresher plan (Pro -> Free) syncs with planUpdatedAt
   assert.ok(qwAfter);
   assert.equal(qwAfter.accounts[keyA].plan, 'Free');
   assert.equal(qwAfter.accounts[keyA].planUpdatedAt, dec09Iso);
-
-  // Stale auth.json (Nov 20 Pro) must NOT overwrite fresher Nov 25 session or Dec 9 Free
   const nov20Sec = Math.floor(Date.UTC(2026, 10, 20, 0, 0, 0) / 1000);
   writeAuthAt(uuidA, 'owner.alpha@example.com', 'pro', nov20Sec);
   const dailyStale = qw.collectCodexAccountDaily({ homeDir: home, codexHome, stateDir, env, nowMs: dec14Sec * 1000, timeZone: 'Asia/Shanghai' });
   assert.equal(dailyStale.accounts[keyA].plan, 'Free');
   assert.equal(dailyStale.accounts[keyA].planUpdatedAt, dec09Iso);
-
-  // Switching auth.json to account B (0 sessions on this device!) preserves A's Dec 9 Free AND emits auth-only B!
   const dec12Sec = Math.floor(Date.UTC(2026, 11, 12, 8, 0, 0) / 1000);
   writeAuthAt(uuidB, 'zero.sessions@example.com', 'free', dec12Sec);
   const dailySwitch = qw.collectCodexAccountDaily({ homeDir: home, codexHome, stateDir, env, nowMs: dec14Sec * 1000, timeZone: 'Asia/Shanghai' });
@@ -1466,8 +1290,6 @@ test('Bug 1: Codex auth.json fresher plan (Pro -> Free) syncs with planUpdatedAt
     firstSeen: '',
     lastSeen: ''
   });
-
-  // Device with 0 Codex session files at all still emits auth-only account
   const emptyHome = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'qw-bug1-empty-')));
   const emptyCodex = path.join(emptyHome, '.codex');
   const emptyState = path.join(emptyHome, 'state');
@@ -1518,20 +1340,17 @@ test('Bug 2: cross-account resumed Codex thread reattributes Nov 28-30 (7d owner
     qw.resetMemoryCaches(stateDir);
     fs.rmSync(home, { recursive: true, force: true });
   });
-
   const uuidA = '11111111-2222-4111-8111-111111111111';
   const uuidB = '33333333-4444-4222-8222-222222222222';
   const uuidC = 'cccccccc-3333-4333-8333-333333333333';
   const keyA = qw.codexAccountKey(uuidA);
   const keyB = qw.codexAccountKey(uuidB);
   const keyC = qw.codexAccountKey(uuidC);
-
   const ts = (iso) => Math.floor(Date.parse(iso) / 1000);
   const nowSec = ts('2026-12-10T12:00:00Z');
   const resetA = ts('2026-11-27T08:00:00Z');
   const resetB1 = ts('2026-11-30T11:56:00Z');
   const resetB2 = ts('2026-12-07T12:47:00Z');
-
   const mkTurn = (iso, tot, last, r5h, r7d, planType) => JSON.stringify({
     type: 'event_msg',
     timestamp: iso,
@@ -1549,34 +1368,25 @@ test('Bug 2: cross-account resumed Codex thread reattributes Nov 28-30 (7d owner
       }
     }
   });
-
-  // T0: Normal non-resumed session on Account A (Nov 25, Pro) -> must remain untouched on A
   fs.writeFileSync(path.join(sessDir, 'rollout-a-normal.jsonl'), [
     JSON.stringify({ type: 'session_meta', timestamp: '2026-11-25T02:00:00Z', payload: { creator_account_id: uuidA } }),
     JSON.stringify({ type: 'turn_context', timestamp: '2026-11-25T02:00:01Z', payload: { model: 'gpt-6-astra' } }),
     mkTurn('2026-11-25T02:10:00Z', 4000, 4000, ts('2026-11-25T07:00:00Z'), resetA, 'pro')
   ].join('\n') + '\n');
-
-  // T2: New thread created by Account B on Nov 26 (Plus, authoritative owner of 7d reset Nov 30 11:56!)
   fs.writeFileSync(path.join(sessDir, 'rollout-b-new.jsonl'), [
     JSON.stringify({ type: 'session_meta', timestamp: '2026-11-26T04:00:00Z', payload: { creator_account_id: uuidB } }),
     JSON.stringify({ type: 'turn_context', timestamp: '2026-11-26T04:00:01Z', payload: { model: 'gpt-6-astra' } }),
     mkTurn('2026-11-26T04:05:00Z', 8000, 8000, ts('2026-11-26T09:00:00Z'), resetB1, 'plus')
   ].join('\n') + '\n');
-
-  // T1: Thread created Nov 24 under A (Pro), used Nov 24-25 under A, then RESUMED Nov 28, Nov 30 (resetB1, Plus) & Dec 1 (resetB2, Plus) under B!
   fs.writeFileSync(path.join(sessDir, 'rollout-a-resumed-by-b.jsonl'), [
     JSON.stringify({ type: 'session_meta', timestamp: '2026-11-24T03:00:00Z', payload: { creator_account_id: uuidA } }),
     JSON.stringify({ type: 'turn_context', timestamp: '2026-11-24T03:00:01Z', payload: { model: 'gpt-6-astra' } }),
     mkTurn('2026-11-24T03:10:00Z', 10000, 10000, ts('2026-11-24T08:00:00Z'), resetA, 'pro'),
     mkTurn('2026-11-25T04:10:00Z', 15000, 5000, ts('2026-11-25T09:00:00Z'), resetA, 'pro'),
-    // Resumed under B on Nov 28 (+30s jitter on resetB1), Nov 30, and Dec 1 (new 7d cycle resetB2, no new B thread in Dec 1-7!)
     mkTurn('2026-11-28T05:00:00Z', 27000, 12000, ts('2026-11-28T10:00:00Z'), resetB1 + 30, 'plus'),
     mkTurn('2026-11-30T03:00:00Z', 33000, 6000, ts('2026-11-30T08:00:00Z'), resetB1, 'plus'),
     mkTurn('2026-12-01T06:00:00Z', 42000, 9000, ts('2026-12-01T11:00:00Z'), resetB2, 'plus')
   ].join('\n') + '\n');
-
-  // T3: Negative guard — same-account C upgrades Plus -> Pro (Nov 24 Plus -> Nov 26 new C Pro thread -> Nov 28 resume T3 under Pro) -> MUST stay on C!
   const resetC1 = ts('2026-11-29T06:00:00Z');
   const resetC2 = ts('2026-12-06T06:00:00Z');
   fs.writeFileSync(path.join(sessDir, 'rollout-c-upgrade.jsonl'), [
@@ -1588,12 +1398,9 @@ test('Bug 2: cross-account resumed Codex thread reattributes Nov 28-30 (7d owner
     JSON.stringify({ type: 'session_meta', timestamp: '2026-12-01T10:00:00Z', payload: { creator_account_id: uuidC } }),
     mkTurn('2026-12-01T10:05:00Z', 1000, 1000, ts('2026-12-01T15:00:00Z'), resetC2, 'pro')
   ].join('\n') + '\n');
-
   const env = makeIsolatedEnv(home);
   const daily = qw.collectCodexAccountDaily({ homeDir: home, codexHome, stateDir, env, nowMs: nowSec * 1000, timeZone: 'Asia/Shanghai' });
   const scanned = qw.scanCodexQuotaWindows({ homeDir: home, codexHome, stateDir, env, nowMs: nowSec * 1000, timeZone: 'Asia/Shanghai' });
-
-  // Account A: ONLY Nov 24 (10000) & Nov 25 (4000 + 5000 = 9000), plan stays Pro, lastSeen stays Nov 25!
   assert.equal(daily.accounts[keyA].plan, 'Pro');
   assert.equal(daily.accounts[keyA].lastSeen, '2026-11-25T04:10:00.000Z');
   assert.equal(daily.dailyByDate.get('2026-11-24')[keyA].tokens, 10000);
@@ -1601,20 +1408,14 @@ test('Bug 2: cross-account resumed Codex thread reattributes Nov 28-30 (7d owner
   assert.equal(Object.hasOwn(daily.dailyByDate.get('2026-11-28'), keyA), false);
   assert.equal(Object.hasOwn(daily.dailyByDate.get('2026-11-30'), keyA), false);
   assert.equal(Object.hasOwn(daily.dailyByDate.get('2026-12-01'), keyA), false);
-
-  // Account B: Nov 26 (8000) + reattributed Nov 28 (12000), Nov 30 (6000), Dec 1 (9000)!
   assert.equal(daily.accounts[keyB].plan, 'Plus');
   assert.equal(daily.accounts[keyB].lastSeen, '2026-12-01T06:00:00.000Z');
   assert.equal(daily.dailyByDate.get('2026-11-26')[keyB].tokens, 8000);
   assert.equal(daily.dailyByDate.get('2026-11-28')[keyB].tokens, 12000);
   assert.equal(daily.dailyByDate.get('2026-11-30')[keyB].tokens, 6000);
   assert.equal(daily.dailyByDate.get('2026-12-01')[keyB].tokens, 9000);
-
-  // Account C: same-account upgrade stays 100% on C
   assert.equal(daily.dailyByDate.get('2026-12-02')[keyC].tokens, 3000);
   assert.equal(daily.accounts[keyC].plan, 'Pro');
-
-  // Quota windows: A has ONLY resetA (no resetB1 or resetB2, no Nov 28-Dec 1 5h windows, plan stays Pro)
   assert.equal(scanned.accounts[keyA].plan, 'Pro');
   assert.equal(scanned.accounts[keyB].plan, 'Plus');
   const a7d = scanned.windows.filter((w) => w.accountKey === keyA && w.kind === '7d');
@@ -1623,8 +1424,6 @@ test('Bug 2: cross-account resumed Codex thread reattributes Nov 28-30 (7d owner
   assert.equal(a7d[0].resetSec, resetA);
   assert.equal(a7d[0].tokens, 19000);
   assert.equal(a5h.every((w) => w.observedAtSec <= ts('2026-11-25T12:00:00Z')), true);
-
-  // Account B has BOTH resetB1 (merged 8000 + 12000 + 6000 = 26000) AND resetB2 (9000) + all 4 5h windows (Nov 26, 28, 30, Dec 1)!
   const b7d = scanned.windows.filter((w) => w.accountKey === keyB && w.kind === '7d').sort((x, y) => x.resetSec - y.resetSec);
   const b5h = scanned.windows.filter((w) => w.accountKey === keyB && w.kind === '5h');
   assert.equal(b7d.length, 2);
@@ -1633,13 +1432,9 @@ test('Bug 2: cross-account resumed Codex thread reattributes Nov 28-30 (7d owner
   assert.equal(b7d[1].resetSec, resetB2);
   assert.equal(b7d[1].tokens, 9000);
   assert.equal(b5h.length, 4);
-
-  // Persisted knownAccounts must NOT poison A with Plus!
   const diskCache = JSON.parse(fs.readFileSync(path.join(stateDir, 'quota-codex-cache.json'), 'utf8'));
   assert.equal(diskCache.knownAccounts[keyA].plan, 'Pro');
   assert.equal(diskCache.knownAccounts[keyB].plan, 'Plus');
-
-  // Same-plan Rule 1 guard: D (Plus) resumed under E (Plus) still reattributes 7d+5h+daily via authoritative 7d owner
   const uuidD = 'dddddddd-4444-4444-8444-444444444444';
   const uuidE = 'eeeeeeee-5555-4555-8555-555555555555';
   const keyD = qw.codexAccountKey(uuidD);
@@ -1673,22 +1468,18 @@ test('Bug 3: AGY OAuth/RPC accountPlan persists with planUpdatedAt and flows to 
     agy.resetMemoryCaches(stateDir);
     fs.rmSync(home, { recursive: true, force: true });
   });
-
   const oauthEmail = 'pro.zero.windows@gmail.com';
   const rpcEmail = 'free.empty.pools@gmail.com';
   const oauthKey = qw.agyAccountKey(oauthEmail);
   const rpcKey = qw.agyAccountKey(rpcEmail);
-
   fs.writeFileSync(path.join(oauthDir, 'antigravity-oauth-token'), JSON.stringify({
     token: { access_token: 'tok-a', refresh_token: 'tok-r', expiry: '2026-12-20T00:00:00Z' },
     id_token_email: oauthEmail
   }));
-
   const env = makeIsolatedEnv(home);
   const t1Sec = Math.floor(Date.UTC(2026, 11, 14, 10, 0, 0) / 1000);
   const t1Iso = new Date(t1Sec * 1000).toISOString();
   let currentOauthPlan = 'Pro';
-
   const mockOauthMod = {
     _officialOAuthClient: () => ({ clientId: 'cid', clientSecret: 'csec' }),
     async fetchRemoteSnapshot(account) {
@@ -1712,7 +1503,6 @@ test('Bug 3: AGY OAuth/RPC accountPlan persists with planUpdatedAt and flows to 
       };
     }
   };
-
   const res1 = await qw.collectAgyQuotaWindows({
     homeDir: home,
     stateDir,
@@ -1727,22 +1517,17 @@ test('Bug 3: AGY OAuth/RPC accountPlan persists with planUpdatedAt and flows to 
   assert.equal(res1.accounts[oauthKey].planUpdatedAt, t1Iso);
   assert.equal(res1.accounts[rpcKey].plan, 'Free');
   assert.equal(res1.accounts[rpcKey].planUpdatedAt, t1Iso);
-
-  // Persisted to quota-windows-state.json and exposed by getKnownAgyPlans()
   const stateFile = path.join(stateDir, 'quota-windows-state.json');
   const persisted1 = JSON.parse(fs.readFileSync(stateFile, 'utf8'));
   assert.equal(persisted1.accounts[oauthKey].plan, 'Pro');
   assert.equal(persisted1.accounts[oauthKey].planSec, t1Sec);
   assert.equal(persisted1.accounts[rpcKey].plan, 'Free');
   assert.equal(persisted1.accounts[rpcKey].planSec, t1Sec);
-
   const knownPlans1 = qw.getKnownAgyPlans(stateDir);
   assert.deepEqual(knownPlans1, {
     [oauthKey]: { plan: 'Pro', planUpdatedAt: t1Iso },
     [rpcKey]: { plan: 'Free', planUpdatedAt: t1Iso }
   });
-
-  // Flows straight into agyAccounts.accounts with plan + planUpdatedAt
   const ackedDays = new Map();
   let ackedAcctKey = '';
   const enriched1 = agy.enrichIngestPayload({ deviceId: 'dev-bug3', history: { daily: [] } }, {
@@ -1759,8 +1544,6 @@ test('Bug 3: AGY OAuth/RPC accountPlan persists with planUpdatedAt and flows to 
   assert.equal(enriched1.agyAccounts.accounts[oauthKey].planUpdatedAt, t1Iso);
   assert.equal(enriched1.agyAccounts.accounts[rpcKey].plan, 'Free');
   assert.equal(enriched1.agyAccounts.accounts[rpcKey].planUpdatedAt, t1Iso);
-
-  // Repeat steady tick (+5m, SAME plans) must NOT rewrite quota-windows-state.json or bust ackedAccountsKey!
   const pinnedSec = t1Sec - 120;
   fs.utimesSync(stateFile, pinnedSec, pinnedSec);
   const mtimeBefore = fs.statSync(stateFile).mtimeMs;
@@ -1784,8 +1567,6 @@ test('Bug 3: AGY OAuth/RPC accountPlan persists with planUpdatedAt and flows to 
     ackedAccountsKey: ackedAcctKey
   });
   assert.equal(Object.hasOwn(idleEnriched, 'agyAccounts'), false, 'unchanged planUpdatedAt preserves idle delta');
-
-  // Plan downgrade Pro -> Free at +2h updates state, planUpdatedAt, and triggers delta agyAccounts!
   const t2Sec = t1Sec + 7200;
   const t2Iso = new Date(t2Sec * 1000).toISOString();
   currentOauthPlan = 'Free';
@@ -1826,7 +1607,6 @@ test('AGY Ultra 5x/20x tierId detection, anti-downgrade, and Codex Pro Max forma
   assert.equal(qw.refineAgyPlanFromTier('g1-plus-tier', ''), 'Google AI Plus');
   assert.equal(qw.refineAgyPlanFromTier('', 'Google AI Ultra', { planDisplayName: 'Google AI Ultra (5x)' }), 'Google AI Ultra 5x');
   assert.equal(qw.refineAgyPlanFromTier('', 'Google AI Ultra'), 'Google AI Ultra');
-
   const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'qw-ultra-'));
   try {
     const home = path.join(tmp, 'h');
@@ -1873,4 +1653,116 @@ test('AGY Ultra 5x/20x tierId detection, anti-downgrade, and Codex Pro Max forma
   } finally {
     fs.rmSync(tmp, { recursive: true, force: true });
   }
+});
+
+test('proxy-aware fetch, POSIX UID ps filter, non-silent warnings, and CLI-only fallback', async () => {
+  const http = require('node:http');
+  const zlib = require('node:zlib');
+  const rp = qw._resolveProxyUrl;
+  assert.equal(rp('https://cloudcode-pa.googleapis.com/v1', { HTTPS_PROXY: 'http://127.0.0.1:7860' })?.href, 'http://127.0.0.1:7860/');
+  assert.equal(rp('https://cloudcode-pa.googleapis.com/v1', { HTTPS_PROXY: '127.0.0.1:7860' })?.href, 'http://127.0.0.1:7860/');
+  assert.equal(rp('http://127.0.0.1:9999/test', { HTTP_PROXY: 'http://127.0.0.1:7860' }), null);
+  assert.equal(rp('https://localhost:443/test', { HTTPS_PROXY: 'http://127.0.0.1:7860' }), null);
+  assert.equal(rp('https://[::1]:443/test', { HTTPS_PROXY: 'http://127.0.0.1:7860' }), null);
+  assert.equal(rp('https://cloudcode-pa.googleapis.com/v1', { HTTPS_PROXY: 'http://127.0.0.1:7860', NO_PROXY: '.googleapis.com' }), null);
+  assert.equal(rp('https://api.example:8443/v1', { HTTPS_PROXY: 'http://127.0.0.1:7860', NO_PROXY: 'api.example:8443' }), null);
+  assert.equal(rp('https://api.example:443/v1', { HTTPS_PROXY: 'http://127.0.0.1:7860', NO_PROXY: 'api.example:8443' })?.href, 'http://127.0.0.1:7860/');
+  assert.equal(rp('https://cloudcode-pa.googleapis.com/v1', { HTTPS_PROXY: 'socks5://127.0.0.1:7891' }), null);
+  const spawned = [];
+  const uidSpawn = qw._createPosixUidSpawn(1042, (cmd, args) => { spawned.push([cmd, args]); return 'ok'; });
+  assert.equal(uidSpawn('ps', ['-ax', '-o', 'pid=,command=']), 'ok');
+  assert.equal(uidSpawn('lsof', ['-nP', '-iTCP']), 'ok');
+  assert.deepEqual(spawned, [['ps', ['-x', '-U', '1042', '-o', 'pid=,command=']], ['lsof', ['-nP', '-iTCP']]]);
+  let seenAuth = '', seenUrl = '', seenBody = '', connectAuth = '', seenHello = null;
+  const codecs = { gzip: zlib.gzipSync, deflate: zlib.deflateSync, br: zlib.brotliCompressSync };
+  const proxySrv = http.createServer((req, res) => {
+    seenAuth = req.headers['proxy-authorization'] || '';
+    seenUrl = req.url || '';
+    if (seenUrl.includes('/hang')) return;
+    const chunks = [];
+    req.on('data', (c) => chunks.push(c));
+    req.on('end', () => {
+      seenBody = Buffer.concat(chunks).toString('utf8');
+      const raw = JSON.stringify({ ok: true, url: seenUrl });
+      const enc = Object.keys(codecs).find((k) => seenUrl.endsWith('/' + k));
+      res.writeHead(200, enc ? { 'content-type': 'application/json', 'content-encoding': enc } : { 'content-type': 'application/json' });
+      res.end(enc ? codecs[enc](raw) : raw);
+    });
+  });
+  proxySrv.on('connect', (req, sock) => {
+    connectAuth = req.headers['proxy-authorization'] || '';
+    if (req.url === 'reject407.invalid:443') return sock.end('HTTP/1.1 407 Proxy Auth Required\r\n\r\n');
+    if (req.url === 'head.invalid:443') return sock.end('HTTP/1.1 200 Connection Established\r\n\r\nNOT_TLS_HEAD');
+    sock.write('HTTP/1.1 200 Connection Established\r\n\r\n');
+    sock.once('data', (c) => { seenHello = c; sock.destroy(); });
+  });
+  await new Promise((r) => proxySrv.listen(0, '127.0.0.1', r));
+  const port = proxySrv.address().port;
+  try {
+    let baseCalls = 0;
+    const expectedAuth = 'Basic ' + Buffer.from('u:p').toString('base64');
+    const pUrl = `http://u:p@127.0.0.1:${port}`;
+    const pFetch = qw._createProxyAwareFetch({ HTTP_PROXY: pUrl, HTTPS_PROXY: pUrl, NO_PROXY: 'bypass.example' }, async () => {
+      baseCalls += 1;
+      return new Response('direct', { status: 200 });
+    });
+    const res1 = await pFetch('http://api.example/v1', { method: 'POST', headers: { 'x-test': '1' }, body: '{"a":1}' });
+    assert.equal(res1.status, 200);
+    assert.deepEqual(await res1.json(), { ok: true, url: 'http://api.example/v1' });
+    assert.equal(seenUrl, 'http://api.example/v1');
+    assert.equal(seenBody, '{"a":1}');
+    assert.equal(seenAuth, expectedAuth);
+    assert.equal(baseCalls, 0);
+    for (const enc of ['gzip', 'deflate', 'br']) {
+      const zr = await pFetch(`http://api.example/${enc}`);
+      assert.equal(zr.headers.get('content-encoding'), null);
+      assert.deepEqual(await zr.json(), { ok: true, url: `http://api.example/${enc}` });
+    }
+    assert.equal(await (await pFetch('http://bypass.example/v1')).text(), 'direct');
+    assert.equal(baseCalls, 1);
+    const ac = new AbortController();
+    ac.abort(new Error('pre-aborted'));
+    await assert.rejects(() => pFetch('http://api.example/v1', { signal: ac.signal }), /pre-aborted/);
+    await assert.rejects(() => pFetch('http://api.example/hang', { signal: AbortSignal.timeout(40) }), /abort|timeout/i);
+    await assert.rejects(() => pFetch('https://reject407.invalid/v1'), /Proxy CONNECT failed: HTTP 407/);
+    await assert.rejects(() => pFetch('https://head.invalid/v1'), /packet length too long|wrong version|SSL|TLS/i);
+    await assert.rejects(() => pFetch('https://tunnel.invalid/v1'), /socket|ECONNRESET|disconnected|closed/i);
+    assert.equal(connectAuth, expectedAuth);
+    assert.ok(Buffer.isBuffer(seenHello) && seenHello[0] === 0x16 && seenHello.includes(Buffer.from('tunnel.invalid')));
+  } finally { proxySrv.close(); }
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'qw-warn-'));
+  try {
+    const home = path.join(tmp, 'h');
+    const secretEmail = 'private.user@example.com';
+    const acctKey = qw.agyAccountKey(secretEmail);
+    const oFile = path.join(home, '.gemini', 'antigravity-cli', 'antigravity-oauth-token');
+    fs.mkdirSync(path.dirname(oFile), { recursive: true });
+    fs.writeFileSync(oFile, JSON.stringify({ id_token_email: secretEmail, token: { access_token: 't', refresh_token: 'r' } }));
+    const t0 = 1797600000;
+    const resetIso = new Date((t0 + 259200) * 1000).toISOString();
+    const warnings = [];
+    const res = await qw.collectAgyQuotaWindows({
+      homeDir: home, stateDir: path.join(tmp, 's'), platform: 'linux', nowMs: t0 * 1000,
+      env: { HOME: home, USERPROFILE: home, TOKEN_MONITOR_QUOTA_CLI_FALLBACK: '1' },
+      warn: (m) => warnings.push(m),
+      oauthMod: { _officialOAuthClient: () => ({ clientId: 'c', clientSecret: 's' }), fetchRemoteSnapshot: async () => { throw new Error('The operation was aborted due to timeout'); } },
+      probeMod: { probe: async () => { throw Object.assign(new Error('not running'), { status: 'notConfigured' }); } },
+      cliQuotaMod: { readAntigravityCliQuota: async () => ({ accountPlan: 'Google AI Ultra', windows: [{ kind: 'weekly', name: 'Gemini Models', remainingFraction: 0.4, resetTime: resetIso }] }) }
+    });
+    assert.equal(warnings.length, 1);
+    assert.ok(warnings[0].includes(acctKey) && warnings[0].includes('HTTPS_PROXY') && !warnings[0].includes(secretEmail));
+    assert.equal(res.windows.length, 1);
+    assert.equal(res.windows[0].source, 'cli');
+    assert.equal(res.windows[0].accountKey, acctKey);
+    const rpcWarnings = [];
+    await qw.collectAgyQuotaWindows({
+      homeDir: home, stateDir: path.join(tmp, 's2'), platform: 'linux', nowMs: (t0 + 120) * 1000,
+      env: { HOME: home, USERPROFILE: home },
+      warn: (m) => rpcWarnings.push(m),
+      oauthMod: { _officialOAuthClient: () => ({ clientId: 'c', clientSecret: 's' }), fetchRemoteSnapshot: async () => ({ accountEmail: secretEmail, accountPlan: 'Pro', windows: [] }) },
+      probeMod: { probe: async () => { throw Object.assign(new Error('Antigravity LS missing --csrf_token'), { status: 'unavailable' }); } }
+    });
+    assert.equal(rpcWarnings.length, 1);
+    assert.ok(rpcWarnings[0].includes('agy rpc probe failed (local)') && rpcWarnings[0].includes('Antigravity LS missing --csrf_token') && !rpcWarnings[0].includes('HTTPS_PROXY'));
+  } finally { fs.rmSync(tmp, { recursive: true, force: true }); }
 });

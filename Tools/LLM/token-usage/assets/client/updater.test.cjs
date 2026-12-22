@@ -1,5 +1,4 @@
 'use strict';
-
 const test = require('node:test');
 const assert = require('node:assert/strict');
 const crypto = require('node:crypto');
@@ -9,7 +8,6 @@ const os = require('node:os');
 const path = require('node:path');
 const zlib = require('node:zlib');
 const { spawn } = require('node:child_process');
-
 const updater = require('./updater.cjs');
 
 function spawnAsync(cmd, args, options = {}) {
@@ -79,12 +77,8 @@ async function startMockUpdateServer(handler) {
 test('canonical bundle version hash is deterministic with pure ASCII sort and ignores non-managed files', (t) => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'updater-hash-test-'));
   t.after(() => fs.rmSync(root, { recursive: true, force: true }));
-
-  // Missing required agy-accounts.cjs -> null
   fs.writeFileSync(path.join(root, 'run.cjs'), "'use strict';\n");
   assert.equal(updater.computeLocalClientVersion(root), null);
-
-  // Add required + ASCII ordering edge cases: '-' (45) < '.' (46) < '_' (95)
   const files = {
     'run.cjs': "'use strict'; // run\n",
     'agy-accounts.cjs': "'use strict'; // agy\n",
@@ -93,22 +87,18 @@ test('canonical bundle version hash is deterministic with pure ASCII sort and ig
     'a.b.cjs': "'use strict'; // dot\n"
   };
   seedClientDir(root, files);
-
-  // Non-managed files & dirs must be ignored completely
   fs.writeFileSync(path.join(root, '.env'), 'TOKEN_MONITOR_SECRET=ignored\n');
   fs.writeFileSync(path.join(root, 'package.json'), '{"name":"agent"}\n');
   fs.writeFileSync(path.join(root, '.run.cjs.tmp.123.abc'), 'temp');
   fs.writeFileSync(path.join(root, '.hidden.cjs'), 'hidden');
   fs.writeFileSync(path.join(root, 'UPPER.cjs'), 'upper');
   fs.mkdirSync(path.join(root, 'subdir.cjs'));
-
   const expectedOrder = ['a-b.cjs', 'a.b.cjs', 'a_b.cjs', 'agy-accounts.cjs', 'run.cjs'];
   const canonicalText = expectedOrder.map((name) => {
     const hash = crypto.createHash('sha256').update(Buffer.from(files[name], 'utf8')).digest('hex');
     return `${name}:${hash}\n`;
   }).join('');
   const expectedVersion = crypto.createHash('sha256').update(canonicalText, 'utf8').digest('hex').slice(0, 16);
-
   const bundle = updater.scanLocalClientBundle(root);
   assert.deepEqual(bundle.names, expectedOrder);
   assert.equal(bundle.version, expectedVersion);
@@ -123,7 +113,6 @@ test('no-op fast path, TOKEN_MONITOR_AUTO_UPDATE=0 opt-out, and --dry-run/--acco
     updater.resetMemoryState(stateDir);
     fs.rmSync(root, { recursive: true, force: true });
   });
-
   seedClientDir(root, {
     'run.cjs': "'use strict';\n",
     'agy-accounts.cjs': "'use strict';\n"
@@ -134,8 +123,6 @@ test('no-op fast path, TOKEN_MONITOR_AUTO_UPDATE=0 opt-out, and --dry-run/--acco
     fetchCalls += 1;
     throw new Error('fetch must not be called');
   };
-
-  // Matching version -> instant up_to_date
   const r1 = await updater.maybeUpdate({
     root,
     stateDir,
@@ -147,8 +134,6 @@ test('no-op fast path, TOKEN_MONITOR_AUTO_UPDATE=0 opt-out, and --dry-run/--acco
     argv: []
   });
   assert.equal(r1.status, 'up_to_date');
-
-  // Opt-out via TOKEN_MONITOR_AUTO_UPDATE=0
   const r2 = await updater.maybeUpdate({
     root,
     stateDir,
@@ -160,8 +145,6 @@ test('no-op fast path, TOKEN_MONITOR_AUTO_UPDATE=0 opt-out, and --dry-run/--acco
     argv: []
   });
   assert.equal(r2.status, 'disabled');
-
-  // Skip via --dry-run, --dryRun, and --accounts
   for (const flag of ['--dry-run', '--dryRun', '--accounts']) {
     const r = await updater.maybeUpdate({
       root,
@@ -175,8 +158,6 @@ test('no-op fast path, TOKEN_MONITOR_AUTO_UPDATE=0 opt-out, and --dry-run/--acco
     });
     assert.equal(r.status, 'disabled', `flag ${flag} must disable updater`);
   }
-
-  // Invalid / omitted ackVersion -> ignored
   const r3 = await updater.maybeUpdate({
     root,
     stateDir,
@@ -188,7 +169,6 @@ test('no-op fast path, TOKEN_MONITOR_AUTO_UPDATE=0 opt-out, and --dry-run/--acco
     argv: []
   });
   assert.equal(r3.status, 'ignored');
-
   assert.equal(fetchCalls, 0);
   assert.equal(fs.existsSync(path.join(stateDir, 'update-state.json')), false);
 });
@@ -200,8 +180,6 @@ test('happy-path gzipped /api/client-update verifies SHA-256, runs staged check 
     updater.resetMemoryState(stateDir);
     fs.rmSync(root, { recursive: true, force: true });
   });
-
-  // Initial v1 files + preserved non-managed files
   const v1Files = {
     'run.cjs': "'use strict'; module.exports = { ver: 1 };\n",
     'agy-accounts.cjs': "'use strict'; module.exports = { ver: 1 };\n",
@@ -212,10 +190,7 @@ test('happy-path gzipped /api/client-update verifies SHA-256, runs staged check 
   fs.writeFileSync(path.join(root, 'package.json'), '{"name":"keep-pkg"}\n');
   fs.mkdirSync(stateDir, { recursive: true });
   fs.writeFileSync(path.join(stateDir, 'keep-state.json'), '{"ok":true}\n');
-
   const v1Version = updater.computeLocalClientVersion(root);
-
-  // Release v2: updates run.cjs & agy-accounts.cjs, adds helper.cjs & sample.test.cjs, removes legacy.cjs
   const v2Files = {
     'run.cjs': "'use strict'; const h = require('./helper.cjs'); module.exports = { ver: 2, tag: h.tag };\n",
     'agy-accounts.cjs': "'use strict'; module.exports = { ver: 2 };\n",
@@ -233,7 +208,6 @@ test('happy-path gzipped /api/client-update verifies SHA-256, runs staged check 
     ].join('\n') + '\n'
   };
   const payload = makeReleasePayload(v2Files);
-
   const seenRequests = [];
   let respond304 = true;
   const server = await startMockUpdateServer((req, res) => {
@@ -257,8 +231,6 @@ test('happy-path gzipped /api/client-update verifies SHA-256, runs staged check 
     res.end(gz);
   });
   t.after(() => server.close());
-
-  // First call hits 304 Not Modified -> no mutation, no cooldown
   const res304 = await updater.maybeUpdate({
     root,
     stateDir,
@@ -273,8 +245,6 @@ test('happy-path gzipped /api/client-update verifies SHA-256, runs staged check 
   });
   assert.equal(res304.status, 'not_modified');
   assert.equal(updater.computeLocalClientVersion(root), v1Version);
-
-  // Second call downloads gzipped v2 -> verifies, tests, backs up, swaps
   let restartEvent = null;
   const resUpdate = await updater.maybeUpdate({
     root,
@@ -293,7 +263,6 @@ test('happy-path gzipped /api/client-update verifies SHA-256, runs staged check 
       return { restarted: true, mode: 'test-stub' };
     }
   });
-
   assert.equal(resUpdate.status, 'updated');
   assert.equal(resUpdate.previousVersion, v1Version);
   assert.equal(resUpdate.version, payload.version);
@@ -305,15 +274,11 @@ test('happy-path gzipped /api/client-update verifies SHA-256, runs staged check 
     prevVersion: v1Version,
     nextVersion: payload.version
   });
-
-  // Verify request headers sent to /api/client-update
   assert.equal(seenRequests.length, 2);
   assert.equal(seenRequests[1].url, '/api/client-update');
   assert.equal(seenRequests[1].auth, 'Bearer test-token-123');
   assert.match(seenRequests[1].acceptEncoding || '', /gzip/);
   assert.equal(seenRequests[1].ifNoneMatch, `W/"${v1Version}"`);
-
-  // Verify live files swapped & untouched files preserved
   assert.equal(updater.computeLocalClientVersion(root), payload.version);
   assert.equal(fs.readFileSync(path.join(root, 'run.cjs'), 'utf8'), v2Files['run.cjs']);
   assert.equal(fs.readFileSync(path.join(root, 'helper.cjs'), 'utf8'), v2Files['helper.cjs']);
@@ -321,15 +286,11 @@ test('happy-path gzipped /api/client-update verifies SHA-256, runs staged check 
   assert.equal(fs.readFileSync(path.join(root, '.env'), 'utf8'), 'TOKEN_MONITOR_SECRET=keep-me\n');
   assert.equal(fs.readFileSync(path.join(root, 'package.json'), 'utf8'), '{"name":"keep-pkg"}\n');
   assert.equal(fs.readFileSync(path.join(stateDir, 'keep-state.json'), 'utf8'), '{"ok":true}\n');
-
-  // Verify backup & manifest created
   const backupDir = path.join(stateDir, 'update-backup');
   assert.equal(fs.readFileSync(path.join(backupDir, 'run.cjs'), 'utf8'), v1Files['run.cjs']);
   assert.equal(fs.readFileSync(path.join(backupDir, 'legacy.cjs'), 'utf8'), v1Files['legacy.cjs']);
   const backupManifest = JSON.parse(fs.readFileSync(path.join(backupDir, 'manifest.json'), 'utf8'));
   assert.equal(backupManifest.version, v1Version);
-
-  // Verify update-state.json has pendingVerify: true
   const state = updater.readUpdateState(stateDir);
   assert.equal(state.pendingVerify, true);
   assert.equal(state.bootAttempts, 0);
@@ -337,8 +298,6 @@ test('happy-path gzipped /api/client-update verifies SHA-256, runs staged check 
   assert.equal(state.targetVersion, payload.version);
   assert.deepEqual(state.appliedFiles, Object.keys(v2Files).sort(updater.asciiCompare));
   assert.deepEqual(state.backupFiles, Object.keys(v1Files).sort(updater.asciiCompare));
-
-  // Verify no leftover staging directories in stateDir
   const leftoverStaging = fs.readdirSync(stateDir).filter((n) => n.startsWith('update-staging-'));
   assert.deepEqual(leftoverStaging, []);
 });
@@ -348,7 +307,6 @@ test('tamper, path traversal, missing required files, high minNodeMajor, syntax 
     'run.cjs': "'use strict'; module.exports = { v: 1 };\n",
     'agy-accounts.cjs': "'use strict'; module.exports = { v: 1 };\n"
   };
-
   const cases = [
     {
       name: 'bad file sha256',
@@ -441,7 +399,6 @@ test('tamper, path traversal, missing required files, high minNodeMajor, syntax 
       }
     }
   ];
-
   for (const tc of cases) {
     const root = fs.mkdtempSync(path.join(os.tmpdir(), 'updater-reject-test-'));
     const stateDir = path.join(root, 'state');
@@ -452,7 +409,6 @@ test('tamper, path traversal, missing required files, high minNodeMajor, syntax 
     seedClientDir(root, baseV1);
     const localVersion = updater.computeLocalClientVersion(root);
     const { ackVersion, body } = tc.buildPayload();
-
     let serverHits = 0;
     const server = await startMockUpdateServer((req, res) => {
       serverHits += 1;
@@ -460,7 +416,6 @@ test('tamper, path traversal, missing required files, high minNodeMajor, syntax 
       res.end(body);
     });
     t.after(() => server.close());
-
     let fakeNow = 1_700_000_000_000;
     const r1 = await updater.maybeUpdate({
       root,
@@ -477,16 +432,12 @@ test('tamper, path traversal, missing required files, high minNodeMajor, syntax 
     assert.equal(r1.status, 'rejected', `${tc.name} must be rejected`);
     assert.equal(r1.reason, tc.expectedReason, `${tc.name} mismatch`);
     assert.equal(serverHits, 1);
-
-    // Live files must be completely untouched and no staging dir left behind
     assert.equal(updater.computeLocalClientVersion(root), localVersion, `${tc.name} must not modify live files`);
     assert.equal(fs.readFileSync(path.join(root, 'run.cjs'), 'utf8'), baseV1['run.cjs']);
     const leftover = fs.existsSync(stateDir)
       ? fs.readdirSync(stateDir).filter((n) => n.startsWith('update-staging-'))
       : [];
     assert.deepEqual(leftover, [], `${tc.name} must clean up staging dir`);
-
-    // Cooldown recorded -> immediate retry must NOT hit server
     const state = updater.readUpdateState(stateDir);
     assert.equal(state.failedVersions[ackVersion]?.reason, tc.expectedReason);
     const r2 = await updater.maybeUpdate({
@@ -503,8 +454,6 @@ test('tamper, path traversal, missing required files, high minNodeMajor, syntax 
     });
     assert.equal(r2.status, 'cooldown');
     assert.equal(serverHits, 1, `${tc.name} cooldown must prevent repeated fetches`);
-
-    // After 6h cooldown expires -> allowed to retry
     fakeNow += updater.COOLDOWN_MS + 1000;
     const r3 = await updater.maybeUpdate({
       root,
@@ -530,7 +479,6 @@ test('crash-loop auto-rollback restores backup on 3rd boot, removes newly added 
     updater.resetMemoryState(stateDir);
     fs.rmSync(root, { recursive: true, force: true });
   });
-
   const v1Files = {
     'run.cjs': "'use strict'; module.exports = { ver: 'v1-good' };\n",
     'agy-accounts.cjs': "'use strict'; module.exports = { ver: 'v1-good' };\n",
@@ -541,17 +489,14 @@ test('crash-loop auto-rollback restores backup on 3rd boot, removes newly added 
     'agy-accounts.cjs': "'use strict'; module.exports = { ver: 'v2-crash' };\n",
     'v2-extra.cjs': "'use strict'; module.exports = { extra: true };\n"
   };
-
   seedClientDir(root, v1Files);
   const v1Version = updater.computeLocalClientVersion(root);
   const payload = makeReleasePayload(v2Files);
-
   const server = await startMockUpdateServer((req, res) => {
     res.writeHead(200, { 'content-type': 'application/json' });
     res.end(JSON.stringify(payload));
   });
   t.after(() => server.close());
-
   const applyRes = await updater.maybeUpdate({
     root,
     stateDir,
@@ -567,20 +512,14 @@ test('crash-loop auto-rollback restores backup on 3rd boot, removes newly added 
   assert.equal(updater.computeLocalClientVersion(root), payload.version);
   assert.equal(fs.existsSync(path.join(root, 'v2-extra.cjs')), true);
   assert.equal(fs.existsSync(path.join(root, 'old-only.cjs')), false);
-
-  // Boot 1 -> increments bootAttempts to 1
   const b1 = updater.checkBootHealthAndRollback({ root, stateDir, restart: false, log: () => {} });
   assert.equal(b1.action, 'verify');
   assert.equal(b1.bootAttempts, 1);
   assert.equal(updater.readUpdateState(stateDir).bootAttempts, 1);
-
-  // Boot 2 -> increments bootAttempts to 2
   const b2 = updater.checkBootHealthAndRollback({ root, stateDir, restart: false, log: () => {} });
   assert.equal(b2.action, 'verify');
   assert.equal(b2.bootAttempts, 2);
   assert.equal(updater.readUpdateState(stateDir).bootAttempts, 2);
-
-  // Boot 3 -> bootAttempts 3 (> 2) -> restores v1 backup, deletes v2-extra.cjs, records crash_rollback, triggers restart
   let rollbackRestart = null;
   const b3 = updater.checkBootHealthAndRollback({
     root,
@@ -597,20 +536,14 @@ test('crash-loop auto-rollback restores backup on 3rd boot, removes newly added 
   assert.equal(rollbackRestart.reason, 'rollback');
   assert.equal(rollbackRestart.prevVersion, payload.version);
   assert.equal(rollbackRestart.nextVersion, v1Version);
-
-  // Verify live files restored to v1 byte-for-byte
   assert.equal(updater.computeLocalClientVersion(root), v1Version);
   assert.equal(fs.readFileSync(path.join(root, 'run.cjs'), 'utf8'), v1Files['run.cjs']);
   assert.equal(fs.readFileSync(path.join(root, 'old-only.cjs'), 'utf8'), v1Files['old-only.cjs']);
   assert.equal(fs.existsSync(path.join(root, 'v2-extra.cjs')), false);
-
-  // Verify state cleared pendingVerify & recorded crash_rollback cooldown
   const stateAfter = updater.readUpdateState(stateDir);
   assert.equal(stateAfter.pendingVerify, false);
   assert.equal(stateAfter.bootAttempts, 0);
   assert.equal(stateAfter.failedVersions[payload.version]?.reason, 'crash_rollback');
-
-  // Verify subsequent maybeUpdate for crashed version is blocked by cooldown (0 fetches)
   const retryRes = await updater.maybeUpdate({
     root,
     stateDir,
@@ -634,7 +567,6 @@ test('markUpdateHealthy clears pendingVerify once on matching version and perfor
     updater.resetMemoryState(stateDir);
     fs.rmSync(root, { recursive: true, force: true });
   });
-
   const v1 = '1111111111111111';
   const v2 = '2222222222222222';
   updater.writeUpdateState(stateDir, {
@@ -645,26 +577,19 @@ test('markUpdateHealthy clears pendingVerify once on matching version and perfor
     appliedFiles: ['agy-accounts.cjs', 'run.cjs'],
     backupFiles: ['agy-accounts.cjs', 'run.cjs']
   });
-
-  // Old process race guard: v1 must NOT clear pendingVerify for v2
   const wrongVer = updater.markUpdateHealthy({ stateDir, version: v1 });
   assert.equal(wrongVer.cleared, false);
   assert.equal(updater.readUpdateState(stateDir).pendingVerify, true);
-
-  // New process (v2) gets first 200 ACK -> clears pendingVerify & bootAttempts ONCE
   const cleared = updater.markUpdateHealthy({ stateDir, version: v2, now: () => 1_700_000_005_000 });
   assert.equal(cleared.cleared, true);
   const state = updater.readUpdateState(stateDir);
   assert.equal(state.pendingVerify, false);
   assert.equal(state.bootAttempts, 0);
   assert.equal(state.verifiedAt, 1_700_000_005_000);
-
-  // Backdate mtime to prove subsequent ticks do 0 disk writes
   const stateFile = path.join(stateDir, 'update-state.json');
   const oldMtime = new Date(Date.now() - 120_000);
   fs.utimesSync(stateFile, oldMtime, oldMtime);
   const mtimeBefore = fs.statSync(stateFile).mtimeMs;
-
   for (let i = 0; i < 5; i += 1) {
     const noop = updater.markUpdateHealthy({ stateDir, version: v2 });
     assert.equal(noop.cleared, false);
@@ -679,8 +604,6 @@ test('cross-platform restart strategy detects once, systemd, launchd, and Window
   assert.equal(updater.detectRestartMode({ isOnce: false, platform: 'darwin', env: { XPC_SERVICE_NAME: '0' } }), 'respawn');
   assert.equal(updater.detectRestartMode({ isOnce: false, platform: 'win32', env: { INVOCATION_ID: 'abc' } }), 'respawn');
   assert.equal(updater.detectRestartMode({ isOnce: false, platform: 'linux', env: {} }), 'respawn');
-
-  // systemd exits cleanly with 0 without spawning a child
   let exitCode = null;
   let spawned = null;
   const sysRes = updater.executeRestart({
@@ -696,8 +619,6 @@ test('cross-platform restart strategy detects once, systemd, launchd, and Window
   assert.equal(sysRes.mode, 'systemd');
   assert.equal(exitCode, 0);
   assert.equal(spawned, null);
-
-  // Windows detached respawn passes TOKEN_MONITOR_UPDATE_RESPAWN_DELAY_MS=2000, unrefs, and exits 0
   exitCode = null;
   let unrefCalled = false;
   let spawnCall = null;
@@ -724,8 +645,6 @@ test('cross-platform restart strategy detects once, systemd, launchd, and Window
   assert.equal(spawnCall.opts.stdio, 'ignore');
   assert.equal(spawnCall.opts.windowsHide, true);
   assert.equal(spawnCall.opts.env.TOKEN_MONITOR_UPDATE_RESPAWN_DELAY_MS, '2000');
-
-  // --once mode logs only and neither spawns nor exits early
   exitCode = null;
   spawned = null;
   const logs = [];
@@ -748,8 +667,6 @@ test('cross-platform restart strategy detects once, systemd, launchd, and Window
 test('run.cjs end-to-end --once integration awaits update inside fetch ACK, honors respawn delay, and clears pendingVerify on next boot', async (t) => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'updater-e2e-run-'));
   t.after(() => fs.rmSync(root, { recursive: true, force: true }));
-
-  // Minimal mock dotenv + mock token-monitor inside temp root (zero external deps!)
   const mockDotenv = path.join(root, 'node_modules/dotenv');
   const mockTm = path.join(root, 'node_modules/token-monitor');
   fs.mkdirSync(mockDotenv, { recursive: true });
@@ -776,31 +693,25 @@ test('run.cjs end-to-end --once integration awaits update inside fetch ACK, hono
       process.exit(0);
     })().catch((err) => { console.error(err); process.exit(1); });
   `);
-
-  // Copy real run.cjs and updater.cjs + minimal agy-accounts.cjs v1
   const realRunContent = fs.readFileSync(path.join(__dirname, 'run.cjs'), 'utf8');
   const realUpdaterContent = fs.readFileSync(path.join(__dirname, 'updater.cjs'), 'utf8');
   const agyV1 = "'use strict'; module.exports = { startAuthWatcher() {}, enrichIngestPayload(p) { return p; }, summarizeLocalAccounts() { return []; } };\n";
   const agyV2 = "'use strict'; /* v2 */ module.exports = { startAuthWatcher() {}, enrichIngestPayload(p) { return p; }, summarizeLocalAccounts() { return []; }, versionTag: 'v2' };\n";
-
   seedClientDir(root, {
     'run.cjs': realRunContent,
     'updater.cjs': realUpdaterContent,
     'agy-accounts.cjs': agyV1
   });
   const v1Version = updater.computeLocalClientVersion(root);
-
   const v2Payload = makeReleasePayload({
     'run.cjs': realRunContent,
     'updater.cjs': realUpdaterContent,
     'agy-accounts.cjs': agyV2,
     'smoke.test.cjs': "const test = require('node:test'); const assert = require('node:assert/strict'); test('v2 agy tag', () => assert.equal(require('./agy-accounts.cjs').versionTag, 'v2'));\n"
   });
-
   let advertisedVersion = v1Version;
   let updateDownloadCount = 0;
   let lastAuthSeen = null;
-
   const server = await startMockUpdateServer((req, res) => {
     if (req.method === 'POST' && req.url === '/api/ingest') {
       req.resume();
@@ -830,7 +741,6 @@ test('run.cjs end-to-end --once integration awaits update inside fetch ACK, hono
     res.end();
   });
   t.after(() => server.close());
-
   const home = path.join(root, 'home');
   fs.mkdirSync(home, { recursive: true });
   const baseEnv = {
@@ -846,8 +756,6 @@ test('run.cjs end-to-end --once integration awaits update inside fetch ACK, hono
   };
   delete baseEnv.TOKEN_MONITOR_AUTO_UPDATE;
   delete baseEnv.TOKEN_MONITOR_STARTUP_JITTER_MS;
-
-  // 1. Matching clientVersion -> 0 requests to /api/client-update
   const run1 = await spawnAsync(process.execPath, [path.join(root, 'run.cjs'), '--once'], {
     cwd: root,
     env: { ...baseEnv, TOKEN_MONITOR_UPDATE_RESPAWN_DELAY_MS: '50' },
@@ -858,8 +766,6 @@ test('run.cjs end-to-end --once integration awaits update inside fetch ACK, hono
   assert.equal(out1.ok, true);
   assert.equal(out1.respawnEnvCleared, true, 'respawn delay env var must be cleared before agent.js runs');
   assert.equal(updateDownloadCount, 0, 'matching clientVersion must not fetch /api/client-update');
-
-  // 2. Hub advertises v2 -> --once awaits update inside fetch ACK even though agent.js calls process.exit(0)!
   advertisedVersion = v2Payload.version;
   const run2 = await spawnAsync(process.execPath, [path.join(root, 'run.cjs'), '--once'], {
     cwd: root,
@@ -871,8 +777,6 @@ test('run.cjs end-to-end --once integration awaits update inside fetch ACK, hono
   assert.equal(lastAuthSeen, 'Bearer e2e-secret');
   assert.equal(updater.computeLocalClientVersion(root), v2Payload.version, 'v2 must be atomically swapped before --once exits');
   assert.equal(updater.readUpdateState(path.join(root, 'state')).pendingVerify, true);
-
-  // 3. Next run boots v2 -> gets 200 ACK -> clears pendingVerify to false with 0 update downloads
   const run3 = await spawnAsync(process.execPath, [path.join(root, 'run.cjs'), '--once'], {
     cwd: root,
     env: baseEnv,
@@ -890,7 +794,6 @@ test('run.cjs triggers crash-loop auto-rollback BEFORE loading broken agy-accoun
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'updater-e2e-rollback-'));
   const stateDir = path.join(root, 'state');
   t.after(() => fs.rmSync(root, { recursive: true, force: true }));
-
   const mockDotenv = path.join(root, 'node_modules/dotenv');
   const mockTm = path.join(root, 'node_modules/token-monitor');
   fs.mkdirSync(mockDotenv, { recursive: true });
@@ -905,14 +808,10 @@ test('run.cjs triggers crash-loop auto-rollback BEFORE loading broken agy-accoun
     const agy = require(${JSON.stringify(path.join(root, 'agy-accounts.cjs'))});
     console.log(JSON.stringify({ agyVer: agy.ver }));
   `);
-
   const realRun = fs.readFileSync(path.join(__dirname, 'run.cjs'), 'utf8');
   const realUpdater = fs.readFileSync(path.join(__dirname, 'updater.cjs'), 'utf8');
   const goodAgy = "'use strict'; module.exports = { ver: 'good-v1', startAuthWatcher() {}, enrichIngestPayload(p) { return p; } };\n";
-  // Broken agy-accounts.cjs terminates process immediately when loaded during applyPreloadPatches!
   const crashingAgy = "'use strict'; process.exit(42);\n";
-
-  // Seed live dir with crashing v2, and backup dir with good v1 + pendingVerify=true
   seedClientDir(root, {
     'run.cjs': realRun,
     'updater.cjs': realUpdater,
@@ -926,7 +825,6 @@ test('run.cjs triggers crash-loop auto-rollback BEFORE loading broken agy-accoun
   });
   const v1Version = updater.computeLocalClientVersion(backupDir);
   const v2Version = updater.computeLocalClientVersion(root);
-
   updater.writeUpdateState(stateDir, {
     pendingVerify: true,
     bootAttempts: 0,
@@ -936,7 +834,6 @@ test('run.cjs triggers crash-loop auto-rollback BEFORE loading broken agy-accoun
     backupFiles: ['agy-accounts.cjs', 'run.cjs', 'updater.cjs'],
     appliedAt: Date.now()
   });
-
   const home = path.join(root, 'home');
   fs.mkdirSync(home, { recursive: true });
   const baseEnv = {
@@ -951,18 +848,12 @@ test('run.cjs triggers crash-loop auto-rollback BEFORE loading broken agy-accoun
   };
   delete baseEnv.TOKEN_MONITOR_AUTO_UPDATE;
   delete baseEnv.TOKEN_MONITOR_STARTUP_JITTER_MS;
-
-  // Boot 1 -> crashes in agy-accounts.cjs with exit code 42 (bootAttempts becomes 1)
   const b1 = await spawnAsync(process.execPath, [path.join(root, 'run.cjs'), '--once'], { cwd: root, env: baseEnv, timeout: 10_000 });
   assert.equal(b1.status, 42);
   assert.equal(updater.readUpdateState(stateDir).bootAttempts, 1);
-
-  // Boot 2 -> crashes in agy-accounts.cjs with exit code 42 (bootAttempts becomes 2)
   const b2 = await spawnAsync(process.execPath, [path.join(root, 'run.cjs'), '--once'], { cwd: root, env: baseEnv, timeout: 10_000 });
   assert.equal(b2.status, 42);
   assert.equal(updater.readUpdateState(stateDir).bootAttempts, 2);
-
-  // Boot 3 -> rolls back BEFORE loading agy-accounts.cjs, re-runs restored good-v1, exits 0!
   const b3 = await spawnAsync(process.execPath, [path.join(root, 'run.cjs'), '--once'], { cwd: root, env: baseEnv, timeout: 15_000 });
   assert.equal(b3.status, 0, b3.stderr);
   const parsed = JSON.parse(b3.stdout.trim());
@@ -980,7 +871,6 @@ test('staged test runner scrubs live TOKEN_MONITOR_* secrets & opts (including A
     updater.resetMemoryState(stateDir);
     fs.rmSync(root, { recursive: true, force: true });
   });
-
   const realAgy = fs.readFileSync(path.join(__dirname, 'agy-accounts.cjs'), 'utf8');
   const realAgyTest = fs.readFileSync(path.join(__dirname, 'agy-accounts.test.cjs'), 'utf8');
   seedClientDir(root, {
@@ -988,7 +878,6 @@ test('staged test runner scrubs live TOKEN_MONITOR_* secrets & opts (including A
     'agy-accounts.cjs': "'use strict'; module.exports = { v: 1 };\n"
   });
   const v1Version = updater.computeLocalClientVersion(root);
-
   const envCheckTest = [
     "'use strict';",
     "const test = require('node:test');",
@@ -1002,14 +891,12 @@ test('staged test runner scrubs live TOKEN_MONITOR_* secrets & opts (including A
     "  assert.equal(process.env.TZ, 'Asia/Shanghai');",
     '});'
   ].join('\n') + '\n';
-
   const v2Payload = makeReleasePayload({
     'run.cjs': "'use strict'; module.exports = { v: 2 };\n",
     'agy-accounts.cjs': realAgy,
     'agy-accounts.test.cjs': realAgyTest,
     'env-scrub.test.cjs': envCheckTest
   });
-
   const failingPayload = makeReleasePayload({
     'run.cjs': "'use strict'; module.exports = { v: 3 };\n",
     'agy-accounts.cjs': "'use strict';\n",
@@ -1021,14 +908,12 @@ test('staged test runner scrubs live TOKEN_MONITOR_* secrets & opts (including A
       "test('tail diagnostic check', () => { assert.fail('UNIQUE_TAIL_FAILURE_MARKER_9876'); });"
     ].join('\n') + '\n'
   });
-
   let activePayload = v2Payload;
   const server = await startMockUpdateServer((req, res) => {
     res.writeHead(200, { 'content-type': 'application/json' });
     res.end(JSON.stringify(activePayload));
   });
   t.after(() => server.close());
-
   const pollutedEnv = {
     ...process.env,
     TOKEN_MONITOR_AGY_ACCOUNTS_ENABLED: '0',
@@ -1038,8 +923,6 @@ test('staged test runner scrubs live TOKEN_MONITOR_* secrets & opts (including A
     TOKSCALE_CONFIG_DIR: '/tmp/polluted-tokscale-cfg'
   };
   delete pollutedEnv.NODE_TEST_CONTEXT;
-
-  // Real agy-accounts.test.cjs + env-scrub.test.cjs must pass even when caller env has AGY_ACCOUNTS_ENABLED=0 & secrets
   const res = await updater.maybeUpdate({
     root,
     stateDir,
@@ -1053,8 +936,6 @@ test('staged test runner scrubs live TOKEN_MONITOR_* secrets & opts (including A
   });
   assert.equal(res.status, 'updated', `expected updated, got ${JSON.stringify(res)}`);
   assert.equal(updater.computeLocalClientVersion(root), v2Payload.version);
-
-  // Failing staged test with long leading stderr must preserve the tail failure marker in detail
   activePayload = failingPayload;
   const failRes = await updater.maybeUpdate({
     root,

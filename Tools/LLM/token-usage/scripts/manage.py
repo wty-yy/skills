@@ -24,7 +24,7 @@ VERSIONS = json.loads((ASSETS / 'versions.json').read_text(encoding='utf-8'))
 CLIENT_FILE_RE = re.compile(r'^[a-z0-9][a-z0-9._-]*\.cjs$')
 QUOTA_ACCOUNT_ID_RE = re.compile(r'^(?:agy|codex)_[0-9a-f]{12}$')
 CLIENT_RELEASE_MAX_FILES = 16
-CLIENT_RELEASE_MAX_BYTES = 512 * 1024
+CLIENT_RELEASE_MAX_BYTES = 1024 * 1024
 REQUIRED_CLIENT_FILES = ('run.cjs', 'agy-accounts.cjs')
 
 
@@ -310,6 +310,14 @@ def client(args):
         env.update(TOKEN_MONITOR_DEVICE_ID=device, TOKEN_MONITOR_PROJECTS_ENABLED='0',
                    TOKEN_MONITOR_SYNC_SESSION_TITLES='0', TOKEN_MONITOR_LIMITS_ENABLED='0',
                    TOKEN_MONITOR_HISTORY_ENABLED='1', TOKEN_MONITOR_SESSION_USAGE_ARCHIVE_ENABLED='1')
+        proxy_http = (os.environ.get('HTTP_PROXY') or os.environ.get('http_proxy') or '').strip()
+        proxy_https = (os.environ.get('HTTPS_PROXY') or os.environ.get('https_proxy') or '').strip()
+        proxy_no = (os.environ.get('NO_PROXY') or os.environ.get('no_proxy') or '').strip()
+        for pk, pv in [('HTTP_PROXY', proxy_http), ('HTTPS_PROXY', proxy_https)]:
+            if pv and '\n' not in pv and '\r' not in pv and pv.lower().startswith(('http://', 'https://')):
+                env.setdefault(pk, pv)
+        if 'HTTP_PROXY' in env or 'HTTPS_PROXY' in env:
+            env.setdefault('NO_PROXY', proxy_no if (proxy_no and '\n' not in proxy_no and '\r' not in proxy_no) else '127.0.0.1,localhost,::1')
         write(env_file, ''.join(f'{key}={value}\n' for key, value in env.items()), 0o600)
     current_env = read_env(env_file)
     raw_service = args.service
@@ -359,7 +367,7 @@ def client(args):
     unit += unit_section('Service', [
         ('Type', 'simple'), ('WorkingDirectory', str(root).replace('%', '%%')),
         ('Environment', quoted('PATH=' + environment_path)), ('Environment', quoted('TZ=' + args.timezone)),
-        ('Environment', quoted('RAYON_NUM_THREADS=2')),
+        ('Environment', quoted('RAYON_NUM_THREADS=2')), ('Environment', quoted('NODE_USE_ENV_PROXY=1')),
         ('ExecStart', f'{quoted(node)} {quoted(root / "run.cjs")}'), ('Restart', 'always'),
         ('RestartSec', '15'), ('TimeoutStopSec', '15'), ('UMask', '0077'), ('NoNewPrivileges', 'true'),
         ('Nice', '15'), ('IOSchedulingClass', 'idle'), ('IOWeight', '10'),

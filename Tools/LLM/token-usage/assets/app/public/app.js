@@ -206,7 +206,11 @@ const ZH = {
   "Show full month": "显示全月",
   "No usage in this cycle": "该周期暂无用量",
   "Reset to full month": "恢复整月占比",
-  "Invert": "反选"
+  "Invert": "反选",
+  "Observed": "观测于",
+  "Stale": "旧",
+  "ago": "前",
+  "Stale quota reading; usage may have changed since observation": "配额数据已陈旧，期间可能已有新消耗"
 };
 const t = (value) => state.lang === 'zh' ? ZH[value] || value : value;
 
@@ -3339,18 +3343,25 @@ function renderShareScopePills(groups, accounts, nowSec = Math.floor(Date.now() 
       : '';
     const liveBadge = primaryLiveQuotaBadge(a.id, nowSec);
     const remText = liveBadge
-      ? (state.lang === 'zh'
+      ? ((state.lang === 'zh'
         ? `剩 ${formatQuotaPct(liveBadge.remPct)}`
         : `${formatQuotaPct(liveBadge.remPct)} left`)
+        + (liveBadge.isStale ? ` ${liveBadge.staleShortTag}` : ''))
       : '';
     const remHtml = liveBadge
-      ? `<span class="share-quota-rem quota-tone-${liveBadge.tone}">${esc(remText)}</span>`
+      ? `<span class="share-quota-rem quota-tone-${liveBadge.tone}${liveBadge.isStale ? ' is-stale' : ''}">${esc(remText)}</span>`
       : '';
     const titleParts = [formatAccountTitleWithPlan(a.alias, prov, planTag)];
     if (liveBadge) {
       titleParts.push(state.lang === 'zh'
         ? `${liveBadge.kind} ${t('Remaining')} ${liveBadge.remPct.toFixed(1)}% / ${t('Used')} ${liveBadge.pct.toFixed(1)}% (${liveBadge.countdownStr}后重置)`
         : `${liveBadge.kind} ${liveBadge.remPct.toFixed(1)}% ${t('Remaining').toLowerCase()} / ${t('Used')} ${liveBadge.pct.toFixed(1)}% (resets in ${liveBadge.countdownStr})`);
+      if (liveBadge.observedSec > 0) {
+        titleParts.push(formatQuotaObservedText(liveBadge.obsIso, liveBadge.obsAgeStr));
+      }
+      if (liveBadge.isStale) {
+        titleParts.push(t('Stale quota reading; usage may have changed since observation'));
+      }
     }
     const titleText = titleParts.filter(Boolean).join(' · ');
     return `<button type="button" class="share-scope-pill${active ? ' active' : ''}" data-share-scope="${esc(val)}" aria-pressed="${active}" title="${esc(titleText)}"><span class="share-scope-pill-name">${esc(a.alias)}</span>${planHtml}${remHtml}</button>`;
@@ -3380,12 +3391,13 @@ function renderShareScopePills(groups, accounts, nowSec = Math.floor(Date.now() 
       : '';
     const liveBadge = gMeta.singleLive?.badge || null;
     const remText = liveBadge
-      ? (state.lang === 'zh'
+      ? ((state.lang === 'zh'
         ? `剩 ${formatQuotaPct(liveBadge.remPct)}`
         : `${formatQuotaPct(liveBadge.remPct)} left`)
+        + (liveBadge.isStale ? ` ${liveBadge.staleShortTag}` : ''))
       : '';
     const remHtml = liveBadge
-      ? `<span class="share-quota-rem quota-tone-${liveBadge.tone}">${esc(remText)}</span>`
+      ? `<span class="share-quota-rem quota-tone-${liveBadge.tone}${liveBadge.isStale ? ' is-stale' : ''}">${esc(remText)}</span>`
       : '';
     const titleParts = [g.name];
     if (gMeta.acctIds.length > 0) {
@@ -3398,6 +3410,12 @@ function renderShareScopePills(groups, accounts, nowSec = Math.floor(Date.now() 
       titleParts.push(state.lang === 'zh'
         ? `${srcPrefix}${b.kind} ${t('Remaining')} ${b.remPct.toFixed(1)}% / ${t('Used')} ${b.pct.toFixed(1)}% (${b.countdownStr}后重置)`
         : `${srcPrefix}${b.kind} ${b.remPct.toFixed(1)}% ${t('Remaining').toLowerCase()} / ${t('Used')} ${b.pct.toFixed(1)}% (resets in ${b.countdownStr})`);
+      if (b.observedSec > 0) {
+        titleParts.push(formatQuotaObservedText(b.obsIso, b.obsAgeStr));
+      }
+      if (b.isStale) {
+        titleParts.push(t('Stale quota reading; usage may have changed since observation'));
+      }
     }
     const titleAttr = titleParts.length > 1 ? ` title="${esc(titleParts.join(' · '))}"` : '';
     otherPills.push(`<button type="button" class="share-scope-pill${active ? ' active' : ''}" data-share-scope="${esc(val)}" aria-pressed="${active}"${titleAttr}><span class="share-scope-tag">${esc(t('Group'))}</span><span class="share-scope-pill-name">${esc(g.name)}</span>${planHtml}${remHtml}</button>`);
@@ -4010,9 +4028,10 @@ function renderMonthlyShare({ pushHistory = false } = {}) {
     const planTag = accountPlanTag(a);
     const liveBadge = primaryLiveQuotaBadge(a.id, nowSec);
     const remStr = liveBadge
-      ? (state.lang === 'zh'
+      ? ((state.lang === 'zh'
         ? `剩 ${formatQuotaPct(liveBadge.remPct)}`
         : `${formatQuotaPct(liveBadge.remPct)} left`)
+        + (liveBadge.isStale ? ` ${liveBadge.staleShortTag}` : ''))
       : '';
     const label = [formatAccountTitleWithPlan(a.alias, accountProvider(a), planTag), remStr].filter(Boolean).join(' · ');
     return `<option value="account:${esc(a.id)}">${esc(label)}</option>`;
@@ -4021,9 +4040,10 @@ function renderMonthlyShare({ pushHistory = false } = {}) {
     const gMeta = shareGroupMeta(g, nowSec);
     const liveBadge = gMeta.singleLive?.badge || null;
     const remStr = liveBadge
-      ? (state.lang === 'zh'
+      ? ((state.lang === 'zh'
         ? `剩 ${formatQuotaPct(liveBadge.remPct)}`
         : `${formatQuotaPct(liveBadge.remPct)} left`)
+        + (liveBadge.isStale ? ` ${liveBadge.staleShortTag}` : ''))
       : '';
     const label = [g.name, gMeta.planBadge, remStr].filter(Boolean).join(' · ');
     return `<option value="group:${esc(g.id)}">${esc(label)}</option>`;
@@ -4164,6 +4184,8 @@ function getQuotaFormatter(kind) {
       fmt = new Intl.DateTimeFormat(loc, { timeZone: tz, hour: '2-digit', minute: '2-digit', hour12: false });
     } else if (kind === 'shortDate') {
       fmt = new Intl.DateTimeFormat('en-US', { timeZone: tz, month: '2-digit', day: '2-digit' });
+    } else if (kind === 'isoDate') {
+      fmt = new Intl.DateTimeFormat('sv-SE', { timeZone: tz, year: 'numeric', month: '2-digit', day: '2-digit' });
     } else {
       fmt = new Intl.DateTimeFormat('sv-SE', { timeZone: tz, year: 'numeric', month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit', hour12: false });
     }
@@ -4178,6 +4200,11 @@ function formatQuotaClock(sec) {
 
 function formatQuotaShortDate(sec) {
   return getQuotaFormatter('shortDate').format(new Date(sec * 1000));
+}
+
+function formatQuotaIsoDate(sec) {
+  if (!Number.isFinite(sec) || sec <= 0) return '';
+  return getQuotaFormatter('isoDate').format(new Date(sec * 1000));
 }
 
 function formatQuotaIsoDateTime(sec) {
@@ -4199,6 +4226,50 @@ function formatResetCountdown(remainingSec) {
   const h = Math.floor((totalMin % 1440) / 60);
   if (h === 0) return state.lang === 'zh' ? `${d}天` : `${d}d`;
   return state.lang === 'zh' ? `${d}天${h}h` : `${d}d ${h}h`;
+}
+
+function formatObservedAge(ageSec) {
+  return formatResetCountdown(ageSec);
+}
+
+function formatQuotaObservedText(obsIso, obsAgeStr) {
+  if (!obsIso) return '';
+  return state.lang === 'zh'
+    ? `${t('Observed')} ${obsIso} (${obsAgeStr}${t('ago')})`
+    : `${t('Observed')} ${obsIso} (${obsAgeStr} ${t('ago')})`;
+}
+
+function accountHasUsageAfterDate(accountId, obsDate) {
+  if (!accountId || !obsDate) return false;
+  const hist = state.data?.history;
+  if (!hist || typeof hist !== 'object') return false;
+  for (const u of Object.values(hist)) {
+    const rows = u?.accounts?.daily?.[accountId];
+    if (!Array.isArray(rows) || rows.length === 0) continue;
+    for (const entry of rows) {
+      if ((entry?.tokens || 0) > 0 && typeof entry.date === 'string' && entry.date > obsDate) {
+        return true;
+      }
+    }
+  }
+  return false;
+}
+
+function evaluateQuotaObservation(accountId, kind, observedSecRaw, nowSec = Math.floor(Date.now() / 1000)) {
+  const observedSec = Number.isFinite(observedSecRaw) && observedSecRaw > 0 ? observedSecRaw : 0;
+  const obsAgeSec = observedSec > 0 ? Math.max(0, nowSec - observedSec) : 0;
+  const obsDate = observedSec > 0 ? formatQuotaIsoDate(observedSec) : '';
+  const hasUsageAfterObs = Boolean(obsDate && accountHasUsageAfterDate(accountId, obsDate));
+  const isStale = observedSec > 0 && (
+    kind === '5h'
+      ? obsAgeSec >= 3 * 3600
+      : (obsAgeSec >= 24 * 3600 || (obsAgeSec >= 6 * 3600 && hasUsageAfterObs))
+  );
+  const obsAgeStr = observedSec > 0 ? formatObservedAge(obsAgeSec) : '';
+  const obsIso = observedSec > 0 ? formatQuotaIsoDateTime(observedSec) : '';
+  const staleTag = isStale ? (state.lang === 'zh' ? `旧·${obsAgeStr}` : `stale · ${obsAgeStr}`) : '';
+  const staleShortTag = isStale ? (state.lang === 'zh' ? '(旧)' : '(stale)') : '';
+  return { observedSec, obsAgeSec, obsDate, hasUsageAfterObs, isStale, obsAgeStr, obsIso, staleTag, staleShortTag };
 }
 
 function formatCompactQuotaAlias(alias) {
@@ -4568,7 +4639,10 @@ function buildQuotaMoreMenuHtml(overflowEntries) {
     const checkHtml = hasAnyActive
       ? `<span class="quota-more-item-check" aria-hidden="true">${isActive ? ICON_MENU_CHECK : ''}</span>`
       : '';
-    return `<button type="button" class="quota-more-item${isActive ? ' is-active' : ''}" role="menuitem" tabindex="-1" data-profile-quota-account="${esc(accountId)}" data-profile-quota-provider="${esc(meta.provider)}" title="${esc(tip)}">`
+    const staleHtml = primary.isStale
+      ? `<span class="quota-stale-tag">${esc(primary.staleTag)}</span>`
+      : '';
+    return `<button type="button" class="quota-more-item${isActive ? ' is-active' : ''}${primary.isStale ? ' is-stale' : ''}" role="menuitem" tabindex="-1" data-profile-quota-account="${esc(accountId)}" data-profile-quota-provider="${esc(meta.provider)}" title="${esc(tip)}">`
       + `<span class="quota-more-item-main">`
       + `<span class="quota-more-item-head">`
       + `<i class="quota-more-item-dot tone-${primary.tone}" aria-hidden="true"></i>`
@@ -4580,8 +4654,13 @@ function buildQuotaMoreMenuHtml(overflowEntries) {
       + `</span>`
       + `</span>`
       + `<span class="quota-more-item-right">`
+      + `<span class="quota-more-item-stats">`
+      + `<span class="quota-more-item-primary">`
       + `<strong class="quota-more-item-val quota-tone-${primary.tone}">${esc(primary.valPart)}</strong>`
       + `<span class="quota-more-item-reset">· ${esc(primary.countdownStr)}</span>`
+      + `</span>`
+      + staleHtml
+      + `</span>`
       + checkHtml
       + `</span>`
       + `</button>`;
@@ -5096,6 +5175,7 @@ function buildQuotaCycleBands(series, dates, rows, visibleSet, metric, timeZone,
         resetSec: oReset,
         peakUsedTenths: Number.isFinite(obs.u) ? obs.u : null,
         observed: true,
+        observedAtSec: Number.isFinite(obs.o) && obs.o > 0 ? obs.o : 0,
         officialTokens: obs.t || 0,
         officialCost: obs.c || 0,
         officialMembers: obs.m || null,
@@ -5112,6 +5192,7 @@ function buildQuotaCycleBands(series, dates, rows, visibleSet, metric, timeZone,
           resetSec: clampedReset,
           peakUsedTenths: Number.isFinite(obs.u) ? obs.u : null,
           observed: true,
+          observedAtSec: Number.isFinite(obs.o) && obs.o > 0 ? obs.o : 0,
           officialTokens: obs.t || 0,
           officialCost: obs.c || 0,
           officialMembers: obs.m || null,
@@ -5221,6 +5302,9 @@ function buildQuotaCycleBands(series, dates, rows, visibleSet, metric, timeZone,
     const remPct = peakPct !== null
       ? Math.max(0, Math.min(100, 100 - peakPct))
       : null;
+    const isCurrent = b.startSec <= nowSec && nowSec < b.resetSec;
+    const obsInfo = evaluateQuotaObservation(series.a || '', '7d', b.observedAtSec, nowSec);
+    const isStale = isCurrent && obsInfo.isStale;
 
     bands.push({
       ...b,
@@ -5241,7 +5325,14 @@ function buildQuotaCycleBands(series, dates, rows, visibleSet, metric, timeZone,
       rangeLabel: `${formatQuotaShortDate(b.startSec)}–${formatQuotaShortDate(b.resetSec)}`,
       resetLabel: `${formatQuotaShortDate(b.resetSec)} ${formatQuotaClock(b.resetSec)}`,
       resetFullLabel: formatQuotaIsoDateTime(b.resetSec),
-      isCurrent: b.startSec <= nowSec && nowSec < b.resetSec,
+      isCurrent,
+      isStale,
+      observedAtSec: obsInfo.observedSec,
+      obsAgeSec: obsInfo.obsAgeSec,
+      obsAgeStr: obsInfo.obsAgeStr,
+      obsIso: obsInfo.obsIso,
+      staleTag: isStale ? obsInfo.staleTag : '',
+      staleShortTag: isStale ? obsInfo.staleShortTag : '',
       peakPct,
       remPct
     });
@@ -5300,13 +5391,21 @@ function renderQuotaBandsSvg(bands, selectedKey, bandTop, bottom, plotLeft = 50,
     }
     if (interactiveKind && b.xWidth >= 2) {
       const valText = isCost ? money(b.cost) : compact(b.tokens);
+      const isBandStale = Boolean(b.isCurrent && b.isStale);
+      const staleSuffix = isBandStale && b.staleShortTag ? ` ${b.staleShortTag}` : '';
       const remPart = b.remPct !== null
-        ? (state.lang === 'zh' ? ` · 剩 ${Math.round(b.remPct)}%` : ` · ${Math.round(b.remPct)}% left`)
+        ? (state.lang === 'zh' ? ` · 剩 ${Math.round(b.remPct)}%${staleSuffix}` : ` · ${Math.round(b.remPct)}% left${staleSuffix}`)
+        : '';
+      const obsPart = b.observedAtSec > 0
+        ? ` · ${b.isCurrent ? formatQuotaObservedText(b.obsIso, b.obsAgeStr) : `${t('Observed')} ${b.obsIso}`}`
+        : '';
+      const staleWarnPart = isBandStale
+        ? ` · ${t('Stale quota reading; usage may have changed since observation')}`
         : '';
       const actionHint = interactiveKind === 'share'
         ? (state.lang === 'zh' ? '点击筛选该周期占比分布' : 'Click to filter share breakdown')
         : (state.lang === 'zh' ? '点击查看该周期明细' : 'Click to inspect cycle details');
-      const tip = `${b.rangeLabel}${remPart} · ${valText} · ${actionHint}`;
+      const tip = `${b.rangeLabel}${remPart}${obsPart}${staleWarnPart} · ${valText} · ${actionHint}`;
       const minHitW = 18;
       let hitX = b.xStart;
       let hitW = b.xWidth;
@@ -5329,9 +5428,10 @@ function renderQuotaBandsSvg(bands, selectedKey, bandTop, bottom, plotLeft = 50,
   for (const { b, isSel } of labelCandidates) {
     const valText = isCost ? money(b.cost) : compact(b.tokens);
     const roundedRem = b.remPct !== null ? Math.round(b.remPct) : null;
-    const toneCls = b.peakPct !== null ? ` quota-tone-${quotaTone(b.peakPct)}` : '';
+    const isBandStale = Boolean(b.isCurrent && b.isStale);
+    const toneCls = b.peakPct !== null ? ` quota-tone-${quotaTone(b.peakPct)}${isBandStale ? ' is-stale' : ''}` : '';
     const remLong = roundedRem !== null
-      ? (state.lang === 'zh' ? `剩 ${roundedRem}%` : `${roundedRem}% left`)
+      ? ((state.lang === 'zh' ? `剩 ${roundedRem}%` : `${roundedRem}% left`) + (isBandStale && b.staleShortTag ? ` ${b.staleShortTag}` : ''))
       : '';
     const remShort = roundedRem !== null ? `${roundedRem}%` : '';
 
@@ -5414,18 +5514,30 @@ function buildCycleDetailHtml(band, kind, metric, seriesLabelFn, seriesColorFn) 
   const isCost = metric === 'cost';
   const dataAttr = kind === 'share' ? 'data-share-cycle' : 'data-usage-cycle';
   const resetPart = `(${t('Reset at')} ${band.resetLabel})`;
+  const isBandStale = Boolean(band.isCurrent && band.isStale);
   const remLabel = band.remPct !== null
-    ? (state.lang === 'zh'
+    ? ((state.lang === 'zh'
       ? `剩 ${Math.round(band.remPct)}%`
       : `${Math.round(band.remPct)}% left`)
+      + (isBandStale && band.staleShortTag ? ` ${band.staleShortTag}` : ''))
     : '';
-  const remTitle = band.remPct !== null
-    ? (state.lang === 'zh'
+  const remTitleParts = [];
+  if (band.remPct !== null) {
+    remTitleParts.push(state.lang === 'zh'
       ? `${t('Remaining')} ${band.remPct.toFixed(1)}% / ${t('Used')} ${band.peakPct.toFixed(1)}%`
-      : `${band.remPct.toFixed(1)}% ${t('Remaining').toLowerCase()} / ${t('Used')} ${band.peakPct.toFixed(1)}%`)
-    : '';
+      : `${band.remPct.toFixed(1)}% ${t('Remaining').toLowerCase()} / ${t('Used')} ${band.peakPct.toFixed(1)}%`);
+    if (band.observedAtSec > 0) {
+      remTitleParts.push(band.isCurrent
+        ? formatQuotaObservedText(band.obsIso, band.obsAgeStr)
+        : `${t('Observed')} ${band.obsIso}`);
+    }
+    if (isBandStale) {
+      remTitleParts.push(t('Stale quota reading; usage may have changed since observation'));
+    }
+  }
+  const remTitle = remTitleParts.join(' · ');
   const srcPart = band.remPct !== null
-    ? `<span class="quota-cycle-detail-badge quota-tone-${quotaTone(band.peakPct)}" title="${esc(remTitle)}">${esc(remLabel)}</span>`
+    ? `<span class="quota-cycle-detail-badge quota-tone-${quotaTone(band.peakPct)}${isBandStale ? ' is-stale' : ''}" title="${esc(remTitle)}">${esc(remLabel)}</span>`
     : `<span class="quota-cycle-detail-muted">${esc(t('Projected'))}</span>`;
   const totalLead = state.lang === 'zh' ? '共' : t('Total');
   const totalPrimary = isCost ? money(band.cost) : compact(band.tokens);
@@ -5558,6 +5670,8 @@ function liveAccountQuotaBadges(accountId, nowSec = Math.floor(Date.now() / 1000
     const resetPart = state.lang === 'zh'
       ? `· ${countdownStr}后重置 (${resetStr})`
       : `· resets in ${countdownStr} (${resetStr})`;
+    const obsInfo = evaluateQuotaObservation(accountId, kind, win.o, nowSec);
+    const { observedSec, obsAgeSec, obsAgeStr, obsIso, hasUsageAfterObs, isStale, staleTag, staleShortTag } = obsInfo;
     const tipParts = [];
     if (poolLabel) tipParts.push(poolLabel);
     if (plan) tipParts.push(plan);
@@ -5565,6 +5679,12 @@ function liveAccountQuotaBadges(accountId, nowSec = Math.floor(Date.now() / 1000
       ? `${t('Remaining')} ${remPct.toFixed(1)}% / ${t('Used')} ${pct.toFixed(1)}%`
       : `${remPct.toFixed(1)}% ${t('Remaining').toLowerCase()} / ${t('Used')} ${pct.toFixed(1)}%`);
     tipParts.push(`${t('Reset at')} ${formatQuotaIsoDateTime(win.r)}`);
+    if (observedSec > 0) {
+      tipParts.push(formatQuotaObservedText(obsIso, obsAgeStr));
+    }
+    if (isStale) {
+      tipParts.push(t('Stale quota reading; usage may have changed since observation'));
+    }
     badges.push({
       kind,
       pct,
@@ -5576,6 +5696,14 @@ function liveAccountQuotaBadges(accountId, nowSec = Math.floor(Date.now() / 1000
       remainingSec,
       countdownStr,
       resetStr,
+      observedSec,
+      obsAgeSec,
+      obsAgeStr,
+      obsIso,
+      hasUsageAfterObs,
+      isStale,
+      staleTag,
+      staleShortTag,
       valPart,
       resetPart,
       text: `${valPart} ${resetPart}`,
@@ -5591,10 +5719,11 @@ function primaryLiveQuotaBadge(accountId, nowSec = Math.floor(Date.now() / 1000)
 }
 
 function renderLiveQuotaPillsHtml(badges) {
-  return badges.map((b) => `<span class="quota-live-pill tone-${b.tone}" data-quota-live-kind="${b.kind}" title="${esc(b.title)}">`
+  return badges.map((b) => `<span class="quota-live-pill tone-${b.tone}${b.isStale ? ' is-stale' : ''}" data-quota-live-kind="${b.kind}" title="${esc(b.title)}">`
     + `<i class="quota-live-pill-dot" aria-hidden="true"></i>`
     + `<strong class="quota-live-pill-val">${esc(b.valPart)}</strong> `
     + `<span class="quota-live-pill-reset">${esc(b.resetPart)}</span>`
+    + (b.isStale ? `<span class="quota-stale-tag">${esc(b.staleTag)}</span>` : '')
     + `</span>`).join('');
 }
 
@@ -5703,11 +5832,15 @@ function buildCompactQuotaChipTooltip(meta, badges, isShareAccount) {
   lines.push(formatAccountTitleWithPlan(meta.alias, meta.provider, plan));
   for (const b of badges) {
     const dt = formatQuotaIsoDateTime(b.resetSec);
+    const obsPart = b.observedSec > 0 ? ` · ${formatQuotaObservedText(b.obsIso, b.obsAgeStr)}` : '';
     if (state.lang === 'zh') {
-      lines.push(`${b.kind} ${t('Remaining')} ${b.remPct.toFixed(1)}% / ${t('Used')} ${b.pct.toFixed(1)}% · ${b.countdownStr}后重置 (${dt})`);
+      lines.push(`${b.kind} ${t('Remaining')} ${b.remPct.toFixed(1)}% / ${t('Used')} ${b.pct.toFixed(1)}% · ${b.countdownStr}后重置 (${dt})${obsPart}`);
     } else {
-      lines.push(`${b.kind} ${b.remPct.toFixed(1)}% ${t('Remaining').toLowerCase()} / ${t('Used')} ${b.pct.toFixed(1)}% · resets in ${b.countdownStr} (${dt})`);
+      lines.push(`${b.kind} ${b.remPct.toFixed(1)}% ${t('Remaining').toLowerCase()} / ${t('Used')} ${b.pct.toFixed(1)}% · resets in ${b.countdownStr} (${dt})${obsPart}`);
     }
+  }
+  if (badges.some((b) => b.isStale)) {
+    lines.push(t('Stale quota reading; usage may have changed since observation'));
   }
   lines.push(t(isShareAccount ? 'Click to view Monthly Share' : 'Click to overlay 7d reset cycles on Usage chart'));
   return lines.join('\n');
@@ -5778,12 +5911,13 @@ function renderProfileQuotaRow(nowSec = Math.floor(Date.now() / 1000)) {
         const isActive = isProfileQuotaEntryActive({ accountId, meta });
         const tip = buildCompactQuotaChipTooltip(meta, badges, isShareAccount);
         const acctHtml = showBadge ? esc(shortAlias) : `${esc(shortAlias)}:`;
-        return `<button type="button" class="quota-live-pill is-clickable tone-${primary.tone}${isActive ? ' is-active' : ''}" data-profile-quota-account="${esc(accountId)}" data-profile-quota-provider="${esc(meta.provider)}" title="${esc(tip)}">`
+        return `<button type="button" class="quota-live-pill is-clickable tone-${primary.tone}${isActive ? ' is-active' : ''}${primary.isStale ? ' is-stale' : ''}" data-profile-quota-account="${esc(accountId)}" data-profile-quota-provider="${esc(meta.provider)}" title="${esc(tip)}">`
           + `<i class="quota-live-pill-dot" aria-hidden="true"></i>`
           + `<span class="quota-live-pill-acct">${acctHtml}</span> `
           + (planHtml ? planHtml + ' ' : '')
           + `<strong class="quota-live-pill-val">${esc(primary.valPart)}</strong> `
           + `<span class="quota-live-pill-reset">· ${esc(primary.countdownStr)}</span>`
+          + (primary.isStale ? `<span class="quota-stale-tag">${esc(primary.staleTag)}</span>` : '')
           + `</button>`;
       }).join('');
       let moreHtml = '';
@@ -6000,8 +6134,9 @@ function findBandForDate(bands, dateStr) {
 function tooltipCycleRowHtml(bands, dateStr) {
   const b = findBandForDate(bands, dateStr);
   if (!b) return '';
+  const staleMark = b.isCurrent && b.isStale ? (state.lang === 'zh' ? ' · 旧' : ' · stale') : '';
   const pctPart = b.remPct !== null
-    ? (state.lang === 'zh' ? ` (剩 ${Math.round(b.remPct)}%)` : ` (${Math.round(b.remPct)}% left)`)
+    ? (state.lang === 'zh' ? ` (剩 ${Math.round(b.remPct)}%${staleMark})` : ` (${Math.round(b.remPct)}% left${staleMark})`)
     : '';
   return `<div class="chart-tooltip-cycle"><span>${esc(t('Reset cycle'))} ${esc(b.rangeLabel)}${esc(pctPart)}</span></div>`;
 }
