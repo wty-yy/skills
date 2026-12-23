@@ -63,8 +63,9 @@ const CODEX_MAX_LINE_BYTES = 65536;
 const CODEX_CACHE_VERSION = 3;
 const AGY_STATE_VERSION = 1;
 const MEMO_TTL_MS = 60_000;
-const OAUTH_TIMEOUT_MS = 14_000;
+const OAUTH_TIMEOUT_MS = 20_000;
 const ROUTE_ATTEMPT_TIMEOUT_MS = 3500;
+const PROXY_ATTEMPT_TIMEOUT_MS = 7000;
 const RPC_TIMEOUT_MS = 5000;
 const CLI_TIMEOUT_MS = 15_000;
 
@@ -2462,30 +2463,94 @@ function parseMacScutilProxy(text) {
   return out;
 }
 
-function extractShellProxyUrls(text) {
+function expandShellVars(val, vars, env) {
+  return String(val || '').replace(/\$\{([A-Za-z_][A-Za-z0-9_]*)(?::?-([^}]*))?\}|\$([A-Za-z_][A-Za-z0-9_]*)/g, (m, k1, def, k2) => {
+    const k = k1 || k2;
+    const v = Object.hasOwn(vars, k) ? vars[k] : (env && Object.hasOwn(env, k) ? env[k] : undefined);
+    if (v !== undefined && v !== '') return String(v);
+    return def !== undefined ? def : m;
+  });
+}
+
+function extractShellProxyUrls(text, env, vars = Object.create(null)) {
   let httpsUrl = null, httpUrl = null;
-  const re = /(?:^|[\s;&"'({])(HTTPS_PROXY|https_proxy|HTTP_PROXY|http_proxy)\s*=\s*(?:"([^"]+)"|'([^']+)'|([^#\s;"')}]+))/g;
-  const fishRe = /^set\s+(?:-[a-zA-Z]+\s+)*(HTTPS_PROXY|https_proxy|HTTP_PROXY|http_proxy)\s+(?:"([^"]+)"|'([^']+)'|([^#\s;]+))/;
+  const assignRe = /(?:^|[\s;&"'({])(?:(?:export|local|declare|typeset|readonly)\s+)*([A-Za-z_][A-Za-z0-9_]*)\s*=\s*(?:"([^"\r\n]*)"|'([^'\r\n]*)'|([^#\s;"')}]+))/g;
+  const fishRe = /^set\s+(?:-[a-zA-Z]+\s+)*([A-Za-z_][A-Za-z0-9_]*)\s+(?:"([^"\r\n]*)"|'([^'\r\n]*)'|([^#\s;]+))/;
   for (const rawLine of String(text || '').split(/\r?\n/)) {
     const line = rawLine.trim();
     if (!line || line.startsWith('#')) continue;
     const stripped = line.replace(/\s+#.*$/, '');
     const fm = stripped.match(fishRe);
     if (fm) {
-      const fp = parseHttpProxyUrl(fm[2] ?? fm[3] ?? fm[4]);
-      if (fp) { if (fm[1].toLowerCase() === 'https_proxy') httpsUrl = fp; else httpUrl = fp; }
+      const k = fm[1];
+      const rawV = fm[2] ?? fm[3] ?? fm[4] ?? '';
+      const expV = fm[3] !== undefined ? rawV : expandShellVars(rawV, vars, env);
+      const kl = k.toLowerCase();
+      if (kl === 'https_proxy' || kl === 'http_proxy') {
+        const fp = parseHttpProxyUrl(expV);
+        if (fp) { if (kl === 'https_proxy') httpsUrl = fp; else httpUrl = fp; }
+      } else if (expV && !/[\r\n$`]/.test(expV) && expV.length <= 128) {
+        vars[k] = expV;
+      }
       continue;
     }
-    re.lastIndex = 0;
+    assignRe.lastIndex = 0;
     let m;
-    while ((m = re.exec(stripped)) !== null) {
-      const p = parseHttpProxyUrl(m[2] ?? m[3] ?? m[4]);
-      if (!p) continue;
-      if (m[1].toLowerCase() === 'https_proxy') httpsUrl = p;
-      else httpUrl = p;
+    while ((m = assignRe.exec(stripped)) !== null) {
+      const k = m[1];
+      const rawV = m[2] ?? m[3] ?? m[4] ?? '';
+      const expV = m[3] !== undefined ? rawV : expandShellVars(rawV, vars, env);
+      const kl = k.toLowerCase();
+      if (kl === 'https_proxy' || kl === 'http_proxy') {
+        const p = parseHttpProxyUrl(expV);
+        if (p) { if (kl === 'https_proxy') httpsUrl = p; else httpUrl = p; }
+      } else if (expV && !/[\r\n$`]/.test(expV) && expV.length <= 128) {
+        vars[k] = expV;
+      }
     }
   }
   return [httpsUrl, httpUrl].filter(Boolean);
+}
+
+function extractSourcedHomeFiles(text, homeDir) {
+  const homeAbs = path.resolve(homeDir);
+  const out = [];
+  const seen = new Set();
+  const re = /^(?:source|\.)\s+(?:"([^"\r\n]+)"|'([^'\r\n]+)'|([^\s#;]+))/;
+  for (const rawLine of String(text || '').split(/\r?\n/)) {
+    const line = rawLine.trim();
+    if (!line || line.startsWith('#')) continue;
+    const m = line.match(re);
+    if (!m) continue;
+    let p = (m[1] ?? m[2] ?? m[3] ?? '').trim();
+    if (!p) continue;
+    if (p.startsWith('~/')) p = path.join(homeAbs, p.slice(2));
+    else if (p.startsWith('$HOME/')) p = path.join(homeAbs, p.slice(6));
+    else if (p.startsWith('${HOME}/')) p = path.join(homeAbs, p.slice(8));
+    else continue;
+    if (/[$`]/.test(p)) continue;
+    const resolved = path.resolve(p);
+    if (resolved.startsWith(homeAbs + path.sep) && !seen.has(resolved)) {
+      seen.add(resolved);
+      out.push(resolved);
+      if (out.length >= 4) break;
+    }
+  }
+  return out;
+}
+
+function extractClashYamlProxy(text) {
+  let mixed = '', httpPort = '';
+  for (const rawLine of String(text || '').split(/\r?\n/)) {
+    const m = rawLine.match(/^(verge_mixed_port|mixed-port|port)\s*:\s*['"]?(\d{2,5})['"]?(?:\s|$|#)/);
+    if (!m) continue;
+    const n = Number(m[2]);
+    if (!Number.isInteger(n) || n < 1 || n > 65535) continue;
+    if (m[1] === 'port') httpPort = String(n);
+    else mixed = String(n);
+  }
+  const chosen = mixed || httpPort;
+  return chosen ? parseHttpProxyUrl(`http://127.0.0.1:${chosen}`) : null;
 }
 
 function discoverAutoProxyUrls(options = {}) {
@@ -2536,17 +2601,35 @@ function discoverAutoProxyUrls(options = {}) {
     const envDir = path.join(homeDir, '.config', 'environment.d');
     const files = readdirSyncFn(envDir).filter((f) => f.endsWith('.conf')).sort().reverse();
     for (const f of files) {
-      for (const p of extractShellProxyUrls(readSmall(path.join(envDir, f)))) add(p);
+      for (const p of extractShellProxyUrls(readSmall(path.join(envDir, f)), env)) add(p);
     }
   } catch {}
   const shellRc = /zsh/i.test(String(env?.SHELL || ''))
     ? ['.zshrc', '.zsh_aliases', '.bashrc', '.bash_aliases', '.zprofile', '.bash_profile', '.profile', '.pam_environment', '.config/fish/config.fish']
     : ['.bashrc', '.bash_aliases', '.zshrc', '.zsh_aliases', '.bash_profile', '.zprofile', '.profile', '.pam_environment', '.config/fish/config.fish'];
   for (const name of shellRc) {
-    for (const p of extractShellProxyUrls(readSmall(path.join(homeDir, name)))) add(p);
+    const txt = readSmall(path.join(homeDir, name));
+    if (!txt) continue;
+    const vars = Object.create(null);
+    for (const p of extractShellProxyUrls(txt, env, vars)) add(p);
+    for (const srcFile of extractSourcedHomeFiles(txt, homeDir)) {
+      const srcTxt = readSmall(srcFile);
+      if (srcTxt) for (const p of extractShellProxyUrls(srcTxt, env, vars)) add(p);
+    }
   }
-  if (!options.homeDir) {
-    for (const p of extractShellProxyUrls(readSmall('/etc/environment'))) add(p);
+  const clashFiles = [
+    '.config/mihomo/config.yaml', '.config/mihomo/config.yml',
+    '.config/clash/config.yaml', '.config/clash/config.yml',
+    '.config/clash-verge/clash-verge.yaml',
+    '.local/share/io.github.clash-verge-rev.clash-verge-rev/clash-verge.yaml',
+    'clash/config.yaml', 'mihomo/config.yaml'
+  ];
+  for (const rel of clashFiles) {
+    const txt = readSmall(path.join(homeDir, rel));
+    if (txt) add(extractClashYamlProxy(txt));
+  }
+  if (options.includeSystemEtc !== false) {
+    for (const p of extractShellProxyUrls(readSmall('/etc/environment'), env)) add(p);
   }
   if (out.length === 0 && env?.DBUS_SESSION_BUS_ADDRESS) {
     try {
@@ -2705,6 +2788,7 @@ function createResilientProxyFetch(env = process.env, baseFetch = globalThis.fet
   const homeDir = opts.homeDir || os.homedir();
   const autoEnabled = String(env?.TOKEN_MONITOR_AUTO_PROXY ?? '1') !== '0';
   const attemptMs = opts.attemptTimeoutMs ?? ROUTE_ATTEMPT_TIMEOUT_MS;
+  const proxyAttemptMs = opts.proxyAttemptTimeoutMs ?? (opts.attemptTimeoutMs ?? PROXY_ATTEMPT_TIMEOUT_MS);
   const cache = opts.routeCache instanceof Map ? opts.routeCache : proxyRouteCache;
   const proxyFetchFn = opts.proxyFetchFn || fetchViaHttpProxy;
   const discoverFn = opts.discoverFn || (() => discoverAutoProxyUrls({ platform, homeDir, env }));
@@ -2744,7 +2828,7 @@ function createResilientProxyFetch(env = process.env, baseFetch = globalThis.fet
     if (cached) {
       tried.add(cached.key);
       try {
-        return await runRoute(cached, attemptMs);
+        return await runRoute(cached, cached.kind === 'direct' ? attemptMs : proxyAttemptMs);
       } catch (err) {
         if (init?.signal?.aborted) throw err;
         lastErr = err;
@@ -2768,7 +2852,7 @@ function createResilientProxyFetch(env = process.env, baseFetch = globalThis.fet
 
     const envProxy = resolveProxyUrl(targetUrl, env);
     if (envProxy) {
-      const r = await tryCandidate({ kind: 'env', key: `proxy:${envProxy.href}`, proxyUrl: envProxy }, attemptMs);
+      const r = await tryCandidate({ kind: 'env', key: `proxy:${envProxy.href}`, proxyUrl: envProxy }, proxyAttemptMs);
       if (r) return r;
     }
 
@@ -2780,7 +2864,7 @@ function createResilientProxyFetch(env = process.env, baseFetch = globalThis.fet
       for (let i = 0; i < autoList.length; i += 1) {
         const p = autoList[i];
         const isLast = i === autoList.length - 1;
-        const rAuto = await tryCandidate({ kind: 'auto', key: `proxy:${p.href}`, proxyUrl: p }, isLast ? 0 : attemptMs);
+        const rAuto = await tryCandidate({ kind: 'auto', key: `proxy:${p.href}`, proxyUrl: p }, isLast ? 0 : proxyAttemptMs);
         if (rAuto) return rAuto;
       }
     }
@@ -2955,16 +3039,21 @@ async function probeAgyLiveSnapshots(sources, options = {}) {
   const settled = await Promise.allSettled(tasks);
   const warnFn = typeof options.warn === 'function' ? options.warn : (options.quiet ? null : console.warn);
   const hasProxyEnv = Boolean(env?.HTTPS_PROXY || env?.https_proxy || env?.HTTP_PROXY || env?.http_proxy);
+  const failures = [];
   for (let i = 0; i < settled.length; i += 1) {
     const res = settled[i];
     if (res.status === 'fulfilled' && res.value) {
       if (Array.isArray(res.value.items)) readings.push(...res.value.items);
       if (res.value.accountPlan) rawPlans.push(res.value.accountPlan);
-    } else if (res.status === 'rejected' && warnFn) {
-      const err = res.reason;
-      const meta = taskMeta[i] || { tier: 'probe', accountKey: 'unknown' };
+    } else if (res.status === 'rejected') {
+      failures.push({ err: res.reason, meta: taskMeta[i] || { tier: 'probe', accountKey: 'unknown' } });
+    }
+  }
+  if (warnFn) {
+    for (const { err, meta } of failures) {
       if (err?.status === 'notConfigured') continue;
       const msg = String(err?.cause?.code || err?.message || err || 'unknown error').slice(0, 160);
+      if (meta.tier === 'rpc' && /missing --csrf_token/i.test(msg) && readings.length > 0) continue;
       const hint = meta.tier === 'oauth' && !hasProxyEnv && /timeout|abort|ECONN|ENOTFOUND|ETIMEDOUT|fetch failed/i.test(msg)
         ? ' (hint: set HTTPS_PROXY in .env if behind a proxy)'
         : '';

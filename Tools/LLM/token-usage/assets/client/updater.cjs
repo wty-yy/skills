@@ -345,7 +345,6 @@ function restoreBackupFiles(root, stateDir, state) {
     }
   }
 
-  // Read all backup buffers into memory first so a partial/unreadable backup never mutates live files.
   const backupBuffers = new Map();
   for (const name of filesToRestore) {
     backupBuffers.set(name, fs.readFileSync(path.join(bDir, name)));
@@ -412,7 +411,6 @@ function checkBootHealthAndRollback({
     };
   }
 
-  // Crash-loop threshold exceeded (> 2 failed boots before healthy sync) -> auto-rollback!
   const targetVersion = state.targetVersion;
   const previousVersion = state.previousVersion;
   const restored = restoreBackupFiles(root, stateDir, state);
@@ -494,7 +492,6 @@ function markUpdateHealthy({ stateDir, version, now = Date.now } = {}) {
     return { cleared: false };
   }
 
-  // Guard against an old running process clearing a newly-swapped version before the new process boots.
   if (version && state.targetVersion && state.targetVersion !== version) {
     return { cleared: false, reason: 'version_mismatch' };
   }
@@ -546,7 +543,6 @@ async function readResponseBufferWithLimit(res, maxBytes = MAX_RESPONSE_BYTES) {
     rawBuf = Buffer.from(ab);
   }
 
-  // Real undici fetch auto-decompresses gzip; handle raw gzipped buffers from custom mocks safely too.
   const enc = String(res.headers?.get?.('content-encoding') || '').toLowerCase();
   if (enc.includes('gzip') && rawBuf.byteLength >= 2 && rawBuf[0] === 0x1f && rawBuf[1] === 0x8b) {
     try {
@@ -673,7 +669,6 @@ function runStagedVerification({
 }) {
   const childEnv = buildStagedChildEnv(env, root);
 
-  // 1. Syntax check every staged .cjs file
   for (const name of sortedNames) {
     const stagedPath = path.join(stagingDir, name);
     const checkRes = spawnSyncFn(execPath, ['--check', stagedPath], {
@@ -689,7 +684,6 @@ function runStagedVerification({
     }
   }
 
-  // 2. Run staged unit tests inside stagingDir with scrubbed env + NODE_PATH pointing to <root>/node_modules
   const stagedTestFiles = sortedNames.filter((name) => name.endsWith('.test.cjs'));
   if (stagedTestFiles.length > 0) {
     const testRes = spawnSyncFn(execPath, ['--test', ...stagedTestFiles], {
@@ -726,7 +720,6 @@ function backupAndAtomicSwap({
   const currentNames = listManagedFiles(root);
   const backupManifestFiles = Object.create(null);
 
-  // Read current live files before modifying backup directory
   const currentBuffers = new Map();
   for (const name of currentNames) {
     const buf = fs.readFileSync(path.join(root, name));
@@ -734,7 +727,6 @@ function backupAndAtomicSwap({
     backupManifestFiles[name] = { sha256: sha256Hex(buf), size: buf.byteLength };
   }
 
-  // Replace backup directory with clean copy of current managed files + manifest
   fs.rmSync(bDir, { recursive: true, force: true });
   fs.mkdirSync(bDir, { recursive: true });
   for (const [name, buf] of currentBuffers.entries()) {
@@ -750,7 +742,6 @@ function backupAndAtomicSwap({
     }, null, 2) + '\n'
   );
 
-  // Persist pendingVerify state BEFORE mutating live files so a mid-swap crash can still roll back
   const prevState = readUpdateState(stateDir);
   writeUpdateState(stateDir, {
     ...prevState,
@@ -764,12 +755,10 @@ function backupAndAtomicSwap({
     verifiedAt: null
   }, { nowMs, cooldownMs });
 
-  // Atomically write each staged file into root
   for (const name of sortedNames) {
     writeFileAtomic(path.join(root, name), fileBuffers.get(name));
   }
 
-  // Remove any previously managed .cjs file that was removed in the new release
   const appliedSet = new Set(sortedNames);
   const removedFiles = [];
   for (const oldName of currentNames) {
@@ -840,7 +829,6 @@ async function maybeUpdate({
   inFlightRoots.add(rootKey);
   let stagingDir = null;
   try {
-    // 1. Optional jitter in daemon mode (0 ms in --once mode or when jitter=0)
     const configuredJitter = jitterMs !== undefined
       ? Number(jitterMs)
       : (env?.TOKEN_MONITOR_UPDATE_JITTER_MS !== undefined && String(env.TOKEN_MONITOR_UPDATE_JITTER_MS).trim() !== ''
@@ -852,7 +840,6 @@ async function maybeUpdate({
       if (waitMs > 0) await sleepAsync(waitMs);
     }
 
-    // 2. Fetch GET <hubOrigin>/api/client-update
     const updateUrl = new URL('/api/client-update', hubOrigin).toString();
     const reqHeaders = new Headers();
     if (authHeaders && typeof authHeaders === 'object') {
@@ -908,7 +895,6 @@ async function maybeUpdate({
       clearTimeout(timeoutTimer);
     }
 
-    // 3. Parse & strictly validate cryptographic hashes + canonical bundle version + minNodeMajor
     let payload;
     try {
       payload = JSON.parse(bodyBuf.toString('utf8'));
@@ -925,14 +911,12 @@ async function maybeUpdate({
       return { status: 'rejected', reason: validation.reason };
     }
 
-    // 4. Stage files into <stateDir>/update-staging-<rand>/
     stagingDir = path.join(stateDir, `update-staging-${process.pid}-${crypto.randomBytes(6).toString('hex')}`);
     fs.mkdirSync(stagingDir, { recursive: true });
     for (const name of validation.sortedNames) {
       fs.writeFileSync(path.join(stagingDir, name), validation.fileBuffers.get(name));
     }
 
-    // 5. Run staged syntax check & unit-test gate
     const verifyRes = runStagedVerification({
       root,
       stagingDir,
@@ -949,7 +933,6 @@ async function maybeUpdate({
       return { status: 'rejected', reason: verifyRes.reason, detail: verifyRes.detail };
     }
 
-    // 6. Backup current managed files, persist pendingVerify state, atomically swap live files
     const swapRes = backupAndAtomicSwap({
       root,
       stateDir,
@@ -961,13 +944,11 @@ async function maybeUpdate({
       cooldownMs
     });
 
-    // Clean up staging dir before triggering restart (since process.exit skips finally!)
     if (stagingDir) {
       try { fs.rmSync(stagingDir, { recursive: true, force: true }); } catch {}
       stagingDir = null;
     }
 
-    // 7. Cross-platform restart (or natural exit in --once mode)
     let restartResult = { restarted: false, mode: isOnce ? 'once' : 'skipped' };
     if (typeof onRestart === 'function') {
       restartResult = onRestart({

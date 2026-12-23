@@ -1778,9 +1778,12 @@ test('3-tier resilient proxy fallback, cross-platform auto-discovery, and route 
  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'qw-auto-'));
  try {
   fs.mkdirSync(path.join(tmp, '.config', 'environment.d'), { recursive: true });
+  fs.mkdirSync(path.join(tmp, '.config', 'mihomo'), { recursive: true });
   fs.writeFileSync(path.join(tmp, '.config', 'environment.d', '99-proxy.conf'), 'HTTPS_PROXY=http://127.0.0.1:7860\n');
-  fs.writeFileSync(path.join(tmp, '.bashrc'), '# export HTTPS_PROXY=http://127.0.0.1:9999\nexport FOO_HTTPS_PROXY=http://127.0.0.1:1111\nexport HTTPS_PROXY=$DYNAMIC\nexport HTTPS_PROXY=socks5://127.0.0.1:7891\nproxy_on() { export HTTPS_PROXY="http://127.0.0.1:7890"; }\n');
-  assert.deepEqual(disc({ platform: 'linux', homeDir: tmp, env: { SHELL: '/bin/bash' } }).map((u) => u.href), ['http://127.0.0.1:7860/', 'http://127.0.0.1:7890/']);
+  fs.writeFileSync(path.join(tmp, '.bashrc'), '# export HTTPS_PROXY=http://127.0.0.1:9999\nexport FOO_HTTPS_PROXY=http://127.0.0.1:1111\nexport HTTPS_PROXY=$DYNAMIC\nexport HTTPS_PROXY=socks5://127.0.0.1:7891\nMIXED_PORT=7899 # inline\nproxy_on() { export HTTPS_PROXY="http://127.0.0.1:$MIXED_PORT"; }\nsource ~/.my_proxy\n');
+  fs.writeFileSync(path.join(tmp, '.my_proxy'), 'export HTTPS_PROXY="http://127.0.0.1:${CUSTOM_PORT:-7892}"\n');
+  fs.writeFileSync(path.join(tmp, '.config', 'mihomo', 'config.yaml'), 'port: 7890\nmixed-port: 7897\n');
+  assert.deepEqual(disc({ platform: 'linux', homeDir: tmp, includeSystemEtc: false, env: { SHELL: '/bin/bash' } }).map((u) => u.href), ['http://127.0.0.1:7860/', 'http://127.0.0.1:7899/', 'http://127.0.0.1:7892/', 'http://127.0.0.1:7897/']);
  } finally { fs.rmSync(tmp, { recursive: true, force: true }); }
 
  const cache = new Map();

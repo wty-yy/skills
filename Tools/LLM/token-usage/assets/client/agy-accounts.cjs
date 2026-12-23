@@ -282,7 +282,6 @@ function discoverAgySources(options = {}) {
       if (expanded) extraHomes.push(expanded);
     }
   }
-  // Auto-discover sibling multi-profile home directories such as ~/.agy2-home
   try {
     for (const entry of fs.readdirSync(homeDir, { withFileTypes: true })) {
       if (!entry.isDirectory()) continue;
@@ -400,7 +399,6 @@ function defaultStateDir(options = {}) {
   return path.join(__dirname, 'state');
 }
 
-// Per-stateDir in-memory cache (eliminates warm JSON.parse & watcher disk churn)
 const memStateByDir = new Map();
 function getMemState(stateDir) {
   const key = path.resolve(stateDir);
@@ -511,8 +509,6 @@ function sampleAuthSources(options = {}) {
 
   let persistDirty = !diskStamp;
 
-  // Prioritize IDE state files by freshest mtimeMs descending (preferring .json on equal mtime)
-  // so Antigravity 2.0 app_storage.json wins over stale legacy 1.x state.vscdb.
   const ideCandidates = [];
   for (const filePath of sources.ideStates || []) {
     const info = sourceStatWithWal('ide', filePath);
@@ -546,7 +542,6 @@ function sampleAuthSources(options = {}) {
     const accountKey = accountKeyForEmail(email);
     if (!accountKey) {
       if (prev?.accountKey && ACCOUNT_KEY_RE.test(prev.accountKey)) {
-        // Keep previous valid state on transient mid-write truncation without falling back to stale files.
         break;
       }
       continue;
@@ -704,7 +699,6 @@ function recordObservedIdeAccount(options = {}) {
   return { accountKey, hint: resolvedHint, changed: eventNeeded, persisted, timeline };
 }
 
-// --- Zero-alloc numeric varint protobuf scanner (matches tokscale & sessionDetail.js) ---
 function utf8Slice(buf, start, end) {
   if (end <= start) return '';
   return Buffer.from(buf.buffer, buf.byteOffset + start, end - start).toString('utf8');
@@ -915,7 +909,6 @@ function parseGenMetadataRow(bytes) {
       });
       if (kStart < 0 || vStart < 0) return;
       const kLen = kEnd - kStart;
-      // Fast length check before decoding utf8
       if (kLen === 15 || kLen === 17) {
         const k = utf8Slice(bytes, kStart, kEnd);
         if (k === 'root_cascade_id') {
@@ -972,7 +965,6 @@ function parseGenMetadataRow(bytes) {
   };
 }
 
-// --- Fast CLI log parser ---
 function parseGlogTs(line, fileYear, fileMonth) {
   if (line.length < 14) return 0;
   const c0 = line.charCodeAt(0);
@@ -1247,7 +1239,6 @@ function parseIdeCacheFile(filePath) {
   return records;
 }
 
-// 15-minute UTC bucket memoization (lossless across every IANA timezone)
 const dateFormatters = new Map();
 const dateBucketCaches = new Map();
 function localDateKey(tsMs, timeZone = DEFAULT_TIME_ZONE) {
@@ -1343,7 +1334,6 @@ function matchIdeTimeline(timeline, tsMs, prefilteredIdeEvents) {
   if (!timeline || !tsMs) return '';
   const ideEvents = prefilteredIdeEvents || extractIdeEvents(timeline);
   if (ideEvents.length === 0) return '';
-  // Only attribute IDE generations at or after tracking began (with 5-minute startup grace)
   if (tsMs < (timeline.trackingSinceMs || 0) - 300_000) return '';
   let chosen = '';
   for (let i = 0; i < ideEvents.length; i += 1) {
@@ -1354,7 +1344,6 @@ function matchIdeTimeline(timeline, tsMs, prefilteredIdeEvents) {
   return chosen || ideEvents[0].accountKey;
 }
 
-// --- Lossless v2 cache helpers ---
 function internModel(cache, modelIndex, model) {
   const m = String(model || 'unknown').slice(0, 160);
   let idx = modelIndex.get(m);
@@ -1439,7 +1428,6 @@ function scanAgyAccounts(options = {}) {
   const { cache, modelIndex, cacheFile } = loadOrCreateCache(stateDir, mem);
   let cacheDirty = false;
 
-  // 1. Validate & incrementally update CLI logs
   const liveLogs = new Set();
   for (const dir of sources.cliLogDirs) {
     let entries;
@@ -1468,7 +1456,6 @@ function scanAgyAccounts(options = {}) {
     if (!liveLogs.has(fp)) { delete cache.logs[fp]; cacheDirty = true; }
   }
 
-  // 2. Validate & incrementally update CLI .db files (WAL-aware + non-poisoning)
   const liveDbs = new Set();
   const liveDbList = []; // [fp, convId]
   for (const dir of sources.cliConvDirs) {
@@ -1489,7 +1476,6 @@ function scanAgyAccounts(options = {}) {
           cache.dbs[fp] = encodeDbCacheEntry(cache, modelIndex, records, stamp);
           cacheDirty = true;
         }
-        // On SQLite transient/read error (records === null), NEVER poison cache with []!
       }
     }
   }
@@ -1497,7 +1483,6 @@ function scanAgyAccounts(options = {}) {
     if (!liveDbs.has(fp)) { delete cache.dbs[fp]; cacheDirty = true; }
   }
 
-  // 3. Validate & incrementally update IDE tokscale cache sessions
   const liveIde = new Set();
   const liveIdeList = [];
   for (const dir of sources.ideCacheDirs) {
@@ -1537,7 +1522,6 @@ function scanAgyAccounts(options = {}) {
     } catch {}
   }
 
-  // 15s scan memoization when zero files, timeline, timezone, or source dirs changed
   const sourcesKey = [
     ...sources.cliLogDirs, '|',
     ...sources.cliConvDirs, '|',
@@ -1561,7 +1545,6 @@ function scanAgyAccounts(options = {}) {
     return prevScan.result;
   }
 
-  // 4. Aggregate from v2 cache
   const models = cache.models;
   const windowsByConv = new Map();
   const accountsMeta = {};
@@ -1706,7 +1689,6 @@ function scanAgyAccounts(options = {}) {
 }
 
 function weightedUnits(entry) {
-  // Standard LLM relative pricing weight: input=1, cacheRead=0.1, cacheWrite=1.25, output=5
   return (entry.inputTokens || 0) * 1.0
     + (entry.cacheReadTokens || 0) * 0.1
     + (entry.cacheWriteTokens || 0) * 1.25
@@ -1876,7 +1858,6 @@ function buildAgyAccountsPayload(ingestPayload, options = {}) {
       }
     }
 
-    // Merge extra (e.g. Codex) account stats into the same day BEFORE hashing, delta filtering, and budget trimming
     if (extraDay && typeof extraDay === 'object') {
       for (const [k, stats] of Object.entries(extraDay)) {
         if (!MERGED_ACCOUNT_KEY_RE.test(k) || !stats || typeof stats !== 'object') continue;
@@ -1964,8 +1945,6 @@ function buildAgyAccountsPayload(ingestPayload, options = {}) {
   const accountsKey = hashAccountsMeta(accounts);
   if (typeof options.onAccountsKey === 'function') options.onAccountsKey(accountsKey);
 
-  // When doing incremental delta filtering and neither daily rows nor account roster/hints changed,
-  // emit an empty envelope so callers skip attaching agyAccounts on idle ticks.
   if (ackedDayHashes && daily.length === 0 && options.ackedAccountsKey === accountsKey) {
     return { version: 1, accounts: {}, daily: [] };
   }
