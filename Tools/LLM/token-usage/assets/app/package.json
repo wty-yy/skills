@@ -3,6 +3,8 @@
   "version": "1.0.0",
   "private": true,
   "description": "Public usage dashboard with isolated Token Monitor hubs",
+  "license": "MIT",
+  "repository": "https://github.com/wty-yy/kata-token-usage",
   "engines": { "node": ">=22.22.0" },
   "scripts": {
     "start": "node src/server.js",

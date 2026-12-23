@@ -25,9 +25,9 @@ try:
 except ImportError:  # pragma: no cover - non-POSIX fallback
     fcntl = None
 
-DEFAULT_REPO = 'wty-yy/skills'
-DEFAULT_BRANCH = 'master'
-DEFAULT_SUBPATH = 'Tools/LLM/token-usage'
+DEFAULT_REPO = 'wty-yy/kata-token-usage'
+DEFAULT_BRANCH = 'main'
+DEFAULT_SUBPATH = ''
 DEFAULT_SERVICE = 'token-usage'
 USER_AGENT = 'token-usage-auto-updater'
 
@@ -126,13 +126,51 @@ def validate_branch(branch: str) -> str:
 
 
 def validate_subpath(subpath: str) -> str:
-    cleaned = subpath.strip('/')
-    if not cleaned:
-        raise ValueError('Subpath must not be empty')
-    parts = PurePosixPath(cleaned).parts
-    if any(part in ('', '.', '..') or part.startswith('-') for part in parts):
+    cleaned = str(subpath or '').strip().strip('/')
+    if not cleaned or cleaned == '.':
+        return ''
+    raw_parts = cleaned.split('/')
+    if any(part in ('', '.', '..') or part.startswith('-') for part in raw_parts):
         raise ValueError(f'Invalid subpath: {subpath!r}')
-    return '/'.join(parts)
+    return '/'.join(raw_parts)
+
+
+def resolve_source_layout(base_dir: Path) -> dict:
+    base = base_dir.resolve()
+    if (base / 'src/app').is_dir() and (base / 'src/client').is_dir():
+        return {
+            'layout': 'src',
+            'app_dir': base / 'src/app',
+            'client_dir': base / 'src/client',
+            'versions_file': base / 'assets/versions.json',
+            'bundle_path': base / 'assets/upstream.tar.xz',
+        }
+    if (base / 'assets/app').is_dir() and (base / 'assets/client').is_dir():
+        return {
+            'layout': 'assets',
+            'app_dir': base / 'assets/app',
+            'client_dir': base / 'assets/client',
+            'versions_file': base / 'assets/versions.json',
+            'bundle_path': base / 'assets/upstream.tar.xz',
+        }
+    if (base / 'app').is_dir() and (base / 'client').is_dir():
+        versions_file = base / 'versions.json'
+        bundle_path = base / 'upstream.tar.xz'
+        if base.name == 'src':
+            if not versions_file.is_file() and (base.parent / 'assets/versions.json').is_file():
+                versions_file = base.parent / 'assets/versions.json'
+            if not bundle_path.is_file() and (base.parent / 'assets/upstream.tar.xz').is_file():
+                bundle_path = base.parent / 'assets/upstream.tar.xz'
+        return {
+            'layout': 'direct',
+            'app_dir': base / 'app',
+            'client_dir': base / 'client',
+            'versions_file': versions_file,
+            'bundle_path': bundle_path,
+        }
+    raise ValueError(
+        f'Source dir must contain src/{{app,client}}, assets/{{app,client}}, or app & client: {base}'
+    )
 
 
 def validate_service(service: str) -> str:
@@ -143,7 +181,7 @@ def validate_service(service: str) -> str:
 
 def read_state(root: Path) -> dict:
     state_file = root / 'data/auto-update-state.json'
-    base = {'etag': None, 'lastAppliedSha': None, 'lastFailedSha': None, 'lastCheckedAt': None}
+    base = {'source': None, 'etag': None, 'lastAppliedSha': None, 'lastFailedSha': None, 'lastCheckedAt': None}
     if not state_file.is_file():
         return base
     try:
@@ -326,7 +364,10 @@ def validate_client_release_dir(release_dir: Path):
 
 
 def check_remote_commit(repo: str, branch: str, subpath: str, etag: str = None, timeout: int = 15) -> dict:
-    query = urlencode({'path': f'{subpath}/assets', 'sha': branch, 'per_page': '1'})
+    params = {'sha': branch, 'per_page': '1'}
+    if subpath:
+        params = {'path': f'{subpath}/assets', 'sha': branch, 'per_page': '1'}
+    query = urlencode(params)
     url = f'https://api.github.com/repos/{repo}/commits?{query}'
     headers = {
         'User-Agent': USER_AGENT,
@@ -362,7 +403,7 @@ def check_remote_commit(repo: str, branch: str, subpath: str, etag: str = None, 
 
 def fetch_assets_git(repo: str, branch: str, subpath: str, sha: str, work_dir: Path) -> Path:
     repo_dir = work_dir / 'repo'
-    assets_rel = f'{subpath}/assets'
+    sparse_paths = [f'{subpath}/src', f'{subpath}/assets'] if subpath else ['src', 'assets']
     git_env = {**os.environ, 'GIT_TERMINAL_PROMPT': '0'}
     subprocess.run(
         [
@@ -372,7 +413,7 @@ def fetch_assets_git(repo: str, branch: str, subpath: str, sha: str, work_dir: P
         check=True, timeout=60, env=git_env, stdout=subprocess.PIPE, stderr=subprocess.PIPE
     )
     subprocess.run(
-        ['git', '-C', str(repo_dir), 'sparse-checkout', 'set', assets_rel],
+        ['git', '-C', str(repo_dir), 'sparse-checkout', 'set', *sparse_paths],
         check=True, timeout=30, env=git_env, stdout=subprocess.PIPE, stderr=subprocess.PIPE
     )
     checkout = subprocess.run(
@@ -388,10 +429,12 @@ def fetch_assets_git(repo: str, branch: str, subpath: str, sha: str, work_dir: P
             ['git', '-C', str(repo_dir), 'checkout', '--detach', sha],
             check=True, timeout=60, env=git_env, stdout=subprocess.PIPE, stderr=subprocess.PIPE
         )
-    assets_dir = repo_dir / assets_rel
-    if not (assets_dir / 'app').is_dir() or not (assets_dir / 'client').is_dir():
-        raise FetchError(f'Sparse checkout missing {assets_rel}/app or client')
-    return assets_dir
+    base_dir = (repo_dir / subpath) if subpath else repo_dir
+    try:
+        resolve_source_layout(base_dir)
+    except ValueError as error:
+        raise FetchError(f'Sparse checkout missing expected app/client layout: {error}') from error
+    return base_dir
 
 
 def fetch_assets_tarball(repo: str, subpath: str, sha: str, work_dir: Path) -> Path:
@@ -405,9 +448,10 @@ def fetch_assets_tarball(repo: str, subpath: str, sha: str, work_dir: Path) -> P
     if len(raw) > MAX_TARBALL_BYTES:
         raise FetchError('Tarball exceeded maximum allowed size')
 
-    dest = (work_dir / 'tarball_assets').resolve()
+    dest = (work_dir / 'tarball_source').resolve()
     dest.mkdir(parents=True, exist_ok=True)
-    needle = f'{subpath}/assets/'
+    prefix = f'{subpath}/' if subpath else ''
+    wanted_prefixes = (f'{prefix}src/', f'{prefix}assets/')
     extracted = 0
     try:
         with tarfile.open(fileobj=io.BytesIO(raw), mode='r:gz') as archive:
@@ -416,9 +460,9 @@ def fetch_assets_tarball(repo: str, subpath: str, sha: str, work_dir: Path) -> P
                 if len(parts) < 2:
                     continue
                 inner = '/'.join(parts[1:])
-                if not inner.startswith(needle):
+                if not inner.startswith(wanted_prefixes):
                     continue
-                rel = inner[len(needle):]
+                rel = inner[len(prefix):]
                 if not rel or member.isdir():
                     continue
                 if not member.isfile():
@@ -438,8 +482,12 @@ def fetch_assets_tarball(repo: str, subpath: str, sha: str, work_dir: Path) -> P
     except (tarfile.TarError, ValueError, OSError) as error:
         raise FetchError(f'Tarball extraction failed: {error}') from error
 
-    if extracted == 0 or not (dest / 'app').is_dir() or not (dest / 'client').is_dir():
-        raise FetchError('Tarball missing expected assets/app or assets/client')
+    if extracted == 0:
+        raise FetchError('Tarball missing expected src/ or assets/ app & client files')
+    try:
+        resolve_source_layout(dest)
+    except ValueError as error:
+        raise FetchError(f'Tarball missing expected app/client layout: {error}') from error
     return dest
 
 
@@ -461,12 +509,7 @@ def fetch_assets(repo: str, branch: str, subpath: str, sha: str, work_dir: Path)
 
 def resolve_source_dir(source_dir: Path, explicit_commit: str = None):
     src = source_dir.resolve()
-    if (src / 'assets/app').is_dir() and (src / 'assets/client').is_dir():
-        assets_dir = src / 'assets'
-    elif (src / 'app').is_dir() and (src / 'client').is_dir():
-        assets_dir = src
-    else:
-        raise ValueError(f'Source dir must contain assets/app & assets/client (or app & client): {src}')
+    resolve_source_layout(src)
 
     commit = explicit_commit.strip().lower() if isinstance(explicit_commit, str) and explicit_commit.strip() else None
     if commit and commit != 'local' and not SHA_RE.fullmatch(commit):
@@ -481,7 +524,7 @@ def resolve_source_dir(source_dir: Path, explicit_commit: str = None):
                 commit = out
         except (OSError, subprocess.SubprocessError):
             pass
-    return assets_dir, (commit or 'local')
+    return src, (commit or 'local')
 
 
 def resolve_node_bin(root: Path) -> str:
@@ -568,16 +611,18 @@ def collect_live_app_files(root: Path, staged_root_level_names: set, tracked_roo
 
 def prepare_staging(fetched_assets: Path, live_root: Path, staging_root: Path, commit: str) -> dict:
     staging_root.mkdir(parents=True, exist_ok=True)
-    app_src = fetched_assets / 'app'
-    if not app_src.is_dir():
-        raise VerificationError('Fetched assets missing app/ directory')
+    try:
+        layout = resolve_source_layout(fetched_assets)
+    except ValueError as error:
+        raise VerificationError(str(error)) from error
+    app_src = layout['app_dir']
 
     staged_app_files = {}
     staged_app_modes = {}
     staged_root_level_names = set()
     for path_obj in sorted(app_src.rglob('*')):
         if path_obj.is_symlink():
-            raise VerificationError(f'Symlinks are not allowed in assets/app: {path_obj}')
+            raise VerificationError(f'Symlinks are not allowed in app source: {path_obj}')
         if not path_obj.is_file():
             continue
         rel = path_obj.relative_to(app_src).as_posix()
@@ -617,7 +662,7 @@ def prepare_staging(fetched_assets: Path, live_root: Path, staging_root: Path, c
                 write_bytes_atomic(staging_root / worker_rel, substituted, mode=staged_app_modes[worker_rel])
 
     versions = {}
-    versions_file = fetched_assets / 'versions.json'
+    versions_file = layout['versions_file']
     if versions_file.is_file():
         try:
             versions = json.loads(versions_file.read_text(encoding='utf-8'))
@@ -631,7 +676,7 @@ def prepare_staging(fetched_assets: Path, live_root: Path, staging_root: Path, c
         except ValueError as error:
             raise VerificationError(f'Invalid node version in versions.json: {versions.get("node")!r}') from error
 
-    bundle_path = fetched_assets / 'upstream.tar.xz'
+    bundle_path = layout['bundle_path']
     if bundle_path.is_file():
         staged_vendor_files = unpack_upstream_bundle(bundle_path, versions, staging_root)
     else:
@@ -640,7 +685,7 @@ def prepare_staging(fetched_assets: Path, live_root: Path, staging_root: Path, c
         if live_vendor.is_dir():
             shutil.copytree(live_vendor, staging_root / 'vendor')
 
-    client_raw_files = collect_client_files(fetched_assets / 'client')
+    client_raw_files = collect_client_files(layout['client_dir'])
     client_manifest = build_client_manifest(client_raw_files, commit=commit, min_node_major=min_node_major)
     write_client_release_atomic(staging_root / 'client-release', client_raw_files, client_manifest)
     if validate_client_release_dir(staging_root / 'client-release') is None:
@@ -1025,11 +1070,13 @@ def run_update(args) -> int:
     branch = validate_branch(os.environ.get('AUTO_UPDATE_BRANCH', DEFAULT_BRANCH))
     subpath = validate_subpath(os.environ.get('AUTO_UPDATE_SUBPATH', DEFAULT_SUBPATH))
     service = validate_service(args.service or os.environ.get('AUTO_UPDATE_SERVICE', DEFAULT_SERVICE))
+    current_source = f'{repo}@{branch}:{subpath}'
 
     with update_lock(live_root):
         state = read_state(live_root)
         checked_at = utc_now_iso()
-        new_etag = state.get('etag')
+        source_changed = (args.source_dir is None and state.get('source') != current_source)
+        new_etag = None if source_changed else state.get('etag')
         source_assets_local = None
 
         if args.source_dir is not None:
@@ -1051,9 +1098,10 @@ def run_update(args) -> int:
                 print(f'Update available from local source ({sha})')
                 return 0
         else:
-            req_etag = None if args.force else state.get('etag')
+            req_etag = None if (args.force or source_changed) else state.get('etag')
             remote = check_remote_commit(repo, branch, subpath, etag=req_etag)
             if remote['status'] == 304:
+                state['source'] = current_source
                 state['lastCheckedAt'] = checked_at
                 if remote.get('etag'):
                     state['etag'] = remote['etag']
@@ -1066,8 +1114,9 @@ def run_update(args) -> int:
             if remote.get('etag'):
                 new_etag = remote['etag']
 
-            if not args.force:
+            if not args.force and not source_changed:
                 if sha == state.get('lastAppliedSha') and validate_client_release_dir(live_root / 'client-release') is not None:
+                    state['source'] = current_source
                     state['etag'] = new_etag
                     state['lastCheckedAt'] = checked_at
                     if not args.check_only and not args.dry_run:
@@ -1075,6 +1124,7 @@ def run_update(args) -> int:
                     print(f'Already up to date ({sha})')
                     return 0
                 if sha == state.get('lastFailedSha'):
+                    state['source'] = current_source
                     state['etag'] = new_etag
                     state['lastCheckedAt'] = checked_at
                     if not args.check_only and not args.dry_run:
@@ -1108,9 +1158,11 @@ def run_update(args) -> int:
                     summary = f'Updated client-release only ({staged["client_manifest"]["version"]}) without restarting Hub'
                 else:
                     summary = f'No effective file changes for {sha}; recorded applied state'
+                if args.source_dir is None:
+                    state['source'] = current_source
                 state['etag'] = new_etag
                 state['lastAppliedSha'] = sha
-                if state.get('lastFailedSha') == sha:
+                if source_changed or state.get('lastFailedSha') == sha:
                     state['lastFailedSha'] = None
                 state['lastCheckedAt'] = checked_at
                 state['trackedRootFiles'] = sorted(staged['root_level_names'])
@@ -1148,6 +1200,10 @@ def run_update(args) -> int:
                             print(f'Rollback service restart warning: {restart_err}', file=sys.stderr)
                 except Exception as rb_error:
                     print(f'CRITICAL: Rollback restore error: {rb_error}', file=sys.stderr)
+                if args.source_dir is None:
+                    state['source'] = current_source
+                    if source_changed:
+                        state['lastAppliedSha'] = None
                 state['etag'] = new_etag
                 state['lastFailedSha'] = sha
                 state['lastCheckedAt'] = checked_at
@@ -1155,9 +1211,11 @@ def run_update(args) -> int:
                 write_state(live_root, state)
                 return 1
 
+            if args.source_dir is None:
+                state['source'] = current_source
             state['etag'] = new_etag
             state['lastAppliedSha'] = sha
-            if state.get('lastFailedSha') == sha:
+            if source_changed or state.get('lastFailedSha') == sha:
                 state['lastFailedSha'] = None
             state['lastCheckedAt'] = checked_at
             state['trackedRootFiles'] = sorted(staged['root_level_names'])
@@ -1171,6 +1229,10 @@ def run_update(args) -> int:
         except VerificationError as error:
             print(f'Verification failed for {sha}: {error}', file=sys.stderr)
             if not args.dry_run:
+                if args.source_dir is None:
+                    state['source'] = current_source
+                    if source_changed:
+                        state['lastAppliedSha'] = None
                 state['etag'] = new_etag
                 state['lastFailedSha'] = sha
                 state['lastCheckedAt'] = checked_at

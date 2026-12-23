@@ -546,7 +546,9 @@ try {
   savedLanguage = localStorage.getItem('token-usage-language');
   savedTheme = localStorage.getItem('token-usage-theme');
 } catch {}
-const language = ['zh', 'en'].includes(savedLanguage) ? savedLanguage : /^zh/i.test(navigator.languages?.[0] || navigator.language) ? 'zh' : 'en';
+const rawQueryLang = (query.get('lang') || '').trim();
+const queryLanguage = /^zh/i.test(rawQueryLang) ? 'zh' : /^en/i.test(rawQueryLang) ? 'en' : null;
+const language = queryLanguage || (['zh', 'en'].includes(savedLanguage) ? savedLanguage : /^zh/i.test(navigator.languages?.[0] || navigator.language) ? 'zh' : 'en');
 
 const rawQueryTab = (query.get('tab') || '').trim();
 const hasQueryTab = VALID_TABS.includes(rawQueryTab);
@@ -7596,7 +7598,7 @@ function translatePage() {
   $('heat-3d-zoom-out')?.setAttribute('aria-label', t('Zoom out'));
   syncAllCustomSelects();
 }
-$('language-toggle').addEventListener('click', () => { closeAllPopovers({ restoreFocus: false }); state.lang = state.lang === 'zh' ? 'en' : 'zh'; try { localStorage.setItem('token-usage-language', state.lang); } catch {} translatePage(); render({ immediateIndicators: true }); });
+$('language-toggle').addEventListener('click', () => { closeAllPopovers({ restoreFocus: false }); state.lang = state.lang === 'zh' ? 'en' : 'zh'; try { localStorage.setItem('token-usage-language', state.lang); } catch {} try { const u = new URL(location.href); if (u.searchParams.has('lang')) { u.searchParams.set('lang', state.lang === 'zh' ? 'zh-CN' : 'en'); history.replaceState(null, '', u); } } catch {} translatePage(); render({ immediateIndicators: true }); });
 $('theme-toggle').addEventListener('click', () => {
   closeAllPopovers({ restoreFocus: false });
   if (!reducedMotion()) {
