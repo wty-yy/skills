@@ -1,9 +1,0 @@
-{
-  "node": "22.22.2",
-  "upstream": {
-    "repository": "Javis603/token-monitor",
-    "commit": "fcd8d5c280212692d0ba61097bc38ee662ad693f",
-    "binary_base": "4.25.0",
-    "bundle_sha256": "dba35ad78f20b1a411dd99fa7995bdd1cbbc763cc5072c88de484953b4b43615"
-  }
-}
