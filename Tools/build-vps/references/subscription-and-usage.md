@@ -265,6 +265,49 @@ helper (`/usr/local/sbin/publish-profile.sh <candidate.yaml>`):
 5. Self-probe local `GET` and `HEAD`; if status != `200` or body mismatch,
    immediately restore `.prev` atomically and exit non-zero.
 
+### Persistent Hysteria2 + 3x-ui per-user traffic accounting (`vps-traffic-report`)
+
+When Hysteria2 is deployed alongside `3x-ui`, enable loopback-only
+`trafficStats` (`listen: 127.0.0.1:9999`, per-VPS strong random `secret`) in
+`/etc/hysteria/config.yaml` (`0640 root:hysteria`) and install the bundled
+stdlib-only collector and merged reporting tool:
+
+| File | Destination | Owner | Mode |
+| --- | --- | --- | --- |
+| `scripts/vps_traffic_stats.py` | `/usr/local/bin/vps-traffic-stats` (symlink `/usr/local/bin/vps-traffic-report`) | `root:root` | `755` |
+| `assets/vps-traffic-stats.service` | `/etc/systemd/system/vps-traffic-stats.service` | `root:root` | `644` |
+| `assets/vps-traffic-stats.timer` | `/etc/systemd/system/vps-traffic-stats.timer` | `root:root` | `644` |
+| `assets/hysteria-traffic-stats-dropin.conf` | `/etc/systemd/system/hysteria-server.service.d/20-traffic-stats.conf` | `root:root` | `644` |
+| State directory & file | `/var/lib/vps-traffic-stats/` & `state.json` | `root:root` | `700` / `600` |
+
+Key properties:
+- **Loopback & secret safety**: Refuses non-loopback `trafficStats.listen`
+  addresses, verifies `401` on unauthenticated `/traffic` requests, and never
+  writes `secret` into `state.json`, stdout, or logs.
+- **Zero-loss restart persistence**: Polls every 60s under an exclusive file
+  lock (`fcntl.flock`), flushes final pre-restart counters via
+  `ExecStop=-+/usr/local/bin/vps-traffic-stats collect --quiet` before
+  `hysteria-server` stops, and tracks `MainPID:ExecMainStartTimestampMonotonic`
+  so post-restart counters always add cleanly to both UTC monthly (`YYYY-MM`)
+  and cumulative buckets without subtraction bugs or double-counting.
+- **Merged per-user visibility**: Opens `/etc/x-ui/x-ui.db` read-only
+  (`mode=ro`), normalizes multi-protocol client emails (`rn<id>-<user>`,
+  `rn<id>-<user>-reality`, `rn<id>-<user>-xhttp`, `racknerd<id>-*`, plus
+  optional `/etc/vps-traffic-stats/aliases.json`), and renders unified monthly
+  and cumulative tables with per-protocol breakdown (`HY2`, `VMess`, `XHTTP`,
+  `Reality`), user share `%`, live HY2 `/online` count, and the RackNerd
+  official monthly meter:
+
+```bash
+systemctl daemon-reload
+systemctl restart hysteria-server.service
+systemctl enable --now vps-traffic-stats.timer
+vps-traffic-report                  # Monthly (UTC) + Cumulative merged table
+vps-traffic-report --period month   # Current UTC month only
+vps-traffic-report --month 2026-12  # Specific historical UTC month
+vps-traffic-report --json           # Machine-readable JSON
+```
+
 ### Nightly SQLite online backup and config snapshot
 
 Run a daily `systemd.timer` writing to `/var/backups/vps-control/` (`0700 root:root`,
@@ -297,6 +340,8 @@ assert rows == [('ok',)], f'integrity_check failed: {rows}'
 " "${DST}/x-ui.db"
 fi
 cp -a /etc/racknerd-subscription /usr/local/x-ui/bin/config.json /etc/netplan /etc/sysctl.d "$DST/"
+[ -f /etc/hysteria/config.yaml ] && cp -a /etc/hysteria/config.yaml "$DST/hysteria-config.yaml"
+[ -f /var/lib/vps-traffic-stats/state.json ] && cp -a /var/lib/vps-traffic-stats/state.json "$DST/vps-traffic-state.json"
 find /var/backups/vps-control -mindepth 1 -maxdepth 1 -type d -mtime +14 -exec rm -rf {} +
 ```
 
@@ -312,8 +357,10 @@ only — never auto-edit Netplan, firewall rules, or `x-ui.db`):
 - **Listeners, HY2 & TLS**: Verify `x-ui`, child `xray`, and `racknerd-subscription`
   listen dual-stack on expected TCP ports (`443`, `8443`, `2053`, `2087`), and
   when Hysteria2 is deployed verify `hysteria-server.service` is active, UDP
-  `:34443` is listening, and `nft list table inet hy2_redirect` is present
-  (auto-restarting `hysteria-server` or `hysteria-port-redirect` if missing).
+  `:34443` is listening, `trafficStats` listens strictly on `127.0.0.1:9999`,
+  `vps-traffic-stats.timer` is active, and `nft list table inet hy2_redirect` is
+  present (auto-restarting `hysteria-server` or `hysteria-port-redirect` if
+  missing).
   Probe each TLS listener locally to compare live served certificate serial
   against `/etc/tls-certs/racknerd-sub/fullchain.pem` (auto-running
   `systemctl reload racknerd-subscription` on mismatch) and alert if

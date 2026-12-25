@@ -1,0 +1,11 @@
+[Unit]
+Description=Persist Hysteria2 and 3x-ui per-user traffic stats every minute
+
+[Timer]
+OnBootSec=30s
+OnUnitActiveSec=60s
+AccuracySec=5s
+Persistent=true
+
+[Install]
+WantedBy=timers.target

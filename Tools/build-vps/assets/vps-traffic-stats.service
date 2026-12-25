@@ -1,0 +1,13 @@
+[Unit]
+Description=Collect persistent Hysteria2 and 3x-ui per-user traffic stats
+After=network-online.target hysteria-server.service x-ui.service
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/bin/vps-traffic-stats collect --quiet
+UMask=0077
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectHome=yes
+MemoryMax=64M
+CPUQuota=25%

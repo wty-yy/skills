@@ -138,7 +138,7 @@ A saved orange-cloud DNS record alone does not prove connectivity.
 
 | Option | Intended use | Essential parameters |
 | --- | --- | --- |
-| Hysteria2 (default tier 1) | Primary high-throughput / high-loss (`5–20%`) UDP/QUIC tier | `v2.14+` dual-stack UDP (`:34443` + `nftables` `udp 443 → :34443` dual-stack + IPv4-only `35000-44999 → :34443` port hopping), RAM-calibrated `quic:` windows, `up: "150 Mbps"` / `down: "500 Mbps"`, explicit `ip-version`, `auth.userpass`, zero-RAM inline `acl.rules` (`direct_v4` Google/Gemini/OpenAI/Claude/AI + per-user `bindIPv6` `mode: 64`), `--disable-update-check`, 16 MB UDP buffers, Let's Encrypt cert; always paired with TCP/CF fallback |
+| Hysteria2 (default tier 1) | Primary high-throughput / high-loss (`5–20%`) UDP/QUIC tier | `v2.14+` dual-stack UDP (`:34443` + `nftables` `udp 443 → :34443` dual-stack + IPv4-only `35000-44999 → :34443` port hopping), RAM-calibrated `quic:` windows, `up: "150 Mbps"` / `down: "500 Mbps"`, explicit `ip-version`, `auth.userpass`, loopback-only `trafficStats` (`127.0.0.1:9999` + random secret) with persistent `vps-traffic-stats.timer` & `vps-traffic-report`, zero-RAM inline `acl.rules` (`direct_v4` Google/Gemini/OpenAI/Claude/AI + per-user `bindIPv6` `mode: 64`), `--disable-update-check`, 16 MB UDP buffers, Let's Encrypt cert; always paired with TCP/CF fallback |
 | VLESS + TCP + Reality (default tier 2) | Direct dual-stack TCP fallback tier (VPS `:443`; legacy `:24443` migration only) | Shared `:443`, `xtls-rprx-vision`, `minClientVer: "1.8.0"`, client `support-x25519mlkem768: true`, `packet-encoding: xudp`, verified `<20ms` MLKEM768 `dest` |
 | VMess + WS + TLS (default tier 3) | Default Cloudflare-proxied rescue tier (Edge `:443` → origin `:8443`) | AEAD, `alterId: 0`, `alpn: [http/1.1]`, 0-RTT `max-early-data: 2048` (`Sec-WebSocket-Protocol`), server `heartbeatPeriod: 30`, wildcard/dual `Host` |
 | VLESS + XHTTP + TLS (tier 3 upgrade) | Cloudflare HTTP/2 upgrade tier (Edge `:443` → origin `:2053`) | `alpn: [h2]`, `packet-encoding: xudp`, server `mode: "auto"`, client `mode: packet-up`, XMUX `max-connections: "2-4"` (no `max-concurrency`), `x-padding-bytes: "100-1000"`, `sc-min-posts-interval-ms: 30`, wildcard/dual `Host` |
@@ -224,8 +224,10 @@ for API credentials, the hardened dual-stack (`::` with `IPV6_V6ONLY=0`)
 `subscription_server.py` (off-thread TLS pool, async background SWR usage
 refresher, `SIGHUP`/mtime zero-downtime cert reload, HTTP/1.1 keep-alive + gzip,
 `Type=notify` watchdog, unprivileged `racknerd-sub`/`tls-cert`, served via CF
-Origin Rule `:443 -> :2087`), `mihomo -t`-gated profile publishing, and 5-minute
-health/drift probes. API credentials must never enter the client profile. When
+Origin Rule `:443 -> :2087`), `mihomo -t`-gated profile publishing, persistent
+Hysteria2 + 3x-ui per-user traffic accounting (`scripts/vps_traffic_stats.py`,
+`vps-traffic-stats.timer`, and `vps-traffic-report`), and 5-minute health/drift
+probes. API credentials must never enter the client profile. When
 expiry display is requested, use the optional `expires_at` setting with a
 verified source and renewal-update procedure.
 
@@ -265,7 +267,11 @@ the downloaded filename or imported profile name.
 - `x-ui.service.d/20-x-ui-local.conf` (`LimitNOFILE=1048576`, calibrated `GOMEMLIMIT`,
   `OOMScoreAdjust=-500`), 60s child-`xray` watchdog, `hysteria-server` +
   `hysteria-port-redirect` (`table inet hy2_redirect` dual-stack `:443` +
-  IPv4-only `35000-44999` → `:34443`), SQLite WAL + online backup, and hardened
+  IPv4-only `35000-44999` → `:34443`), loopback-only HY2 `trafficStats`
+  (`127.0.0.1:9999`, 401 unauthenticated, unreachable externally) +
+  `vps-traffic-stats.timer` + `hysteria-server` pre-stop flush drop-in
+  (restart persistence and `vps-traffic-report` verified), SQLite WAL + online
+  backup, and hardened
   `racknerd-subscription.service` (`Type=notify`, dual-stack, `racknerd-sub`)
   run and autostart. DNS-01 (or Origin CA when HY2 is omitted) reload hooks
   cover every certificate consumer (`systemctl reload racknerd-subscription`,

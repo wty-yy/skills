@@ -689,6 +689,27 @@ cleanly ahead of TCP Reality + Cloudflare fallback
   floods on mobile/WiFi; omit `bandwidth:` on the server so client rates
   negotiate cleanly). **Always** keep Hysteria2 additive ahead of TCP Reality +
   Cloudflare fallback so ISP UDP QoS or campus firewalls fail over cleanly.
+- **Loopback-only `trafficStats` & restart-safe per-user accounting**:
+  Because `hysteria-server` runs independently of `3x-ui`, its per-user traffic
+  is invisible in `x-ui.db` unless Hysteria2's built-in `trafficStats` API is
+  enabled. Always configure `trafficStats` in `/etc/hysteria/config.yaml`
+  (`0640 root:hysteria`) bound **exclusively** to loopback with a strong
+  per-VPS random secret (≥192-bit hex/URL-safe; **never** bind `0.0.0.0` or
+  `::`):
+  ```yaml
+  trafficStats:
+    listen: 127.0.0.1:9999
+    secret: "<STRONG_RANDOM_SECRET>"
+  ```
+  Because Hysteria2 resets in-memory `/traffic` counters on every restart, pair
+  this with the bundled zero-dependency collector and merged report tool
+  (`scripts/vps_traffic_stats.py` + `assets/vps-traffic-stats.{service,timer}`
+  + `assets/hysteria-traffic-stats-dropin.conf` — see
+  [subscription-and-usage.md](subscription-and-usage.md)) so traffic is
+  persisted every 60 seconds, flushed immediately before graceful restarts via
+  `ExecStop=-+`, tracked across process restarts via systemd `instance_id`, and
+  merged cleanly with `3x-ui` (`VMess` / `XHTTP` / `Reality`) per user via
+  `vps-traffic-report`.
 
 ## `DO NOT ENABLE` guardrails
 
