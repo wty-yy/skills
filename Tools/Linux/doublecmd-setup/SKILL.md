@@ -1,6 +1,6 @@
 ---
 name: doublecmd-setup
-description: "在 Debian/Ubuntu 等 Linux 桌面上安装并配置 Qt5 版 Double Commander（doublecmd-qt 1.2.11 + adwaita-dark）为默认文件管理器，接管 XDG 目录关联与 D-Bus org.freedesktop.FileManager1 服务以消除与 GNOME Nautilus 同时弹窗的问题，自动部署 QT_X11_NO_MITSHM=1 暗色启动包装脚本、操作面板进度显示（ProgressKind=2 防 X11/NVIDIA 弹窗黑屏）、Fcitx5 中文重命名防 F1 误触修补（shortcuts.scf），并配置单实例新标签页、F2 仅选中主文件名、完整文件名自适应列宽、默认显示隐藏文件及拖拽默认移动（剪切）。适用于新机迁移、桌面文件管理器替换与配置维护；不适用于替换浏览器或软件的上传/另存为 FileChooser 文件选择对话框。"
+description: "在 Debian/Ubuntu 等 Linux 桌面上安装并配置 Qt5 版 Double Commander（doublecmd-qt 1.2.11 + adwaita-dark）为默认文件管理器，接管 XDG 目录关联与 D-Bus org.freedesktop.FileManager1 服务以消除与 GNOME Nautilus 同时弹窗的问题，自动部署 QT_X11_NO_MITSHM=1 暗色启动包装脚本、操作面板进度显示（ProgressKind=2 防 X11/NVIDIA 弹窗黑屏）、Fcitx5 中文重命名防 F1 误触修补（shortcuts.scf）与按应用禁用行内预编辑（FCITX_NO_PREEDIT_APPS 防拼音 preedit 错位残留），并配置单实例新标签页、F2 仅选中主文件名、完整文件名自适应列宽、默认显示隐藏文件及拖拽默认移动（剪切）。适用于新机迁移、桌面文件管理器替换与配置维护；不适用于替换浏览器或软件的上传/另存为 FileChooser 文件选择对话框。"
 ---
 
 # Double Commander Setup
@@ -59,6 +59,7 @@ Double Commander 退出时会用内存状态覆盖磁盘上的 `doublecmd.xml` �
 - **桌面与 D-Bus 接管**：安装 `~/.local/bin/doublecmd-filemanager1.py`、`~/.local/bin/doublecmd-open`、`~/.local/share/dbus-1/services/org.freedesktop.FileManager1.service` 与 `~/.local/share/applications/doublecmd.desktop`（`StartupWMClass=Doublecmd`，Dock 右键菜单提供「新建窗口」），全部指向 `~/.local/bin/doublecmd` 并将 `inode/directory` 默认关联设为 `doublecmd.desktop`。普通文件自动打开父目录并定位光标，压缩包文件（`.zip`、`.tar.gz`、`.deb` 等）自动打开所在父目录以避免误入压缩包内部视图。
 - **操作面板内嵌进度（防压缩/复制弹独立小窗黑屏）**：设置 `FileOperations/ProgressKind=2`（`fopkOperationsPanel`），将压缩、复制、移动进度条直接嵌入主窗口底部操作面板，避免 GNOME X11（Mutter）+ NVIDIA 下独立进度小窗 `TfrmFileOp` 切换瞬间触发 `MetaWindowActorX11 has been already disposed` 残留黑框。
 - **Fcitx5 中文重命名防 `F1` 误触帮助网页**：修补 `~/.config/doublecmd/shortcuts.scf`（自动备份至 `shortcuts.scf.bak`），移除 `Main` 窗体的 `F1`（`cm_HelpIndex`）并将 `F2`～`F9` 限定在 `<Control>Files Panel</Control>` 作用域，规避 Lazarus Qt5/Qt6 后端处理 Fcitx5 上屏事件时将字符低字节误派发为功能键（如“数” `U+6570` / “买” `U+4E70` 碰撞 `F1`）的上游 Bug。
+- **Fcitx5 按应用禁用行内预编辑（防重命名框蓝底虚线拼音错位残留）**：由于 `doublecmd-qt`（Lazarus `libQt5Pas`）仅接管 `QInputMethodEvent_commitString` 而不完整同步行内预编辑（`preeditString`）锚点，在 Fcitx5 + Rime/Pinyin 开启应用内预编辑时容易出现拼音串残留在已上屏汉字前方的错位现象。脚本检测到 Fcitx5 时，会自动向 `~/.config/environment.d/fcitx5-preedit.conf`、`~/.config/autostart/org.fcitx.Fcitx5.desktop` 与 `~/.xprofile` 写入 `FCITX_NO_PREEDIT_APPS="gvim.*,wps.*,wpp.*,et.*,doublecmd.*"` 并按需热重启 `fcitx5 -r -d`（保留官方默认列表，仅对 `doublecmd.*` 关闭行内预编辑，拼音只在悬浮候选框显示、选词后干净上屏，不影响浏览器/VS Code/微信等其他软件）。
 - **单实例与新标签页**：设置 `Behaviours/OnlyOneAppInstance=True`，外部目录统一通过 `doublecmd -C -T` 在已有窗口新建标签页打开。
 - **重命名与完整文件名显示**：设置 `FileOperations/RenameSelOnlyName=True`（按 `F2` 原地重命名时仅选中扩展名前的主文件名）；将 `Default` 列集合更新为「名称（`[DC().GETFILENAME{}]` 含后缀完整文件名）/ 大小 / 日期」三列，开启 `Behaviours/AutoFillColumns=True`、`Behaviours/AutoSizeColumn=0`、`Behaviours/ExtendCellWidth=True` 与 `FilesViews/ColumnsView/LongInStatus=True`。
 - **默认显示隐藏文件**：设置 `Behaviours/ShowSystemFiles=True`（日常可按 `Ctrl+.` 临时切换）。
@@ -67,10 +68,11 @@ Double Commander 退出时会用内存状态覆盖磁盘上的 `doublecmd.xml` �
 ## 验证与回滚
 
 ```bash
-# 校验全部配置项（含 Qt5 包装脚本、ProgressKind=2、shortcuts.scf、MIME 关联与 D-Bus FileManager1）
+# 校验全部配置项（含 Qt5 包装脚本、ProgressKind=2、shortcuts.scf、Fcitx5 preedit 屏蔽、MIME 关联与 D-Bus FileManager1）
 /usr/bin/python3 "$SKILL_DIR/scripts/setup_doublecmd.py" --status
 gio mime inode/directory
 gdbus introspect --session --dest org.freedesktop.FileManager1 --object-path /org/freedesktop/FileManager1
+dbus-send --print-reply=literal --dest=org.fcitx.Fcitx5 /controller org.fcitx.Fcitx.Controller1.DebugInfo | grep -i doublecmd
 ```
 
 需要移除包装脚本、D-Bus 与启动器接管并恢复系统默认文件管理器时执行：

@@ -10,7 +10,9 @@ Overview:
     idempotently to enable single-instance mode, stem-only F2 rename selection,
     full filename column layout, hidden-file visibility, move-on-drag-and-drop,
     embedded Operations Panel progress (ProgressKind=2, preventing X11/NVIDIA
-    TfrmFileOp black screens), and Fcitx5 F1/F2-F9 IME collision protection.
+    TfrmFileOp black screens), Fcitx5 F1/F2-F9 IME collision protection, and
+    per-app Fcitx5 inline preedit suppression (FCITX_NO_PREEDIT_APPS=...,doublecmd.*)
+    so Lazarus Qt5 inline rename never desyncs/sticks preedit text.
 
 Quick Start:
     python3 setup_doublecmd.py --apply --restart
@@ -34,6 +36,7 @@ from __future__ import annotations
 
 import argparse
 import os
+import re
 import shutil
 import signal
 import subprocess
@@ -57,6 +60,10 @@ XML_SETTINGS: dict[str, str] = {
 }
 
 F_KEY_SCOPED: set[str] = {f"F{i}" for i in range(2, 10)}
+
+FCITX_NO_PREEDIT_DEFAULTS: tuple[str, ...] = ("gvim.*", "wps.*", "wpp.*", "et.*")
+FCITX_NO_PREEDIT_TARGET = "doublecmd.*"
+_FCITX_ENV_TOKEN_RE = re.compile(r"FCITX_NO_PREEDIT_APPS=([^\s\"']+|\"[^\"]*\"|'[^']*')")
 
 
 class DoubleCmdConfigurator:
@@ -86,6 +93,10 @@ class DoubleCmdConfigurator:
         self.mimeapps_path = self.home / ".config" / "mimeapps.list"
         self.dc_xml_path = self.dc_config_dir / "doublecmd.xml"
         self.shortcuts_scf_path = self.dc_config_dir / "shortcuts.scf"
+        self.fcitx_config_dir = self.home / ".config" / "fcitx5"
+        self.fcitx_autostart_dst = self.home / ".config" / "autostart" / "org.fcitx.Fcitx5.desktop"
+        self.fcitx_envd_dst = self.home / ".config" / "environment.d" / "fcitx5-preedit.conf"
+        self.xprofile_path = self.home / ".xprofile"
 
     def _resolve_system_binary(self) -> str:
         """Locate the real system doublecmd executable (excluding ~/.local/bin/doublecmd)."""
@@ -388,6 +399,246 @@ class DoubleCmdConfigurator:
         tree.write(self.shortcuts_scf_path, encoding="UTF-8", xml_declaration=True)
         return self.shortcuts_scf_path
 
+    def _has_fcitx5(self) -> bool:
+        """Return True if Fcitx5 is installed or configured for this home directory."""
+        if (
+            self.fcitx_config_dir.is_dir()
+            or self.fcitx_autostart_dst.exists()
+            or self.fcitx_envd_dst.exists()
+        ):
+            return True
+        return self.home == Path.home().resolve() and shutil.which("fcitx5") is not None
+
+    @staticmethod
+    def _merge_no_preedit_apps(raw_value: str | None) -> str:
+        """Merge doublecmd.* into FCITX_NO_PREEDIT_APPS while preserving upstream defaults."""
+        cleaned = (raw_value or "").strip().strip('"').strip("'")
+        entries = [part.strip() for part in cleaned.split(",") if part.strip()] if cleaned else []
+        if not entries:
+            entries = list(FCITX_NO_PREEDIT_DEFAULTS)
+        if not any(item in (FCITX_NO_PREEDIT_TARGET, "doublecmd") for item in entries):
+            entries.append(FCITX_NO_PREEDIT_TARGET)
+        return ",".join(dict.fromkeys(entries))
+
+    @staticmethod
+    def _strip_doublecmd_from_no_preedit(raw_value: str) -> str:
+        """Remove doublecmd entries from a comma-separated FCITX_NO_PREEDIT_APPS string."""
+        cleaned = raw_value.strip().strip('"').strip("'")
+        kept = [
+            part.strip()
+            for part in cleaned.split(",")
+            if part.strip() and part.strip() not in (FCITX_NO_PREEDIT_TARGET, "doublecmd")
+        ]
+        return ",".join(kept)
+
+    @staticmethod
+    def _read_fcitx5_running_env() -> tuple[int | None, dict[str, str]]:
+        """Return (pid, env_dict) for the current user's running fcitx5 daemon, if any."""
+        res = subprocess.run(
+            ["pgrep", "-u", str(os.getuid()), "-x", "fcitx5"],
+            capture_output=True,
+            text=True,
+        )
+        if res.returncode != 0:
+            return None, {}
+        first = next((line.strip() for line in res.stdout.splitlines() if line.strip().isdigit()), None)
+        if not first:
+            return None, {}
+        pid = int(first)
+        env_map: dict[str, str] = {}
+        try:
+            raw = Path(f"/proc/{pid}/environ").read_bytes()
+            for chunk in raw.split(b"\0"):
+                if b"=" in chunk:
+                    k, v = chunk.split(b"=", 1)
+                    env_map[k.decode("utf-8", "ignore")] = v.decode("utf-8", "ignore")
+        except OSError:
+            pass
+        return pid, env_map
+
+    def _update_fcitx_autostart_desktop(self, merged_value: str) -> None:
+        """Inject FCITX_NO_PREEDIT_APPS into ~/.config/autostart/org.fcitx.Fcitx5.desktop."""
+        if not self.fcitx_autostart_dst.exists() and self.home == Path.home().resolve():
+            sys_desktop = Path("/etc/xdg/autostart/org.fcitx.Fcitx5.desktop")
+            if sys_desktop.is_file():
+                self.fcitx_autostart_dst.parent.mkdir(parents=True, exist_ok=True)
+                shutil.copy2(sys_desktop, self.fcitx_autostart_dst)
+
+        if not self.fcitx_autostart_dst.is_file():
+            return
+
+        lines = self.fcitx_autostart_dst.read_text(encoding="utf-8", errors="ignore").splitlines()
+        out_lines: list[str] = []
+        changed = False
+        for line in lines:
+            if line.startswith("Exec="):
+                exec_body = line[len("Exec="):].strip()
+                m = _FCITX_ENV_TOKEN_RE.search(exec_body)
+                if m:
+                    next_val = self._merge_no_preedit_apps(m.group(1))
+                    new_body = (
+                        exec_body[: m.start()]
+                        + f"FCITX_NO_PREEDIT_APPS={next_val}"
+                        + exec_body[m.end() :]
+                    )
+                elif exec_body.startswith("env "):
+                    new_body = f"env FCITX_NO_PREEDIT_APPS={merged_value} {exec_body[4:].lstrip()}"
+                else:
+                    new_body = f"env FCITX_NO_PREEDIT_APPS={merged_value} {exec_body}"
+                new_line = f"Exec={new_body}"
+                if new_line != line:
+                    changed = True
+                out_lines.append(new_line)
+            else:
+                out_lines.append(line)
+        if changed:
+            self.fcitx_autostart_dst.write_text("\n".join(out_lines) + "\n", encoding="utf-8")
+
+    def _update_xprofile_no_preedit(self, merged_value: str) -> None:
+        """Persist export FCITX_NO_PREEDIT_APPS in ~/.xprofile if it already exists."""
+        if not self.xprofile_path.is_file():
+            return
+        lines = self.xprofile_path.read_text(encoding="utf-8", errors="ignore").splitlines()
+        found = False
+        out_lines: list[str] = []
+        for line in lines:
+            m = _FCITX_ENV_TOKEN_RE.search(line)
+            if m and not line.lstrip().startswith("#"):
+                next_val = self._merge_no_preedit_apps(m.group(1))
+                out_lines.append(f'export FCITX_NO_PREEDIT_APPS="{next_val}"')
+                found = True
+            else:
+                out_lines.append(line)
+        if not found:
+            out_lines.append(f'export FCITX_NO_PREEDIT_APPS="{merged_value}"')
+        self.xprofile_path.write_text("\n".join(out_lines) + "\n", encoding="utf-8")
+
+    def patch_fcitx5_preedit(self) -> bool:
+        """Disable Fcitx5 embedded inline preedit solely for doublecmd.* to prevent Qt5 rename desync."""
+        if not self._has_fcitx5():
+            return False
+
+        existing_val: str | None = None
+        if self.fcitx_envd_dst.is_file():
+            m = _FCITX_ENV_TOKEN_RE.search(self.fcitx_envd_dst.read_text(encoding="utf-8", errors="ignore"))
+            if m:
+                existing_val = m.group(1)
+        merged_value = self._merge_no_preedit_apps(existing_val)
+
+        self.fcitx_envd_dst.parent.mkdir(parents=True, exist_ok=True)
+        self.fcitx_envd_dst.write_text(f"FCITX_NO_PREEDIT_APPS={merged_value}\n", encoding="utf-8")
+        self._update_fcitx_autostart_desktop(merged_value)
+        self._update_xprofile_no_preedit(merged_value)
+
+        if self.home == Path.home().resolve():
+            pid, live_env = self._read_fcitx5_running_env()
+            if shutil.which("systemctl"):
+                subprocess.run(
+                    ["systemctl", "--user", "set-environment", f"FCITX_NO_PREEDIT_APPS={merged_value}"],
+                    capture_output=True,
+                )
+            if shutil.which("dbus-update-activation-environment") and (
+                os.environ.get("DBUS_SESSION_BUS_ADDRESS") or live_env.get("DBUS_SESSION_BUS_ADDRESS")
+            ):
+                env_update = os.environ.copy()
+                if live_env.get("DBUS_SESSION_BUS_ADDRESS"):
+                    env_update["DBUS_SESSION_BUS_ADDRESS"] = live_env["DBUS_SESSION_BUS_ADDRESS"]
+                env_update["FCITX_NO_PREEDIT_APPS"] = merged_value
+                subprocess.run(
+                    ["dbus-update-activation-environment", "--systemd", f"FCITX_NO_PREEDIT_APPS={merged_value}"],
+                    env=env_update,
+                    capture_output=True,
+                )
+            if pid is not None:
+                live_no_preedit = live_env.get("FCITX_NO_PREEDIT_APPS", "")
+                if "doublecmd" not in live_no_preedit and shutil.which("fcitx5"):
+                    restart_env = os.environ.copy()
+                    for key in ("DISPLAY", "WAYLAND_DISPLAY", "DBUS_SESSION_BUS_ADDRESS", "XAUTHORITY"):
+                        if live_env.get(key):
+                            restart_env[key] = live_env[key]
+                    restart_env["FCITX_NO_PREEDIT_APPS"] = merged_value
+                    subprocess.Popen(
+                        [shutil.which("fcitx5") or "/usr/bin/fcitx5", "-r", "-d"],
+                        env=restart_env,
+                        stdin=subprocess.DEVNULL,
+                        stdout=subprocess.DEVNULL,
+                        stderr=subprocess.DEVNULL,
+                        start_new_session=True,
+                    )
+        return True
+
+    def _check_fcitx5_preedit(self) -> tuple[bool, str]:
+        """Verify Fcitx5 FCITX_NO_PREEDIT_APPS suppresses inline preedit for doublecmd.*."""
+        if not self._has_fcitx5():
+            return True, "fcitx5 not detected (skipped)"
+
+        problems: list[str] = []
+        if not self.fcitx_envd_dst.is_file():
+            problems.append(f"missing {self.fcitx_envd_dst}")
+        else:
+            txt = self.fcitx_envd_dst.read_text(encoding="utf-8", errors="ignore")
+            if "FCITX_NO_PREEDIT_APPS=" not in txt or "doublecmd" not in txt:
+                problems.append(f"doublecmd.* missing in {self.fcitx_envd_dst}")
+
+        if self.fcitx_autostart_dst.is_file():
+            txt = self.fcitx_autostart_dst.read_text(encoding="utf-8", errors="ignore")
+            exec_line = next((ln for ln in txt.splitlines() if ln.startswith("Exec=")), "")
+            if "FCITX_NO_PREEDIT_APPS=" not in exec_line or "doublecmd" not in exec_line:
+                problems.append(f"Exec missing FCITX_NO_PREEDIT_APPS in {self.fcitx_autostart_dst}")
+
+        if self.home == Path.home().resolve():
+            pid, live_env = self._read_fcitx5_running_env()
+            if pid is not None and "doublecmd" not in live_env.get("FCITX_NO_PREEDIT_APPS", ""):
+                problems.append(f"running fcitx5 (PID {pid}) lacks FCITX_NO_PREEDIT_APPS=...,doublecmd.*")
+
+        if not problems:
+            return True, f"doublecmd.* excluded via FCITX_NO_PREEDIT_APPS ({self.fcitx_envd_dst})"
+        return False, "; ".join(problems)
+
+    def _revert_fcitx5_preedit(self) -> None:
+        """Remove Double Commander entries from Fcitx5 no-preedit user overrides."""
+        self.fcitx_envd_dst.unlink(missing_ok=True)
+        if self.fcitx_autostart_dst.is_file():
+            lines = self.fcitx_autostart_dst.read_text(encoding="utf-8", errors="ignore").splitlines()
+            out_lines: list[str] = []
+            changed = False
+            for line in lines:
+                if line.startswith("Exec="):
+                    m = _FCITX_ENV_TOKEN_RE.search(line)
+                    if m and "doublecmd" in m.group(1):
+                        stripped = self._strip_doublecmd_from_no_preedit(m.group(1))
+                        if stripped == ",".join(FCITX_NO_PREEDIT_DEFAULTS) or not stripped:
+                            new_line = re.sub(
+                                r"^Exec=env\s+FCITX_NO_PREEDIT_APPS=[^\s]+\s+",
+                                "Exec=",
+                                line,
+                            )
+                        else:
+                            new_line = line[: m.start()] + f"FCITX_NO_PREEDIT_APPS={stripped}" + line[m.end() :]
+                        if new_line != line:
+                            changed = True
+                        out_lines.append(new_line)
+                        continue
+                out_lines.append(line)
+            if changed:
+                self.fcitx_autostart_dst.write_text("\n".join(out_lines) + "\n", encoding="utf-8")
+
+        if self.xprofile_path.is_file():
+            lines = self.xprofile_path.read_text(encoding="utf-8", errors="ignore").splitlines()
+            out_lines = []
+            changed = False
+            for line in lines:
+                m = _FCITX_ENV_TOKEN_RE.search(line)
+                if m and not line.lstrip().startswith("#") and "doublecmd" in m.group(1):
+                    stripped = self._strip_doublecmd_from_no_preedit(m.group(1))
+                    changed = True
+                    if stripped and stripped != ",".join(FCITX_NO_PREEDIT_DEFAULTS):
+                        out_lines.append(f'export FCITX_NO_PREEDIT_APPS="{stripped}"')
+                    continue
+                out_lines.append(line)
+            if changed:
+                self.xprofile_path.write_text("\n".join(out_lines) + "\n", encoding="utf-8")
+
     def _check_wrapper_script(self) -> tuple[bool, str]:
         """Verify ~/.local/bin/doublecmd exists, is executable, and sets Qt5 env overrides."""
         if not self.dc_wrapper_dst.exists():
@@ -570,6 +821,10 @@ class DoubleCmdConfigurator:
         print(f"[{'OK' if scf_ok else 'DIFF'}] shortcuts.scf IME fix: {scf_detail}")
         all_ok = all_ok and scf_ok
 
+        preedit_ok, preedit_detail = self._check_fcitx5_preedit()
+        print(f"[{'OK' if preedit_ok else 'DIFF'}] Fcitx5 preedit guard: {preedit_detail}")
+        all_ok = all_ok and preedit_ok
+
         return 0 if all_ok else 1
 
     def revert(self) -> None:
@@ -582,6 +837,7 @@ class DoubleCmdConfigurator:
             self.desktop_file_dst,
         ):
             path.unlink(missing_ok=True)
+        self._revert_fcitx5_preedit()
         self._reload_desktop_and_dbus()
 
 
@@ -648,10 +904,12 @@ def main() -> int:
     configurator.install_desktop_and_dbus()
     xml_path = configurator.patch_doublecmd_xml()
     scf_path = configurator.patch_shortcuts_scf()
+    fcitx_patched = configurator.patch_fcitx5_preedit()
+    fcitx_note = " + Fcitx5 FCITX_NO_PREEDIT_APPS" if fcitx_patched else ""
     if scf_path is not None:
-        print(f"Configured Double Commander integration and patched {xml_path} & {scf_path}")
+        print(f"Configured Double Commander integration{fcitx_note} and patched {xml_path} & {scf_path}")
     else:
-        print(f"Configured Double Commander integration and patched {xml_path} (shortcuts.scf not present yet)")
+        print(f"Configured Double Commander integration{fcitx_note} and patched {xml_path} (shortcuts.scf not present yet)")
 
     if is_live_home and args.restart:
         configurator.launch_detached()
