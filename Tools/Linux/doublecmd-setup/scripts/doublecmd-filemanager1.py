@@ -5,9 +5,12 @@ Overview:
     Registers org.freedesktop.FileManager1 on the session D-Bus and forwards
     ShowFolders, ShowItems, and ShowItemProperties requests to Double Commander
     in single-instance new-tab mode (-C -T). Exits automatically after idle timeout.
+    Also provides a --show-items CLI mode used by the ~/.local/bin/nautilus
+    --select shim for apps (such as Linux WeChat) that bypass FileManager1.
 
 Quick Start:
     /usr/bin/python3 ~/.local/bin/doublecmd-filemanager1.py
+    /usr/bin/python3 ~/.local/bin/doublecmd-filemanager1.py --show-items /path/to/file
 
 Notes:
     Uses /usr/bin/python3 explicitly so conda or virtualenv Python environments
@@ -232,7 +235,16 @@ class FileManager1Bridge:
 
 
 def main() -> int:
-    """Start the D-Bus owner loop for org.freedesktop.FileManager1."""
+    """Start the D-Bus owner loop for org.freedesktop.FileManager1, or open CLI items."""
+    if len(sys.argv) >= 2 and sys.argv[1] == "--show-items":
+        loop = GLib.MainLoop()
+        service = FileManager1Bridge(loop)
+        if service.idle_source_id is not None:
+            GLib.source_remove(service.idle_source_id)
+            service.idle_source_id = None
+        service.open_in_doublecmd(sys.argv[2:], "", folder_only=False)
+        return 0
+
     loop = GLib.MainLoop()
     service = FileManager1Bridge(loop)
     owner_id = Gio.bus_own_name(

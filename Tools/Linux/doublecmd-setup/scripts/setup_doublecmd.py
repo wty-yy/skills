@@ -2,17 +2,19 @@
 """Configure Double Commander as the default Linux file manager with ergonomic defaults.
 
 Overview:
-    Installs user-level Qt5 wrapper (~/.local/bin/doublecmd with adwaita-dark and
-    QT_X11_NO_MITSHM=1), XDG MIME, and D-Bus org.freedesktop.FileManager1 overrides
-    so opening folders and clicking "Show in Folder" across browsers, Zotero, and
-    IDEs exclusively opens Double Commander in a new tab (-C -T) without spawning
-    GNOME Nautilus. Patches ~/.config/doublecmd/doublecmd.xml and shortcuts.scf
-    idempotently to enable single-instance mode, stem-only F2 rename selection,
-    full filename column layout, hidden-file visibility, move-on-drag-and-drop,
-    embedded Operations Panel progress (ProgressKind=2, preventing X11/NVIDIA
-    TfrmFileOp black screens), Fcitx5 F1/F2-F9 IME collision protection, and
-    per-app Fcitx5 inline preedit suppression (FCITX_NO_PREEDIT_APPS=...,doublecmd.*)
-    so Lazarus Qt5 inline rename never desyncs/sticks preedit text.
+    Installs user-level Qt5 wrapper (~/.local/bin/doublecmd with adwaita-dark,
+    QT_X11_NO_MITSHM=1, and LD_PRELOAD libdoublecmd-imfix.so to fix Lazarus Qt5
+    TUTF8Char 7-byte truncation when committing >=3 Chinese characters via IME),
+    XDG MIME, D-Bus org.freedesktop.FileManager1 overrides, and a surgical
+    ~/.local/bin/nautilus --select shim (forwarding apps like Linux WeChat that
+    hardcode `nautilus --select` while passing all other calls including
+    `--gapplication-service` through to /usr/bin/nautilus). Patches
+    ~/.config/doublecmd/doublecmd.xml and shortcuts.scf idempotently to enable
+    single-instance mode, stem-only F2 rename selection, full filename column
+    layout, hidden-file visibility, move-on-drag-and-drop, embedded Operations
+    Panel progress (ProgressKind=2, preventing X11/NVIDIA TfrmFileOp black
+    screens), Fcitx5 F1/F2-F9 IME collision protection, and per-app Fcitx5
+    inline preedit suppression (FCITX_NO_PREEDIT_APPS=...,doublecmd.*).
 
 Quick Start:
     python3 setup_doublecmd.py --apply --restart
@@ -37,6 +39,7 @@ from __future__ import annotations
 import argparse
 import os
 import re
+import shlex
 import shutil
 import signal
 import subprocess
@@ -78,6 +81,7 @@ class DoubleCmdConfigurator:
         self.home = home_dir.expanduser().resolve()
         self.script_dir = script_dir.resolve()
         self.bin_dir = self.home / ".local" / "bin"
+        self.lib_dir = self.home / ".local" / "lib"
         self.apps_dir = self.home / ".local" / "share" / "applications"
         self.dbus_dir = self.home / ".local" / "share" / "dbus-1" / "services"
         self.dc_config_dir = self.home / ".config" / "doublecmd"
@@ -85,6 +89,13 @@ class DoubleCmdConfigurator:
         self.dc_wrapper_dst = self.bin_dir / "doublecmd"
         self.system_doublecmd_bin = self._resolve_system_binary()
         self.doublecmd_bin = str(self.dc_wrapper_dst)
+
+        self.imfix_src_dst = self.lib_dir / "doublecmd_imfix.cpp"
+        self.imfix_ver_dst = self.lib_dir / "doublecmd_imfix.ver"
+        self.imfix_so_dst = self.lib_dir / "libdoublecmd-imfix.so"
+
+        self.nautilus_shim_dst = self.bin_dir / "nautilus"
+        self.system_nautilus_bin = self._resolve_system_nautilus()
 
         self.fm1_script_dst = self.bin_dir / "doublecmd-filemanager1.py"
         self.open_wrapper_dst = self.bin_dir / "doublecmd-open"
@@ -97,6 +108,18 @@ class DoubleCmdConfigurator:
         self.fcitx_autostart_dst = self.home / ".config" / "autostart" / "org.fcitx.Fcitx5.desktop"
         self.fcitx_envd_dst = self.home / ".config" / "environment.d" / "fcitx5-preedit.conf"
         self.xprofile_path = self.home / ".xprofile"
+
+    def _resolve_system_nautilus(self) -> str | None:
+        """Locate the real system nautilus binary (excluding ~/.local/bin/nautilus)."""
+        shim_resolved = self.nautilus_shim_dst.resolve()
+        for candidate in ("/usr/bin/nautilus", "/usr/local/bin/nautilus"):
+            p = Path(candidate)
+            if p.exists() and p.resolve() != shim_resolved:
+                return candidate
+        which_bin = shutil.which("nautilus")
+        if which_bin and Path(which_bin).resolve() != shim_resolved:
+            return which_bin
+        return None
 
     def _resolve_system_binary(self) -> str:
         """Locate the real system doublecmd executable (excluding ~/.local/bin/doublecmd)."""
@@ -205,16 +228,184 @@ class DoubleCmdConfigurator:
             start_new_session=True,
         )
 
-    def install_desktop_and_dbus(self) -> None:
-        """Write Qt5 wrapper, helper scripts, D-Bus FileManager1 override, desktop file, and MIME association."""
+    def install_imfix_shim(self) -> tuple[bool, str]:
+        """Compile and install ~/.local/lib/libdoublecmd-imfix.so atomically.
+
+        Splits multi-character QInputMethodEvent commits (>7 UTF-8 bytes) per
+        Unicode codepoint so Lazarus LCL Qt5 TUTF8Char (string[7]) does not
+        truncate >=3 Chinese characters to the first 2 characters.
+        """
+        src = self.script_dir / "doublecmd_imfix.cpp"
+        ver = self.script_dir / "doublecmd_imfix.ver"
+        if not src.exists() or not ver.exists():
+            return False, f"missing source files under {self.script_dir}"
+
+        self.lib_dir.mkdir(parents=True, exist_ok=True)
+        shutil.copyfile(src, self.imfix_src_dst)
+        shutil.copyfile(ver, self.imfix_ver_dst)
+
+        gxx = shutil.which("g++")
+        if not gxx:
+            return False, "g++ not found (install via: sudo apt install -y g++ qtbase5-dev)"
+
+        cflags: list[str] = []
+        libs: list[str] = ["-lQt5Gui", "-lQt5Core", "-ldl"]
+        pkg_cfg = shutil.which("pkg-config")
+        if pkg_cfg:
+            res_c = subprocess.run(
+                [pkg_cfg, "--cflags", "Qt5Gui", "Qt5Core"],
+                capture_output=True,
+                text=True,
+            )
+            res_l = subprocess.run(
+                [pkg_cfg, "--libs", "Qt5Gui", "Qt5Core"],
+                capture_output=True,
+                text=True,
+            )
+            if res_c.returncode == 0 and res_l.returncode == 0:
+                cflags = shlex.split(res_c.stdout)
+                libs = shlex.split(res_l.stdout) + ["-ldl"]
+
+        if not cflags:
+            multiarch = ""
+            res_ma = subprocess.run([gxx, "-print-multiarch"], capture_output=True, text=True)
+            if res_ma.returncode == 0:
+                multiarch = res_ma.stdout.strip()
+            include_candidates = []
+            if multiarch:
+                include_candidates.append(Path(f"/usr/include/{multiarch}/qt5"))
+            include_candidates.append(Path("/usr/include/qt5"))
+            qt5_inc = next(
+                (p for p in include_candidates if (p / "QtGui" / "QInputMethodEvent").exists()),
+                None,
+            )
+            if qt5_inc is None:
+                return (
+                    False,
+                    "Qt5 dev headers missing (install via: sudo apt install -y g++ qtbase5-dev)",
+                )
+            cflags = [f"-I{qt5_inc}"]
+
+        tmp_so = self.lib_dir / f".libdoublecmd-imfix.so.{os.getpid()}.tmp"
+        cmd = [
+            gxx,
+            "-O2",
+            "-shared",
+            "-fPIC",
+            *cflags,
+            f"-Wl,--version-script={self.imfix_ver_dst}",
+            "-o",
+            str(tmp_so),
+            str(self.imfix_src_dst),
+            *libs,
+        ]
+        res = subprocess.run(cmd, capture_output=True, text=True)
+        if res.returncode != 0:
+            tmp_so.unlink(missing_ok=True)
+            err_tail = (res.stderr or res.stdout or "").strip().splitlines()[-3:]
+            return False, f"compile failed: {' | '.join(err_tail)}"
+
+        tmp_so.chmod(0o755)
+        os.replace(tmp_so, self.imfix_so_dst)
+        return True, str(self.imfix_so_dst)
+
+    def _install_nautilus_select_shim(self) -> None:
+        """Install ~/.local/bin/nautilus to forward --select calls to Double Commander."""
+        if not self.system_nautilus_bin:
+            return
+
+        shim = (
+            "#!/bin/sh\n"
+            "# Intercept `nautilus --select <path>` (used by Linux WeChat and similar apps\n"
+            "# that hardcode `which nautilus` + `nautilus --select` instead of honoring\n"
+            "# org.freedesktop.FileManager1) and forward it to Double Commander.\n"
+            "# All other invocations (including `--gapplication-service` for GNOME desktop\n"
+            "# icons and plain `nautilus`) pass straight through to the real nautilus.\n\n"
+            f'REAL_NAUTILUS="{self.system_nautilus_bin}"\n\n'
+            'if [ "${DOUBLECMD_NAUTILUS_BYPASS:-0}" = "1" ]; then\n'
+            '    exec "$REAL_NAUTILUS" "$@"\n'
+            "fi\n\n"
+            "select_mode=0\n"
+            'for arg in "$@"; do\n'
+            '    case "$arg" in\n'
+            "        --)\n"
+            "            break\n"
+            "            ;;\n"
+            "        --select|-s|--select=*)\n"
+            "            select_mode=1\n"
+            "            break\n"
+            "            ;;\n"
+            "    esac\n"
+            "done\n\n"
+            'if [ "$select_mode" -eq 0 ]; then\n'
+            '    exec "$REAL_NAUTILUS" "$@"\n'
+            "fi\n\n"
+            f'FM1_SCRIPT="{self.fm1_script_dst}"\n'
+            f'DC_OPEN="{self.open_wrapper_dst}"\n\n'
+            "targets_set=0\n"
+            "after_dd=0\n"
+            "count=$#\n"
+            "i=0\n"
+            'while [ "$i" -lt "$count" ]; do\n'
+            "    arg=$1\n"
+            "    shift\n"
+            "    i=$((i + 1))\n"
+            '    if [ "$after_dd" -eq 1 ]; then\n'
+            '        set -- "$@" "$arg"\n'
+            "        targets_set=1\n"
+            "        continue\n"
+            "    fi\n"
+            '    case "$arg" in\n'
+            "        --)\n"
+            "            after_dd=1\n"
+            "            ;;\n"
+            "        --select|-s|--no-desktop|--browser)\n"
+            "            ;;\n"
+            "        --select=*)\n"
+            "            val=${arg#--select=}\n"
+            '            if [ -n "$val" ]; then\n'
+            '                set -- "$@" "$val"\n'
+            "                targets_set=1\n"
+            "            fi\n"
+            "            ;;\n"
+            "        -*)\n"
+            "            ;;\n"
+            "        *)\n"
+            '            set -- "$@" "$arg"\n'
+            "            targets_set=1\n"
+            "            ;;\n"
+            "    esac\n"
+            "done\n\n"
+            'if [ "$targets_set" -eq 0 ]; then\n'
+            '    exec "$REAL_NAUTILUS" --select\n'
+            "fi\n\n"
+            "# Prevent bundled Qt apps (WeChat, AppImages, etc.) from leaking their\n"
+            "# private Qt plugin or library paths into Double Commander.\n"
+            "unset LD_LIBRARY_PATH QT_PLUGIN_PATH QT_QPA_PLATFORM_PLUGIN_PATH\n\n"
+            'if [ -x "$FM1_SCRIPT" ]; then\n'
+            '    exec /usr/bin/python3 "$FM1_SCRIPT" --show-items "$@"\n'
+            "fi\n\n"
+            'exec "$DC_OPEN" "$@"\n'
+        )
+        self.nautilus_shim_dst.write_text(shim, encoding="utf-8")
+        self.nautilus_shim_dst.chmod(0o755)
+
+    def install_desktop_and_dbus(self) -> tuple[bool, str]:
+        """Write Qt5 wrapper, imfix shim, helper scripts, D-Bus FileManager1 override, nautilus shim, desktop file, and MIME association."""
         self.bin_dir.mkdir(parents=True, exist_ok=True)
         self.apps_dir.mkdir(parents=True, exist_ok=True)
         self.dbus_dir.mkdir(parents=True, exist_ok=True)
+
+        imfix_ok, imfix_detail = self.install_imfix_shim()
 
         dc_wrapper = (
             "#!/bin/sh\n"
             'export QT_STYLE_OVERRIDE="${QT_STYLE_OVERRIDE:-adwaita-dark}"\n'
             'export QT_X11_NO_MITSHM="${QT_X11_NO_MITSHM:-1}"\n'
+            f'IMFIX_SO="{self.imfix_so_dst}"\n'
+            'if [ -r "$IMFIX_SO" ]; then\n'
+            '    export LD_PRELOAD="${IMFIX_SO}${LD_PRELOAD:+:$LD_PRELOAD}"\n'
+            "fi\n"
             f'exec {self.system_doublecmd_bin} "$@"\n'
         )
         self.dc_wrapper_dst.write_text(dc_wrapper, encoding="utf-8")
@@ -236,6 +427,8 @@ class DoubleCmdConfigurator:
         )
         self.open_wrapper_dst.write_text(open_script, encoding="utf-8")
         self.open_wrapper_dst.chmod(0o755)
+
+        self._install_nautilus_select_shim()
 
         dbus_service = (
             "[D-BUS Service]\n"
@@ -266,6 +459,7 @@ class DoubleCmdConfigurator:
 
         self._ensure_mimeapps_default()
         self._reload_desktop_and_dbus()
+        return imfix_ok, imfix_detail
 
     def _ensure_mimeapps_default(self) -> None:
         """Set inode/directory=doublecmd.desktop surgically in ~/.config/mimeapps.list."""
@@ -640,7 +834,7 @@ class DoubleCmdConfigurator:
                 self.xprofile_path.write_text("\n".join(out_lines) + "\n", encoding="utf-8")
 
     def _check_wrapper_script(self) -> tuple[bool, str]:
-        """Verify ~/.local/bin/doublecmd exists, is executable, and sets Qt5 env overrides."""
+        """Verify ~/.local/bin/doublecmd exists, is executable, and sets Qt5 env + imfix LD_PRELOAD."""
         if not self.dc_wrapper_dst.exists():
             return False, f"missing ({self.dc_wrapper_dst})"
         if not os.access(self.dc_wrapper_dst, os.X_OK):
@@ -648,14 +842,48 @@ class DoubleCmdConfigurator:
         txt = self.dc_wrapper_dst.read_text(encoding="utf-8", errors="ignore")
         has_style = "QT_STYLE_OVERRIDE" in txt and "adwaita-dark" in txt
         has_shm = "QT_X11_NO_MITSHM" in txt
-        if has_style and has_shm:
-            return True, f"{self.dc_wrapper_dst} (adwaita-dark + QT_X11_NO_MITSHM=1)"
+        has_imfix = "libdoublecmd-imfix.so" in txt and "LD_PRELOAD" in txt
+        if has_style and has_shm and has_imfix:
+            return True, f"{self.dc_wrapper_dst} (adwaita-dark + QT_X11_NO_MITSHM=1 + libdoublecmd-imfix.so)"
         missing = []
         if not has_style:
             missing.append("QT_STYLE_OVERRIDE=adwaita-dark")
         if not has_shm:
             missing.append("QT_X11_NO_MITSHM=1")
+        if not has_imfix:
+            missing.append("LD_PRELOAD=libdoublecmd-imfix.so")
         return False, f"{self.dc_wrapper_dst} missing {', '.join(missing)}"
+
+    def _check_imfix_so(self) -> tuple[bool, str]:
+        """Verify ~/.local/lib/libdoublecmd-imfix.so exists and exports sendEvent@@Qt_5."""
+        if not self.imfix_so_dst.exists():
+            return False, f"missing ({self.imfix_so_dst}; install g++ qtbase5-dev and re-run --apply)"
+        nm_bin = shutil.which("nm")
+        if nm_bin:
+            res = subprocess.run(
+                [nm_bin, "-D", "--defined-only", str(self.imfix_so_dst)],
+                capture_output=True,
+                text=True,
+            )
+            if (
+                res.returncode != 0
+                or "_ZN16QCoreApplication9sendEventEP7QObjectP6QEvent@@Qt_5" not in res.stdout
+            ):
+                return False, f"{self.imfix_so_dst} missing sendEvent@@Qt_5 export"
+        return True, f"{self.imfix_so_dst} (QCoreApplication::sendEvent@@Qt_5)"
+
+    def _check_nautilus_shim(self) -> tuple[bool, str]:
+        """Verify ~/.local/bin/nautilus intercepts --select and forwards to Double Commander."""
+        if not self.system_nautilus_bin:
+            return True, "not needed (system nautilus not installed)"
+        if not self.nautilus_shim_dst.exists():
+            return False, f"missing ({self.nautilus_shim_dst})"
+        if not os.access(self.nautilus_shim_dst, os.X_OK):
+            return False, f"not executable ({self.nautilus_shim_dst})"
+        txt = self.nautilus_shim_dst.read_text(encoding="utf-8", errors="ignore")
+        if "--select" in txt and "--show-items" in txt and self.system_nautilus_bin in txt:
+            return True, f"{self.nautilus_shim_dst} (--select -> doublecmd; other -> {self.system_nautilus_bin})"
+        return False, f"{self.nautilus_shim_dst} missing expected --select forwarding"
 
     def _check_shortcuts_scf(self) -> tuple[bool, str]:
         """Verify shortcuts.scf has F1 cm_HelpIndex removed and F2-F9 scoped to Files Panel."""
@@ -787,9 +1015,13 @@ class DoubleCmdConfigurator:
         """Print current configuration state and return 0 if fully configured."""
         all_ok = True
         wrap_ok, wrap_detail = self._check_wrapper_script()
+        imfix_ok, imfix_detail = self._check_imfix_so()
+        naut_ok, naut_detail = self._check_nautilus_shim()
         checks = [
             ("System doublecmd binary", Path(self.system_doublecmd_bin).exists(), self.system_doublecmd_bin),
             ("Qt5 wrapper script", wrap_ok, wrap_detail),
+            ("Qt5 IME multi-char fix", imfix_ok, imfix_detail),
+            ("Nautilus --select shim", naut_ok, naut_detail),
             ("FileManager1 bridge script", self.fm1_script_dst.exists(), str(self.fm1_script_dst)),
             ("FileManager1 D-Bus service", self.dbus_service_dst.exists(), str(self.dbus_service_dst)),
             ("Desktop launcher override", self.desktop_file_dst.exists(), str(self.desktop_file_dst)),
@@ -828,9 +1060,13 @@ class DoubleCmdConfigurator:
         return 0 if all_ok else 1
 
     def revert(self) -> None:
-        """Remove user-level wrapper, D-Bus, and desktop overrides and reload session services."""
+        """Remove user-level wrapper, imfix shim, nautilus shim, D-Bus, and desktop overrides and reload session services."""
         for path in (
             self.dc_wrapper_dst,
+            self.imfix_so_dst,
+            self.imfix_src_dst,
+            self.imfix_ver_dst,
+            self.nautilus_shim_dst,
             self.dbus_service_dst,
             self.fm1_script_dst,
             self.open_wrapper_dst,
@@ -901,15 +1137,24 @@ def main() -> int:
                 print("ERROR: Failed to stop running Double Commander instances.", file=sys.stderr)
                 return 4
 
-    configurator.install_desktop_and_dbus()
+    imfix_ok, imfix_detail = configurator.install_desktop_and_dbus()
+    if not imfix_ok:
+        print(f"WARNING: Qt5 IME multi-char fix shim skipped: {imfix_detail}", file=sys.stderr)
     xml_path = configurator.patch_doublecmd_xml()
     scf_path = configurator.patch_shortcuts_scf()
     fcitx_patched = configurator.patch_fcitx5_preedit()
-    fcitx_note = " + Fcitx5 FCITX_NO_PREEDIT_APPS" if fcitx_patched else ""
+    extras: list[str] = []
+    if imfix_ok:
+        extras.append("libdoublecmd-imfix.so")
+    if configurator.system_nautilus_bin:
+        extras.append("nautilus --select shim")
+    if fcitx_patched:
+        extras.append("Fcitx5 FCITX_NO_PREEDIT_APPS")
+    extra_note = f" + {' / '.join(extras)}" if extras else ""
     if scf_path is not None:
-        print(f"Configured Double Commander integration{fcitx_note} and patched {xml_path} & {scf_path}")
+        print(f"Configured Double Commander integration{extra_note} and patched {xml_path} & {scf_path}")
     else:
-        print(f"Configured Double Commander integration{fcitx_note} and patched {xml_path} (shortcuts.scf not present yet)")
+        print(f"Configured Double Commander integration{extra_note} and patched {xml_path} (shortcuts.scf not present yet)")
 
     if is_live_home and args.restart:
         configurator.launch_detached()
