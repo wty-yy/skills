@@ -166,12 +166,12 @@ direct-server = 'Y'
      `RustDesk2.toml`, and confirm `update_pk <CLIENT_ID>` appears in the hub's
      `journalctl -u rustdesk-hbbs` with the workstation's real public IP.
 
-## Stage 5: Isolated personal Clash subscription overlay
+## Stage 5: Clash subscription integration (isolated overlay vs. trusted small-group merge)
 
-### Mounting on an existing multi-user subscription server (zero pollution)
+### Option A (default): Isolated personal overlay on a multi-user subscription server
 
 When extending an existing HTTPS subscription host (`<SUB_DOMAIN>`, e.g. from
-`build-vps`):
+`build-vps`) that serves multiple untrusted or external users:
 
 1. Store the personal profile separately (e.g.
    `/etc/subscription-proxy/clash-personal-intranet.yaml`, `0600 root:root`),
@@ -192,6 +192,35 @@ LoadCredential=personal_intranet_profile:/etc/subscription-proxy/clash-personal-
 4. Set unquoted ASCII response headers (`Content-Disposition: attachment; filename=<PROFILE_NAME>.yaml`,
    `Profile-Title: <PROFILE_NAME>`), preserve `GET`/`HEAD` + gzip, and validate
    both rendered variants with `mihomo -t` before restarting the server.
+
+### Option B (optional): Merging directly into the main subscription for a trusted small group
+
+When the existing subscription already serves only 1–2 tightly trusted personal
+or family users who share the same YAML (and the user explicitly prefers not to
+maintain a second subscription URL):
+
+1. **Confirm the security boundary first**: Every holder of the main URL will
+   receive the `<DOMESTIC_INTRA_PROXY>` Reality credentials and see the intranet
+   CIDRs/rules. Normal public browsing for other users in `PROXY` is completely
+   unaffected because the intranet rules match only `<VPN_SUBNET_CIDR>` and
+   `<LAN_TARGET_IP>/32`, and endpoint services remain protected by their own
+   SSH keys, RustDesk passwords, or API tokens.
+2. **Merge cleanly without regressions**:
+   - Back up `/etc/racknerd-subscription/clash.yaml` (`0600`) first.
+   - Keep all existing user proxies, `PROXY` group members, and **every**
+     existing `IP-CIDR6` direct rule for the VPS's IPv6 addresses.
+   - Append `<DOMESTIC_INTRA_PROXY>` to `proxies`, insert `🏠 内网通道` right
+     after `PROXY` in `proxy-groups`, and place the hub `/32` direct rules,
+     intranet CIDR rules, and RustDesk/STUN/EasyTier port bypasses ahead of
+     `RULE-SET,private-address,DIRECT,no-resolve`.
+3. **Add `?mode=pc` support to the main `ProfileCache`**: Pre-render `_raw_pc`
+   and `_gzip_pc` on mtime reload by running `_render_pc_intranet_yaml(raw)`
+   inside a `try / except OSError` fallback (so non-intranet profiles keep
+   working untouched), and pass `pc_mode=(mode_val == 'pc')` for both the main
+   and optional private endpoints.
+4. **Keep SSOT sync aligned**: Update the backup hub's `sync-intranet-acl.py`
+   to validate and sync intranet rules in the main `clash.yaml` (preserving
+   allowed trusted co-users) alongside any optional backup private profile.
 
 ### Required proxy, DNS, and rule ordering
 

@@ -360,3 +360,122 @@ Download the live subscription into a mode `700` temp directory, validate with
    - `www.example.com:80` (public domain)
    - `<REALITY_DEST_IP>:443` and `<REALITY_SNI>:443` (even the Reality `dest`
      must be rejected by Xray routing when requested by a proxy client).
+
+## Production overseas backup gateway on a multi-tenant proxy VPS (`build-vps` coexistence)
+
+When running `<BACKUP_HUB_IP>` (`<BACKUP_VPN_IP>/24`, `group: vps-gateway`) on
+an existing multi-tenant overseas proxy VPS (Hysteria2 v2.14+, 3x-ui / Xray
+v26+, pure `nftables`), enforce strict 3-layer user-scoped isolation without
+disturbing shared users or existing firewall tables:
+
+1. **EasyTier only (no `hbbs`/`hbbr`)**: Open only `11010/tcp`, `11010/udp`,
+   and `11012/tcp` in the existing origin firewall (`vps_origin`). Never deploy
+   RustDesk relay (`hbbr`) on a bandwidth-capped overseas backup.
+2. **Layer 1 — Hysteria2 v2.14+**: Add a non-default `out_easytier` outbound
+   (`type: direct`, `direct: { mode: 4, fastOpen: false }`) and insert
+   user-scoped `acl.rules` strictly **ahead** of the RFC1918 `reject` rule:
+   ```yaml
+   - outbound: out_easytier
+     match: auth.id == "<ADMIN_USER>" && (legacy("<TARGET_CIDR>") && proto == "tcp" && dst.port == <PORT>)
+   ```
+   Verify every allow/deny combination (admin vs. shared users, wrong proto,
+   loopback, hub self-IPs, public regression) with `hysteria acl test`.
+3. **Layer 2 — 3x-ui / Xray v26+ (`xrayTemplateConfig`)**: Add a non-default
+   `direct-easytier` `freedom` outbound with `settings.finalRules` allowing only
+   the sorted SSOT target CIDRs followed by `{"action": "block"}`. Place routing
+   rules ahead of `geoip:private -> blocked` matching **`user: ["<ADMIN_XRAY_EMAILS>..."]`**
+   explicitly — **NEVER match by `inboundTag` on a shared inbound**! Take an
+   online SQLite `.backup` + `PRAGMA integrity_check` of `/etc/x-ui/x-ui.db`
+   before updating and validate the rendered runtime config with `xray run -test`.
+4. **Layer 3 — Independent `nftables` guard (`priority filter + 10`)**: Load an
+   isolated `table inet easytier_guard` from its own systemd unit
+   (`easytier-guard.service`) at `priority filter + 10` (running after
+   `vps_origin` at `priority 0`, untouched by `cf-nft-refresh` reloads):
+   - `output` (`oifname != "easytier0" return`): allow `established,related`,
+     `@intranet_tcp_allow`, `@intranet_udp_allow`, rate-limited ICMP; reject
+     all else with `[ET-OUT-DENY]`.
+   - `input` (`iifname != "easytier0" return`): drop all VPS proxy, SSH,
+     subscription, API, and EasyTier ports (`@vps_protected_ports`) with
+     `[ET-IN-LOOP-DENY]` plus catch-all `[ET-IN-DENY]`.
+   - `forward`: unconditionally drop `iifname "easytier0"` and `oifname "easytier0"`.
+5. **Hub-hosted internal services (`local_services`)**: When the domestic hub
+   itself serves private web UIs on `<HUB_VPN_IP>:<PORT>` (high ports `>=1024`),
+   whitelist only explicit source `/32`s (`allow_easytier_sources`) on the
+   domestic hub and let the backup gateway derive those authorized
+   `<HUB_VPN_IP>:<PORT>` entries from SSOT while keeping hub management/proxy
+   ports (`22`, `24443`, `11010`, etc.) hard-dropped across every layer.
+
+## Zero-blind-spot kernel `nftables` traffic-direction accounting & relay detection
+
+Application-level proxy counters (such as Hysteria2 `trafficStats` + 3x-ui
+SQLite stats) leave a major observability blind spot on multi-purpose gateways:
+they cannot see `easytier` mesh/relay traffic, per-intranet-target volume on
+`easytier0`, web/subscription daemons, SSH, or rogue unattributed egress on
+`eth0`. On a bandwidth-capped VPS, undetected EasyTier peer relaying can
+silently exhaust monthly quotas.
+
+### Independent accounting table pattern (`priority filter + 20`)
+
+Deploy a dedicated read-only table (`table inet vps_traffic_acct`, managed by
+its own `vps-traffic-acct.service`) at **`priority filter + 20`** — after both
+`vps_origin` (`0`) and `easytier_guard` (`10`) — so dropped port scans and
+rejected probes are excluded, and firewall/ACL reloads never wipe counters:
+
+- **100% `eth0` service coverage (`egress_eth0`, `ingress_eth0`, `forward_eth0`)**:
+  - Stamp connections with a `ct mark` per service (`0x101..0x107`) on first
+    match and check `ct mark` at the top of both `output` and `input` chains so
+    established return packets, retransmits, and `TIME_WAIT` FIN/RST packets
+    never leak into `other`.
+  - Use **`meta skuid`** for dedicated-UID daemons (e.g. `hysteria`,
+    `racknerd-sub`) because UIDs never drift across restarts.
+  - Use **`socket cgroupv2 level 2 "system.slice/<unit>.service"`** for
+    root-owned daemons (`x-ui.service`, `easytier.service`, etc.) so both
+    listening sockets and ephemeral upstream / UDP P2P sockets are attributed,
+    with known-port fallbacks behind them.
+  - Match SSH by port (`tcp sport 22` / `tcp dport 22`) because accepted SSH
+    sessions migrate into `user.slice/session-*.scope`.
+  - Separate system noise (`icmp`/`ipv6-icmp`, `udp/tcp 53`, `udp 123`) into
+    `sys-net`, monitor `hook forward` (`oifname/iifname "eth0"`) in `forward`
+    (expected `0 B`), and terminate every chain with an unconditional catch-all
+    `counter comment "svc:other:{tx,rx}"` so `sum(all buckets) == 100%` of
+    accepted L3 `eth0` traffic (typically `98–99.5%` of `/proc/net/dev eth0`
+    L2 bytes; the remaining `~1–2%` is Ethernet framing + pre-filter drops).
+- **Per-target `easytier0` counters (`egress_easytier0`, `ingress_easytier0`)**:
+  - Auto-generate `ip daddr <IP> <proto> dport <PORT>` (`tx`) and `ip saddr`
+    / `sport` (`rx`) rules from `easytier-guard.nft`'s `@intranet_tcp_allow`
+    and `@intranet_udp_allow` sets, plus `et0:icmp` and `et0:other` catch-all.
+
+### Three production pitfalls to prevent
+
+1. **`socket cgroupv2` inode drift on daemon restart**: `nft` resolves
+   `system.slice/<unit>.service` to a kernel cgroup inode ID at load time. When
+   `systemctl restart <unit>` recreates the cgroup with a new inode, old rules
+   silently stop matching. Have the 1-minute collector compare live
+   `stat("/sys/fs/cgroup/system.slice/<unit>").st_ino` against the loaded inode
+   map: on drift (or `easytier-guard.nft` mtime change), **snapshot current
+   counters into the monotonic ledger first**, reload `vps_traffic_acct`, and
+   reset the `last_nft` baseline for zero-byte-loss reloads.
+2. **Only emit cgroup rules for existing cgroups**: `nft -f` fails with
+   `No such file or directory` if a referenced cgroup path does not currently
+   exist (e.g. a stopped daemon or short-lived `oneshot` timer). Dynamically
+   omit missing cgroups at render time and rely on port fallbacks + auto-reload
+   when the unit starts.
+3. **`systemd.timer` `Trigger: n/a` trap**: A timer containing only
+   `OnBootSec=` and `OnUnitActiveSec=` will show `Trigger: n/a` and never fire
+   until reboot if enabled after boot! Always include **`OnActiveSec=30s`**
+   alongside `OnBootSec=30s` and `OnUnitActiveSec=60s`.
+
+### Accidental EasyTier relay detection formula
+
+Legitimate gateway forwarding passes through **both** `easytier0` (TUN) and
+`eth0` (encapsulated tunnel), whereas accidental peer-to-peer relaying inside
+`easytier-core` traverses **`eth0` only** and never touches `easytier0`. Track:
+
+```text
+est_relay_overhead = max(0, eth0_easytier_bytes - easytier0_tun_bytes)
+```
+
+Trigger a warning (`journald` / report banner) if `est_relay_overhead` or
+unattributed `other` exceeds threshold (e.g. `>200 MiB/h` or `>1 GiB/day`),
+`forward` exceeds `10 MiB/day`, `nft / nic` coverage drops below `88%` under
+load, or `easytier-cli -o json peer` reports non-`p2p` peers.

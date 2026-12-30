@@ -167,3 +167,29 @@ services):
    `21115/tcp`, `21116/tcp`, `21116/udp`, `21117/tcp`) without disturbing
    production SSH or proxy ports, and confirm all remaining production services
    are active.
+
+## Auditing full-egress traffic & diagnosing accidental EasyTier relaying
+
+On a bandwidth-capped overseas backup gateway running `vps_traffic_acct`
+(see [hub-and-security.md](hub-and-security.md)):
+
+1. **Routine audit**: Run the unified collector/reporter (`vps-traffic-flow report`,
+   `--period hour`, or `--period month`) and check four invariants:
+   - **Coverage**: `nft_eth0_total / nic_eth0_delta` stays `~97–99.5%`.
+   - **Zero unknown leak**: `other` stays near `0` (only ad-hoc `curl`/`apt` or
+     scheduled push jobs), and `forward` stays `0 B`.
+   - **Zero unintended relay**: `est_relay_overhead = max(0, eth0_easytier - easytier0_tun)`
+     stays tiny (heartbeat + encapsulation only), and `easytier-cli -p 127.0.0.1:15888 peer`
+     shows `p2p` for every peer.
+   - **Timer armed**: `systemctl list-timers vps-traffic-flow.timer` shows a
+     live `NEXT` timestamp (never `n/a`; verify `OnActiveSec=` is present).
+2. **Testing zero-loss reload after daemon restart or whitelist sync**:
+   Run `systemctl reload vps-traffic-acct.service` (executes `sync-nft --preserve-counters`)
+   and confirm the cumulative `nft_eth0_total` in `ledger.json` increases
+   monotonically without dropping bytes.
+3. **Responding to an `EASYTIER_RELAY_SUSPECT` alert**:
+   - Inspect `easytier-cli -p 127.0.0.1:15888 peer` and `easytier-cli -p 127.0.0.1:15888 route`
+     to identify which peer fell back to `relay` or is routing through `<BACKUP_VPN_IP>`.
+   - Verify the domestic hub (`<HUB_PUBLIC_IP>`) is reachable over TCP/UDP
+     `11010` from the affected client and that Clash TUN `route-exclude-address`
+     still excludes `<HUB_PUBLIC_IP>/32`.

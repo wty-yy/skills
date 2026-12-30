@@ -1,6 +1,6 @@
 ---
 name: intranet-traversal
-description: Deploy and maintain a hybrid domestic/overseas intranet-traversal stack combining EasyTier v2.6+ mesh networking (with acl_v1 group isolation and Clash/Mihomo TUN coexistence), a kernel-locked zero-public-egress Xray VLESS Reality jump server (static anycast dest, Xray v26 finalRules anti-SSRF, nftables meta skuid egress lock), native RustDesk hbbs/hbbr (-k _ enforced keypair and zero-downtime migration), SSOT whitelist automation, and an isolated personal Clash subscription overlay. Use when building or operating remote access to private LAN/workstation services (SSH, RustDesk, internal web UIs) across domestic and mobile networks; do not use for overseas public-egress proxy VPS provisioning (use build-vps) or X11/VNC desktop server setup (use linux-vnc-remote-control).
+description: Deploy and maintain a hybrid domestic/overseas intranet-traversal stack combining EasyTier v2.6+ mesh networking (with acl_v1 group isolation and Clash/Mihomo TUN coexistence), a kernel-locked zero-public-egress Xray VLESS Reality jump server (static anycast dest, Xray v26 finalRules anti-SSRF, nftables meta skuid egress lock), optional multi-tenant overseas proxy-VPS failover with user-scoped 3-layer isolation and zero-blind-spot nftables traffic/relay accounting, native RustDesk hbbs/hbbr (-k _ enforced keypair and zero-downtime migration), SSOT whitelist automation, and Clash subscription integration (isolated overlay or trusted small-group merge with ?mode=pc). Use when building or operating remote access to private LAN/workstation services (SSH, RustDesk, internal web UIs) across domestic and mobile networks; do not use for overseas public-egress proxy VPS provisioning (use build-vps) or X11/VNC desktop server setup (use linux-vnc-remote-control).
 ---
 
 # Intranet Traversal
@@ -48,8 +48,13 @@ strictly compliant (zero public internet forwarding):
   severe or `100%` cross-border UDP loss on overseas relays.
 
 Keep an optional overseas hub (`<BACKUP_HUB_IP>`) as a secondary EasyTier peer
-and Clash failover tier. Full anonymized benchmark numbers and port tables live
-in [references/hub-and-security.md](references/hub-and-security.md).
+and Clash failover tier. When co-locating that backup hub on a multi-tenant
+proxy VPS (`build-vps`), enforce 3-layer user-scoped isolation (Hysteria2
+`auth.id`, Xray `user` — never `inboundTag` on shared inbounds — plus an
+independent `nftables` guard at `priority filter + 10`) and deploy kernel-level
+traffic-direction accounting to detect accidental EasyTier relaying. Full
+anonymized benchmark numbers, port tables, and backup-VPS hardening live in
+[references/hub-and-security.md](references/hub-and-security.md).
 
 ## Six-stage workflow
 
@@ -180,15 +185,23 @@ and [assets/systemd/rustdesk-hbbr.service](assets/systemd/rustdesk-hbbr.service)
    Confirm client registration in hub `journalctl -u rustdesk-hbbs` (`update_pk
    <CLIENT_ID>` from the client's real public IP, not a proxy VPS IP).
 
-### 5. Mount an isolated personal Clash subscription overlay
+### 5. Mount Clash subscription integration (isolated overlay or trusted merge)
 
 Follow [references/clients-and-subscription.md](references/clients-and-subscription.md):
 
-- If reusing an existing subscription server from `build-vps`, serve the
-  intranet profile from a separate high-entropy token path (`hmac.compare_digest`
-  matching) backed by a dedicated mode `600` file mounted via systemd
-  `LoadCredential` drop-in. Never inject intranet CIDRs or private proxies into
-  a shared multi-user subscription.
+- **Default (multi-tenant subscription hosts)**: Serve the intranet profile from
+  a separate high-entropy token path (`hmac.compare_digest` matching) backed by
+  a dedicated mode `600` file mounted via systemd `LoadCredential` drop-in.
+  Never inject intranet CIDRs or private proxies into a shared multi-user
+  subscription with untrusted users.
+- **Optional trusted small-group merge**: Only when the existing subscription is
+  strictly limited to trusted personal/family members (for example, 1–2 users
+  who already share the same YAML), you may merge `<DOMESTIC_INTRA_PROXY>`,
+  `🏠 内网通道`, and the intranet rules directly into the main `clash.yaml`,
+  preserve all existing IPv6 direct rules, and enable `?mode=pc` in the main
+  `ProfileCache` (gracefully falling back if `🏠 内网通道` is absent). Confirm
+  with the user first because every holder of the main URL receives the domestic
+  Reality credentials and intranet CIDRs.
 - Include the domestic VLESS Reality proxy (`flow: xtls-rprx-vision`,
   `udp: false`, matching `servername`/`public-key`/`short-id`), an optional
   overseas backup tier, and group `🏠 内网通道`:
@@ -227,10 +240,16 @@ before declaring completion:
     `223.5.5.5:443`, a public HTTP host, and even `<REALITY_DEST_IP>:443` /
     `<REALITY_SNI>:443`) are all rejected (proving zero public egress at both
     Xray routing and kernel `meta skuid` layers).
-- **Hygiene & regression**: Confirm shared subscriptions (if any) are unchanged,
-  secret files are mode `600`, and no secrets leaked into world-readable files.
+- **Hygiene, accounting & regression**: Confirm shared subscriptions (unless
+  explicitly merged for a trusted small group) are unchanged, secret files are
+  mode `600`, no secrets leaked into world-readable files, and—on bandwidth-capped
+  overseas backup gateways—kernel `nftables` traffic-direction accounting
+  (`priority filter + 20`, reconciling `~98–99%` against `/proc/net/dev eth0`
+  and tracking `eth0(easytier) - easytier0(TUN)` for unintended relay traffic)
+  is active with `0` unattributed leaks.
 
 For onboarding additional client desktops or roaming laptops, adding/removing
-ports, rotating credentials, migrating expiring annual VMs without breaking
-client keys, or tearing down a staging hub, use
+ports, auditing full-egress traffic & accidental EasyTier relays, rotating
+credentials, migrating expiring annual VMs without breaking client keys, or
+tearing down a staging hub, use
 [references/operations-and-migration.md](references/operations-and-migration.md).
