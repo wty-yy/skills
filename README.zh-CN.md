@@ -31,6 +31,7 @@
 - [linux-vnc-remote-control](Tools/linux-vnc-remote-control/)：为 Debian/Ubuntu 配置 SSH 和 X11 多屏桌面共享，支持 TigerVNC、noVNC 及可选 ZeroTier 配置引导。
 - [server-space-sniffer](Tools/Linux/server-space-sniffer/)：使用 `~/.local/bin/dust` 统计 Linux 用户目录与 Docker 存储占用，生成容器、镜像、日志和卷明细。
 - [sshd-ip-config](Tools/sshd-ip-config/)：部署带来源 IP 白名单的独立 SSH 服务，保留现有 SSH 入口。
+- [take-over-colab](Tools/take-over-colab/)：通过单格 Notebook 10 秒移交、Google Drive 异步队列守护进程、加固 `rclone` 控制面（含 FUSE 缓存击穿与 24h 租约保护）及可选独立可视化 Chrome 自动选卡助手，稳定接管单卡或多账号 Google Colab GPU。
 - [wechat-get-data](Tools/Downloader/wechat-get-data/)：读取 Linux 本地微信记录并恢复表情。
 - [youtube-download](Tools/Downloader/youtube-download/)：下载视频、音频和双语字幕。
 - [yuketang-background](Tools/yuketang-background/)：管理雨课堂课程任务。

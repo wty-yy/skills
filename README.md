@@ -31,6 +31,7 @@ Categories follow `<category>/<skill>/SKILL.md`; the installers discover them au
 - [linux-vnc-remote-control](Tools/linux-vnc-remote-control/): configure SSH and multi-monitor X11 desktop sharing on Debian/Ubuntu with TigerVNC, noVNC, and optional ZeroTier setup guidance.
 - [server-space-sniffer](Tools/Linux/server-space-sniffer/): use `~/.local/bin/dust` to measure Linux user-directory and Docker storage usage, with container, image, log, and volume details.
 - [sshd-ip-config](Tools/sshd-ip-config/): deploy an independent SSH service with a source IP allowlist while preserving the existing SSH endpoint.
+- [take-over-colab](Tools/take-over-colab/): take over single or multi-account Google Colab GPUs via a 1-cell handoff notebook, a FUSE-safe Google Drive job daemon, hardened `rclone` control plane (with FUSE cache-busting and 24h lease tracking), and an optional isolated visual Chrome CDP GPU selector.
 - [wechat-get-data](Tools/Downloader/wechat-get-data/): read local Linux WeChat records and recover emoji.
 - [youtube-download](Tools/Downloader/youtube-download/): download videos, audio, and bilingual subtitles.
 - [yuketang-background](Tools/yuketang-background/): manage Yuketang course tasks.
