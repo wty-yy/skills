@@ -194,7 +194,8 @@ during migration before Origin Rules and `nftables` lockdown are active.
 Choose the certificate strategy matching the deployment's exposure:
 
 - **Default (full 3-tier stack with Hysteria2 UDP/QUIC + CF `Full (strict)`)**:
-  Issue a wildcard/SAN certificate via `acme.sh --dns dns_cf` using a Cloudflare
+  Issue a wildcard/SAN certificate via `acme.sh --dns dns_cf --keylength ec-384`
+  (modern `acme.sh` rejects deprecated `ec-256`) using a Cloudflare
   API token scoped strictly to `Zone:DNS:Edit` for the single zone (retiring
   fragile port-80 standalone HTTP-01). Point only the node domain's `acme.sh`
   `--install-cert --reloadcmd` (do not alter unrelated co-hosted app certs) at a

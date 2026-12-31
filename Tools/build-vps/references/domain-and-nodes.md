@@ -95,7 +95,8 @@ filtering, or occupied ports) in favor of two clean options:
 
 1. **Default (full 3-tier stack including direct Hysteria2 UDP/QUIC): Let's
    Encrypt wildcard/SAN via `acme.sh --dns dns_cf`** using a scoped Cloudflare
-   `Zone:DNS:Edit` API token. Requires no port `80`, covers `<NODE_DOMAIN>` +
+   `Zone:DNS:Edit` API token (use `--keylength ec-384`; modern `acme.sh`
+   rejects deprecated `--keylength ec-256`). Requires no port `80`, covers `<NODE_DOMAIN>` +
    `v4.<NODE_DOMAIN>` (or `*.<NODE_DOMAIN>`), works natively with Cloudflare
    `Full (strict)` **and** direct Hysteria2 clients, and must run a unified
    reload hook covering every consumer (`systemctl reload racknerd-subscription`,
@@ -565,7 +566,9 @@ Server parameters:
 - Protocol: `vless`, `decryption: "none"`, `network: "tcp"`,
   `security: "reality"`.
 - Generate the X25519 keypair with `/usr/local/x-ui/bin/xray-linux-amd64 x25519`
-  and a 16-hex-character `shortId`.
+  and a 16-hex-character `shortId` (note: `Xray 26.12+` prints the public key
+  as `Password (PublicKey): ...` instead of `PublicKey: ...`, so automated
+  parsers should accept both prefixes).
 - **Verify the Reality `dest` directly from the VPS** before deploying using
   `/usr/local/x-ui/bin/xray-linux-amd64 tls ping <host>` to compare nearby
   high-availability **third-party** candidates (for example, `www.apple.com:443`
