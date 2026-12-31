@@ -8,11 +8,81 @@ English | [简体中文](README.zh-CN.md)
 
 Categories follow `<category>/<skill>/SKILL.md`; the installers discover them automatically.
 
-<picture>
-  <source media="(prefers-color-scheme: dark)" srcset="assets/skills-tree-dark.svg">
-  <source media="(prefers-color-scheme: light)" srcset="assets/skills-tree-light.svg">
-  <img alt="Skills directory tree" src="assets/skills-tree-light.svg">
-</picture>
+<table>
+  <thead>
+    <tr>
+      <th align="left">Category</th>
+      <th align="left" colspan="2">Skills (29)</th>
+    </tr>
+  </thead>
+  <tbody>
+    <tr>
+      <td><strong><a href="Coding/">Coding</a></strong>&nbsp;<sup>5</sup></td>
+      <td colspan="2">
+        <a href="Coding/code-simplifier/"><kbd>code-simplifier</kbd></a>
+        <a href="Coding/coding-project-standards/"><kbd>coding-project-standards</kbd></a>
+        <a href="Coding/git-version-workflow/"><kbd>git-version-workflow</kbd></a>
+        <a href="Coding/polish-ui/"><kbd>polish-ui</kbd></a>
+        <a href="Coding/python-docstring-standard/"><kbd>python-docstring-standard</kbd></a>
+      </td>
+    </tr>
+    <tr>
+      <td><strong><a href="Daily/">Daily</a></strong>&nbsp;<sup>1</sup></td>
+      <td colspan="2">
+        <a href="Daily/invoice-manager/"><kbd>invoice-manager</kbd></a>
+      </td>
+    </tr>
+    <tr>
+      <td><strong><a href="Writing/">Writing</a></strong>&nbsp;<sup>5</sup></td>
+      <td colspan="2">
+        <a href="Writing/no-ai-slop/"><kbd>no-ai-slop</kbd></a>
+        <a href="Writing/ppt-design/"><kbd>ppt-design</kbd></a>
+        <a href="Writing/write-paper/"><kbd>write-paper</kbd></a>
+        <a href="Writing/writing-a-project-proposal/"><kbd>writing-a-project-proposal</kbd></a>
+        <a href="Writing/wty-markdown-standards/"><kbd>wty-markdown-standards</kbd></a>
+      </td>
+    </tr>
+    <tr>
+      <td rowspan="4"><strong><a href="Tools/">Tools</a></strong>&nbsp;<sup>18</sup></td>
+      <td><em><a href="Tools/">direct</a></em>&nbsp;<sup>7</sup></td>
+      <td>
+        <a href="Tools/build-vps/"><kbd>build-vps</kbd></a>
+        <a href="Tools/data-collection/"><kbd>data-collection</kbd></a>
+        <a href="Tools/intranet-traversal/"><kbd>intranet-traversal</kbd></a>
+        <a href="Tools/linux-vnc-remote-control/"><kbd>linux-vnc-remote-control</kbd></a>
+        <a href="Tools/sshd-ip-config/"><kbd>sshd-ip-config</kbd></a>
+        <a href="Tools/take-over-colab/"><kbd>take-over-colab</kbd></a>
+        <a href="Tools/yuketang-background/"><kbd>yuketang-background</kbd></a>
+      </td>
+    </tr>
+    <tr>
+      <td><a href="Tools/Downloader/">Downloader</a>&nbsp;<sup>4</sup></td>
+      <td>
+        <a href="Tools/Downloader/cloud189-download/"><kbd>cloud189-download</kbd></a>
+        <a href="Tools/Downloader/get-wandb-data-from-chrome-cookie/"><kbd>get-wandb-data-from-chrome-cookie</kbd></a>
+        <a href="Tools/Downloader/wechat-get-data/"><kbd>wechat-get-data</kbd></a>
+        <a href="Tools/Downloader/youtube-download/"><kbd>youtube-download</kbd></a>
+      </td>
+    </tr>
+    <tr>
+      <td><a href="Tools/Linux/">Linux</a>&nbsp;<sup>2</sup></td>
+      <td>
+        <a href="Tools/Linux/doublecmd-setup/"><kbd>doublecmd-setup</kbd></a>
+        <a href="Tools/Linux/server-space-sniffer/"><kbd>server-space-sniffer</kbd></a>
+      </td>
+    </tr>
+    <tr>
+      <td><a href="Tools/LLM/">LLM</a>&nbsp;<sup>5</sup></td>
+      <td>
+        <a href="Tools/LLM/commandcode-tools/"><kbd>commandcode-tools</kbd></a>
+        <a href="Tools/LLM/dsh-tools/"><kbd>dsh-tools</kbd></a>
+        <a href="Tools/LLM/opencode-tools/"><kbd>opencode-tools</kbd></a>
+        <a href="Tools/LLM/switch-agy/"><kbd>switch-agy</kbd></a>
+        <a href="Tools/LLM/token-usage/"><kbd>token-usage</kbd></a>
+      </td>
+    </tr>
+  </tbody>
+</table>
 
 ### Coding
 
