@@ -534,8 +534,10 @@ class TestBrowserConnectorHelpers(unittest.TestCase):
         self.assertIn("zoomOutBtn", m.HUD_INJECT_JS)
         self.assertIn("zoomInBtn", m.HUD_INJECT_JS)
         self.assertIn("toggleBtn", m.HUD_INJECT_JS)
+        self.assertIn("dd-menu", m.HUD_INJECT_JS)
+        self.assertIn("<svg", m.HUD_INJECT_JS)
         for acc in ("H100", "G4", "A100", "L4", "T4", "V6E1", "V5E1", "CPU"):
-            self.assertIn(f'value="{acc}"', m.HUD_INJECT_JS)
+            self.assertIn(f"value: '{acc}'", m.HUD_INJECT_JS)
         ns = m.parse_args(
             ["--url", "https://colab.research.google.com/", "--start-paused", "--exit-on-success"]
         )

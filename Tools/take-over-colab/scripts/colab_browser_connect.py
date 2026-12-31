@@ -157,7 +157,7 @@ HUD_HOST_ID = "toc-grabber-hud-host"
 HUD_INJECT_JS = r"""
 () => {
   const HOST_ID = 'toc-grabber-hud-host';
-  const HUD_VERSION = '2';
+  const HUD_VERSION = '4';
   const existing = document.getElementById(HOST_ID);
   if (existing && existing.dataset.hudVersion === HUD_VERSION && window.__TOC_HUD_RENDER__) {
     return true;
@@ -167,6 +167,42 @@ HUD_INJECT_JS = r"""
   const STORE_UI = 'toc_grabber_ui_v1';
   const STORE_HIST = 'toc_grabber_hist_v1';
   const SCALES = [0.75, 0.85, 1.0, 1.15, 1.3];
+
+  const TARGET_OPTS = [
+    { value: 'H100', label: 'H100', tag: 'GPU', color: '#a78bfa' },
+    { value: 'G4',   label: 'G4',   tag: 'GPU', color: '#34d399' },
+    { value: 'A100', label: 'A100', tag: 'GPU', color: '#38bdf8' },
+    { value: 'L4',   label: 'L4',   tag: 'GPU', color: '#2dd4bf' },
+    { value: 'T4',   label: 'T4',   tag: 'GPU', color: '#fbbf24' },
+    { value: 'V6E1', label: 'v6e-1', tag: 'TPU', color: '#f472b6' },
+    { value: 'V5E1', label: 'v5e-1', tag: 'TPU', color: '#fb7185' },
+    { value: 'CPU',  label: 'CPU',  tag: 'CPU', color: '#94a3b8' },
+  ];
+  const MIN_OPTS = [
+    { value: 'H100', label: 'H100',     tag: 'GPU', color: '#a78bfa' },
+    { value: 'G4',   label: 'G4+',      tag: 'GPU', color: '#34d399' },
+    { value: 'A100', label: 'A100+',    tag: 'GPU', color: '#38bdf8' },
+    { value: 'L4',   label: 'L4+',      tag: 'GPU', color: '#2dd4bf' },
+    { value: 'T4',   label: 'T4+',      tag: 'GPU', color: '#fbbf24' },
+    { value: 'V6E1', label: 'v6e-1',    tag: 'TPU', color: '#f472b6' },
+    { value: 'V5E1', label: 'v5e-1+',   tag: 'TPU', color: '#fb7185' },
+    { value: 'CPU',  label: 'CPU 不限',  tag: 'ALL', color: '#94a3b8' },
+  ];
+
+  const ICONS = {
+    grip: `<svg viewBox="0 0 12 16" width="10" height="14" fill="currentColor"><circle cx="3.5" cy="3.5" r="1.2"/><circle cx="8.5" cy="3.5" r="1.2"/><circle cx="3.5" cy="8" r="1.2"/><circle cx="8.5" cy="8" r="1.2"/><circle cx="3.5" cy="12.5" r="1.2"/><circle cx="8.5" cy="12.5" r="1.2"/></svg>`,
+    play: `<svg viewBox="0 0 16 16" width="12" height="12" fill="currentColor"><path d="M4.2 2.8a.9.9 0 0 1 1.36-.77l8.2 5.2a.9.9 0 0 1 0 1.54l-8.2 5.2A.9.9 0 0 1 4.2 13.2V2.8z"/></svg>`,
+    pause: `<svg viewBox="0 0 16 16" width="12" height="12" fill="currentColor"><rect x="3.2" y="2.6" width="3.4" height="10.8" rx="1"/><rect x="9.4" y="2.6" width="3.4" height="10.8" rx="1"/></svg>`,
+    history: `<svg viewBox="0 0 16 16" width="13" height="13" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><circle cx="8" cy="8" r="5.8"/><path d="M8 4.8v3.4l2.3 1.4"/></svg>`,
+    chevron: `<svg class="chev" viewBox="0 0 16 16" width="12" height="12" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M4.2 6.2L8 10l3.8-3.8"/></svg>`,
+    minus: `<svg viewBox="0 0 16 16" width="12" height="12" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round"><path d="M3.5 8h9"/></svg>`,
+    plus: `<svg viewBox="0 0 16 16" width="12" height="12" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round"><path d="M8 3.5v9M3.5 8h9"/></svg>`,
+    minimize: `<svg viewBox="0 0 16 16" width="12" height="12" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M9.5 6.5L13.5 2.5M9.5 6.5H13M9.5 6.5V3M6.5 9.5L2.5 13.5M6.5 9.5H3M6.5 9.5V13"/></svg>`,
+    expand: `<svg viewBox="0 0 16 16" width="12" height="12" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M10 2.5h3.5V6M13.5 2.5L9.5 6.5M6 13.5H2.5V10M2.5 13.5l4-4"/></svg>`,
+    broom: `<svg viewBox="0 0 16 16" width="12" height="12" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><path d="M2.5 5h11M5 8h6M6.8 11h2.4"/></svg>`,
+    trash: `<svg viewBox="0 0 16 16" width="12" height="12" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><path d="M3 4.5h10M6 4.5V3.2a.7.7 0 0 1 .7-.7h2.6a.7.7 0 0 1 .7.7v1.3M4.5 4.5l.6 8.3a1 1 0 0 0 1 .9h3.8a1 1 0 0 0 1-.9l.6-8.3"/></svg>`,
+    check: `<svg viewBox="0 0 16 16" width="12" height="12" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M3.5 8.4l3 3 6-6.4"/></svg>`,
+  };
 
   function loadJson(key, fallback) {
     try {
@@ -212,24 +248,39 @@ HUD_INJECT_JS = r"""
       font-family: 'Inter', -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, 'Noto Sans SC', sans-serif;
       font-size: 12px;
       line-height: 1.35;
-      color: #e6e8ec;
+      color: #e6e9ef;
       font-variant-numeric: tabular-nums;
       user-select: none;
+      transition: transform 200ms cubic-bezier(0.22, 1, 0.36, 1);
     }
+    .hud-wrap.dragging { transition: none; }
     .hud-card {
-      background: rgba(24, 26, 31, 0.94);
-      backdrop-filter: blur(10px);
-      -webkit-backdrop-filter: blur(10px);
+      background: linear-gradient(180deg, rgba(30, 33, 40, 0.96), rgba(22, 24, 30, 0.96));
+      backdrop-filter: blur(14px);
+      -webkit-backdrop-filter: blur(14px);
       border: 1px solid rgba(255, 255, 255, 0.13);
-      border-radius: 10px;
-      box-shadow: 0 6px 24px rgba(0, 0, 0, 0.48);
-      overflow: hidden;
-      min-width: 340px;
+      border-radius: 11px;
+      box-shadow: 0 8px 28px rgba(0, 0, 0, 0.52), inset 0 1px 0 rgba(255, 255, 255, 0.06);
+      min-width: 356px;
       max-width: 560px;
+      transition: border-radius 220ms cubic-bezier(0.22, 1, 0.36, 1),
+                  box-shadow 200ms ease,
+                  border-color 200ms ease;
+    }
+    .hud-card:hover {
+      border-color: rgba(255, 255, 255, 0.2);
+      box-shadow: 0 10px 32px rgba(0, 0, 0, 0.58), inset 0 1px 0 rgba(255, 255, 255, 0.09);
     }
     .hud-card.mini {
-      min-width: auto;
+      min-width: 0;
+      width: fit-content;
       border-radius: 999px;
+    }
+    .hud-card.mini .drawer-shell {
+      display: none;
+    }
+    .hud-card.mini .hud-bar {
+      padding: 4px 10px 4px 8px;
     }
     .hud-bar {
       display: flex;
@@ -241,123 +292,301 @@ HUD_INJECT_JS = r"""
     }
     .drag-grip {
       cursor: grab;
-      color: #7c8494;
-      padding: 2px 3px;
-      font-size: 12px;
-      letter-spacing: -1px;
-      border-radius: 4px;
+      color: #6b7485;
+      padding: 3px 3px;
+      display: inline-flex;
+      align-items: center;
+      border-radius: 5px;
+      transition: color 140ms ease, background 140ms ease;
     }
-    .drag-grip:active { cursor: grabbing; background: rgba(255,255,255,0.08); }
+    .drag-grip:hover { color: #aeb6c7; background: rgba(255,255,255,0.06); }
+    .drag-grip:active { cursor: grabbing; background: rgba(255,255,255,0.1); }
     .dot {
       width: 8px;
       height: 8px;
       border-radius: 50%;
       flex-shrink: 0;
       background: #94a3b8;
+      transition: background 200ms ease, box-shadow 200ms ease;
     }
-    .dot.running { background: #10b981; box-shadow: 0 0 0 3px rgba(16,185,129,0.22); animation: pulse 1.6s infinite; }
-    .dot.paused { background: #f59e0b; }
-    .dot.connected { background: #38bdf8; box-shadow: 0 0 0 3px rgba(56,189,248,0.22); }
-    .dot.cooldown { background: #fb923c; }
-    .dot.alert { background: #f43f5e; box-shadow: 0 0 0 3px rgba(244,63,94,0.28); animation: pulse 1s infinite; }
+    .dot.running { background: #10b981; box-shadow: 0 0 0 3px rgba(16,185,129,0.24); animation: pulse 1.6s infinite; }
+    .dot.paused { background: #f59e0b; box-shadow: 0 0 0 2px rgba(245,158,11,0.18); }
+    .dot.connected { background: #38bdf8; box-shadow: 0 0 0 3px rgba(56,189,248,0.25); }
+    .dot.cooldown { background: #fb923c; box-shadow: 0 0 0 2px rgba(251,146,60,0.2); }
+    .dot.alert { background: #f43f5e; box-shadow: 0 0 0 3px rgba(244,63,94,0.3); animation: pulse 1s infinite; }
     @keyframes pulse {
-      0%, 100% { opacity: 1; }
-      50% { opacity: 0.45; }
+      0%, 100% { opacity: 1; transform: scale(1); }
+      50% { opacity: 0.48; transform: scale(0.88); }
     }
     .status-txt {
       font-weight: 600;
       color: #f1f5f9;
-      max-width: 145px;
+      max-width: 148px;
       overflow: hidden;
       text-overflow: ellipsis;
+      letter-spacing: -0.01em;
     }
     .meta-pill {
       font-size: 11px;
-      color: #9aa4b6;
+      font-weight: 600;
+      color: #b4bfd0;
       background: rgba(255, 255, 255, 0.06);
-      border: 1px solid rgba(255, 255, 255, 0.08);
-      padding: 1px 6px;
-      border-radius: 5px;
+      border: 1px solid rgba(255, 255, 255, 0.09);
+      padding: 2px 7px;
+      border-radius: 6px;
+      display: inline-flex;
+      align-items: center;
+      gap: 4px;
+    }
+    .tier-dot {
+      width: 6px;
+      height: 6px;
+      border-radius: 50%;
+      flex-shrink: 0;
     }
     .btn {
       appearance: none;
-      border: 1px solid rgba(255, 255, 255, 0.12);
-      background: rgba(255, 255, 255, 0.07);
-      color: #e6e8ec;
-      border-radius: 6px;
-      padding: 3px 8px;
+      border: 1px solid rgba(255, 255, 255, 0.11);
+      background: rgba(255, 255, 255, 0.06);
+      color: #e2e8f0;
+      border-radius: 7px;
+      padding: 4px 8px;
+      height: 25px;
       font-size: 11px;
       font-weight: 600;
       cursor: pointer;
       display: inline-flex;
       align-items: center;
-      gap: 4px;
-      transition: background 0.12s, border-color 0.12s;
+      gap: 5px;
+      transition: background 150ms ease, border-color 150ms ease,
+                  transform 120ms cubic-bezier(0.22, 1, 0.36, 1), box-shadow 160ms ease;
     }
-    .btn:hover { background: rgba(255, 255, 255, 0.14); border-color: rgba(255, 255, 255, 0.22); }
-    .btn:active { transform: translateY(0.5px); }
+    .btn:hover {
+      background: rgba(255, 255, 255, 0.13);
+      border-color: rgba(255, 255, 255, 0.22);
+    }
+    .btn:active { transform: scale(0.95); }
     .btn-start {
-      background: #059669;
-      border-color: #10b981;
+      background: linear-gradient(180deg, #10b981, #059669);
+      border-color: rgba(52, 211, 153, 0.55);
       color: #ffffff;
+      box-shadow: 0 2px 8px rgba(16, 185, 129, 0.28), inset 0 1px 0 rgba(255,255,255,0.22);
     }
-    .btn-start:hover { background: #10b981; }
+    .btn-start:hover {
+      background: linear-gradient(180deg, #34d399, #10b981);
+      border-color: rgba(110, 231, 183, 0.7);
+      box-shadow: 0 3px 12px rgba(16, 185, 129, 0.4);
+    }
     .btn-pause {
-      background: #b45309;
-      border-color: #f59e0b;
+      background: linear-gradient(180deg, #f59e0b, #d97706);
+      border-color: rgba(251, 191, 36, 0.55);
       color: #ffffff;
+      box-shadow: 0 2px 8px rgba(245, 158, 11, 0.26), inset 0 1px 0 rgba(255,255,255,0.22);
     }
-    .btn-pause:hover { background: #d97706; }
+    .btn-pause:hover {
+      background: linear-gradient(180deg, #fbbf24, #f59e0b);
+      border-color: rgba(252, 211, 77, 0.7);
+      box-shadow: 0 3px 12px rgba(245, 158, 11, 0.38);
+    }
     .btn-icon {
-      padding: 2px 5px;
-      min-width: 22px;
+      padding: 0;
+      width: 24px;
+      height: 24px;
       justify-content: center;
       color: #cbd5e1;
+      border-radius: 6px;
     }
+    .btn-icon:hover { color: #ffffff; }
+    .btn-ghost {
+      background: rgba(255, 255, 255, 0.04);
+      border-color: rgba(255, 255, 255, 0.09);
+      color: #cbd5e1;
+    }
+    .btn-ghost:hover { color: #ffffff; background: rgba(255, 255, 255, 0.11); }
+    .count-chip {
+      background: rgba(255, 255, 255, 0.1);
+      color: #e2e8f0;
+      font-size: 10px;
+      padding: 0 5px;
+      border-radius: 999px;
+      line-height: 15px;
+    }
+    .chev {
+      transition: transform 220ms cubic-bezier(0.22, 1, 0.36, 1);
+      opacity: 0.8;
+    }
+    .rot-180 .chev { transform: rotate(180deg); }
     .sep {
       width: 1px;
       height: 16px;
       background: rgba(255, 255, 255, 0.1);
       margin: 0 1px;
     }
-    .drawer {
-      border-top: 1px solid rgba(255, 255, 255, 0.09);
-      padding: 8px 10px 9px;
-      display: none;
-      background: rgba(18, 20, 24, 0.96);
+
+    /* Smooth CSS-Grid Drawer Expand / Collapse Animation */
+    .drawer-shell {
+      display: grid;
+      grid-template-rows: 0fr;
+      opacity: 0;
+      transition: grid-template-rows 250ms cubic-bezier(0.22, 1, 0.36, 1),
+                  opacity 200ms ease;
     }
-    .drawer.open { display: block; }
+    .drawer-shell.open {
+      grid-template-rows: 1fr;
+      opacity: 1;
+    }
+    .drawer-clip {
+      overflow: hidden;
+    }
+    .drawer-shell.open.settled .drawer-clip {
+      overflow: visible;
+    }
+    .drawer-inner {
+      border-top: 1px solid rgba(255, 255, 255, 0.09);
+      padding: 9px 10px 10px;
+      background: rgba(16, 18, 23, 0.96);
+      border-radius: 0 0 11px 11px;
+      transform: translateY(-4px);
+      transition: transform 240ms cubic-bezier(0.22, 1, 0.36, 1);
+    }
+    .drawer-shell.open .drawer-inner {
+      transform: translateY(0);
+    }
+
     .cfg-row {
       display: flex;
       align-items: center;
       justify-content: space-between;
       gap: 8px;
-      margin-bottom: 6px;
+      margin-bottom: 7px;
       flex-wrap: wrap;
     }
     .cfg-group {
       display: inline-flex;
       align-items: center;
-      gap: 5px;
-      color: #9aa4b6;
+      gap: 6px;
+      color: #94a3b8;
       font-size: 11px;
     }
-    select.sel {
-      background: #232730;
+
+    /* Custom Animated Dropdown (replaces native OS <select>) */
+    .dd {
+      position: relative;
+      display: inline-block;
+    }
+    .dd-trigger {
+      appearance: none;
+      background: rgba(38, 42, 52, 0.92);
       color: #f1f5f9;
-      border: 1px solid rgba(255,255,255,0.14);
-      border-radius: 5px;
-      padding: 2px 5px;
+      border: 1px solid rgba(255, 255, 255, 0.14);
+      border-radius: 7px;
+      padding: 3px 7px;
+      height: 24px;
       font-size: 11px;
+      font-weight: 600;
       cursor: pointer;
+      display: inline-flex;
+      align-items: center;
+      gap: 5px;
+      min-width: 74px;
+      justify-content: space-between;
+      transition: background 150ms ease, border-color 150ms ease, box-shadow 150ms ease;
     }
+    .dd-trigger:hover {
+      background: rgba(48, 53, 66, 0.96);
+      border-color: rgba(255, 255, 255, 0.24);
+    }
+    .dd.open .dd-trigger {
+      border-color: rgba(56, 189, 248, 0.6);
+      box-shadow: 0 0 0 2px rgba(56, 189, 248, 0.18);
+    }
+    .dd-trigger-left {
+      display: inline-flex;
+      align-items: center;
+      gap: 5px;
+    }
+    .dd-menu {
+      position: absolute;
+      top: calc(100% + 5px);
+      left: 0;
+      min-width: 136px;
+      background: rgba(24, 27, 34, 0.98);
+      backdrop-filter: blur(14px);
+      -webkit-backdrop-filter: blur(14px);
+      border: 1px solid rgba(255, 255, 255, 0.15);
+      border-radius: 9px;
+      padding: 4px;
+      box-shadow: 0 12px 32px rgba(0, 0, 0, 0.62);
+      z-index: 40;
+      opacity: 0;
+      visibility: hidden;
+      pointer-events: none;
+      transform: translateY(-6px) scale(0.96);
+      transform-origin: top left;
+      transition: opacity 170ms cubic-bezier(0.22, 1, 0.36, 1),
+                  transform 190ms cubic-bezier(0.22, 1, 0.36, 1),
+                  visibility 190ms;
+    }
+    .dd.open .dd-menu {
+      opacity: 1;
+      visibility: visible;
+      pointer-events: auto;
+      transform: translateY(0) scale(1);
+    }
+    .dd-opt {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+      width: 100%;
+      padding: 5px 7px;
+      border: none;
+      background: transparent;
+      color: #dbe2ee;
+      border-radius: 6px;
+      font-size: 11px;
+      font-weight: 500;
+      cursor: pointer;
+      text-align: left;
+      transition: background 120ms ease, color 120ms ease, transform 100ms ease;
+    }
+    .dd-opt:hover {
+      background: rgba(255, 255, 255, 0.09);
+      color: #ffffff;
+    }
+    .dd-opt.selected {
+      background: rgba(56, 189, 248, 0.14);
+      color: #7dd3fc;
+      font-weight: 600;
+    }
+    .dd-opt-l {
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+    }
+    .dd-opt-r {
+      display: inline-flex;
+      align-items: center;
+      gap: 4px;
+    }
+    .dd-tag {
+      font-size: 9px;
+      font-weight: 700;
+      letter-spacing: 0.04em;
+      padding: 1px 4px;
+      border-radius: 4px;
+      background: rgba(255, 255, 255, 0.07);
+      color: #8b95a8;
+    }
+    .dd-chk { color: #38bdf8; display: inline-flex; }
+
     .subline {
       font-size: 11px;
       color: #94a3b8;
       background: rgba(255, 255, 255, 0.04);
       border: 1px solid rgba(255, 255, 255, 0.06);
-      border-radius: 6px;
-      padding: 4px 7px;
+      border-radius: 7px;
+      padding: 4px 8px;
       margin-bottom: 7px;
       display: flex;
       justify-content: space-between;
@@ -366,29 +595,40 @@ HUD_INJECT_JS = r"""
     }
     .subline span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
     .hist-box {
-      max-height: 210px;
-      min-height: 60px;
+      max-height: 215px;
+      min-height: 62px;
       overflow-y: auto;
       resize: vertical;
       border: 1px solid rgba(255, 255, 255, 0.07);
-      border-radius: 6px;
-      background: rgba(12, 13, 16, 0.85);
+      border-radius: 7px;
+      background: rgba(11, 13, 17, 0.88);
     }
+    .hist-box::-webkit-scrollbar { width: 5px; }
+    .hist-box::-webkit-scrollbar-track { background: transparent; }
+    .hist-box::-webkit-scrollbar-thumb { background: rgba(255,255,255,0.14); border-radius: 99px; }
+    .hist-box::-webkit-scrollbar-thumb:hover { background: rgba(255,255,255,0.26); }
     .hist-empty {
       padding: 16px;
       text-align: center;
       color: #64748b;
       font-size: 11px;
     }
+    @keyframes rowIn {
+      from { opacity: 0; transform: translateY(-3px); }
+      to { opacity: 1; transform: translateY(0); }
+    }
     .hist-row {
       display: grid;
       grid-template-columns: 56px 28px 66px 1fr;
       gap: 6px;
       align-items: center;
-      padding: 4px 7px;
-      border-bottom: 1px solid rgba(255, 255, 255, 0.05);
+      padding: 5px 8px;
+      border-bottom: 1px solid rgba(255, 255, 255, 0.045);
       font-size: 11px;
+      transition: background 120ms ease;
+      animation: rowIn 180ms ease;
     }
+    .hist-row:hover { background: rgba(255, 255, 255, 0.035); }
     .hist-row:last-child { border-bottom: none; }
     .h-ts { color: #7c8494; font-family: ui-monospace, SFMono-Regular, Menlo, monospace; }
     .h-att { color: #94a3b8; font-family: ui-monospace, SFMono-Regular, Menlo, monospace; }
@@ -420,55 +660,53 @@ HUD_INJECT_JS = r"""
   wrap.innerHTML = `
     <div class="hud-card" id="card">
       <div class="hud-bar" id="bar">
-        <span class="drag-grip" id="grip" title="拖动调整位置（双击重置居中）">⋮⋮</span>
+        <span class="drag-grip" id="grip" title="拖动调整位置（双击重置居中）">${ICONS.grip}</span>
         <span class="dot paused" id="dot"></span>
         <span class="status-txt" id="statusTxt">已暂停</span>
-        <span class="meta-pill" id="metaPill">G4</span>
-        <button class="btn btn-start" id="toggleBtn">▶ 开始</button>
-        <button class="btn" id="histBtn" title="展开/收起历史记录">记录(0) ▾</button>
+        <span class="meta-pill" id="metaPill"><span class="tier-dot" id="metaDot" style="background:#34d399"></span><span id="metaText">G4</span></span>
+        <button class="btn btn-start" id="toggleBtn">${ICONS.play}<span>开始</span></button>
+        <button class="btn btn-ghost" id="histBtn" title="展开/收起历史记录">${ICONS.history}<span>记录</span><span class="count-chip" id="histCount">0</span>${ICONS.chevron}</button>
         <span class="sep" id="sepZoom"></span>
-        <button class="btn btn-icon" id="zoomOutBtn" title="缩小">−</button>
-        <button class="btn btn-icon" id="zoomInBtn" title="放大">+</button>
-        <button class="btn btn-icon" id="minBtn" title="迷你模式/还原">—</button>
+        <button class="btn btn-icon btn-ghost" id="zoomOutBtn" title="缩小">${ICONS.minus}</button>
+        <button class="btn btn-icon btn-ghost" id="zoomInBtn" title="放大">${ICONS.plus}</button>
+        <button class="btn btn-icon btn-ghost" id="minBtn" title="迷你模式/还原">${ICONS.minimize}</button>
       </div>
-      <div class="drawer" id="drawer">
-        <div class="cfg-row">
-          <div class="cfg-group">
-            <span>目标</span>
-            <select class="sel" id="targetSel">
-              <option value="H100">H100</option>
-              <option value="G4">G4</option>
-              <option value="A100">A100</option>
-              <option value="L4">L4</option>
-              <option value="T4">T4</option>
-              <option value="V6E1">v6e-1 TPU</option>
-              <option value="V5E1">v5e-1 TPU</option>
-              <option value="CPU">CPU</option>
-            </select>
-            <span>最低</span>
-            <select class="sel" id="minSel">
-              <option value="H100">H100</option>
-              <option value="G4">G4+</option>
-              <option value="A100">A100+</option>
-              <option value="L4">L4+</option>
-              <option value="T4">T4+</option>
-              <option value="V6E1">v6e-1 TPU</option>
-              <option value="V5E1">v5e-1+ TPU</option>
-              <option value="CPU">CPU (不限)</option>
-            </select>
-            <span id="scaleLabel" style="color:#64748b">100%</span>
+      <div class="drawer-shell" id="drawerShell">
+        <div class="drawer-clip">
+          <div class="drawer-inner">
+            <div class="cfg-row">
+              <div class="cfg-group">
+                <span>目标</span>
+                <div class="dd" id="targetDd">
+                  <button class="dd-trigger" id="targetTrig" type="button">
+                    <span class="dd-trigger-left"><span class="tier-dot" id="targetDot"></span><span id="targetValLbl">G4</span></span>
+                    ${ICONS.chevron}
+                  </button>
+                  <div class="dd-menu" id="targetMenu"></div>
+                </div>
+                <span>最低</span>
+                <div class="dd" id="minDd">
+                  <button class="dd-trigger" id="minTrig" type="button">
+                    <span class="dd-trigger-left"><span class="tier-dot" id="minDot"></span><span id="minValLbl">A100+</span></span>
+                    ${ICONS.chevron}
+                  </button>
+                  <div class="dd-menu" id="minMenu"></div>
+                </div>
+                <span id="scaleLabel" style="color:#64748b">100%</span>
+              </div>
+              <div class="cfg-group">
+                <button class="btn btn-ghost" id="cleanBtn" title="检查 Manage sessions 并清理多余会话">${ICONS.broom}<span>清会话</span></button>
+                <button class="btn btn-ghost" id="clearBtn" title="清空历史记录">${ICONS.trash}<span>清空</span></button>
+              </div>
+            </div>
+            <div class="subline">
+              <span id="subLeft">就绪</span>
+              <span id="subRight">--</span>
+            </div>
+            <div class="hist-box" id="histBox">
+              <div class="hist-empty">暂无抢卡记录</div>
+            </div>
           </div>
-          <div class="cfg-group">
-            <button class="btn" id="cleanBtn" title="检查 Manage sessions 并清理多余会话">清会话</button>
-            <button class="btn" id="clearBtn" title="清空历史记录">清空</button>
-          </div>
-        </div>
-        <div class="subline">
-          <span id="subLeft">就绪</span>
-          <span id="subRight">--</span>
-        </div>
-        <div class="hist-box" id="histBox">
-          <div class="hist-empty">暂无抢卡记录</div>
         </div>
       </div>
     </div>
@@ -483,15 +721,26 @@ HUD_INJECT_JS = r"""
   const dot = $('dot');
   const statusTxt = $('statusTxt');
   const metaPill = $('metaPill');
+  const metaDot = $('metaDot');
+  const metaText = $('metaText');
   const toggleBtn = $('toggleBtn');
   const histBtn = $('histBtn');
+  const histCount = $('histCount');
   const sepZoom = $('sepZoom');
   const zoomOutBtn = $('zoomOutBtn');
   const zoomInBtn = $('zoomInBtn');
   const minBtn = $('minBtn');
-  const drawer = $('drawer');
-  const targetSel = $('targetSel');
-  const minSel = $('minSel');
+  const drawerShell = $('drawerShell');
+  const targetDd = $('targetDd');
+  const targetTrig = $('targetTrig');
+  const targetDot = $('targetDot');
+  const targetValLbl = $('targetValLbl');
+  const targetMenu = $('targetMenu');
+  const minDd = $('minDd');
+  const minTrig = $('minTrig');
+  const minDot = $('minDot');
+  const minValLbl = $('minValLbl');
+  const minMenu = $('minMenu');
   const scaleLabel = $('scaleLabel');
   const cleanBtn = $('cleanBtn');
   const clearBtn = $('clearBtn');
@@ -500,6 +749,10 @@ HUD_INJECT_JS = r"""
   const histBox = $('histBox');
   const grip = $('grip');
 
+  let curTarget = 'G4';
+  let curMin = 'A100';
+  let settleTimer = null;
+
   let lastState = {
     paused: true,
     status_kind: 'paused',
@@ -507,10 +760,81 @@ HUD_INJECT_JS = r"""
     target_gpu: 'G4',
     min_tier: 'A100',
     attempt: 0,
-    sub_left: '点击 ▶ 开始自动抢卡',
+    sub_left: '点击开始自动抢卡',
     sub_right: '',
     history: cachedHist,
   };
+
+  function optColor(val) {
+    const hit = TARGET_OPTS.find((o) => o.value === val);
+    return hit ? hit.color : '#94a3b8';
+  }
+
+  function closeAllMenus() {
+    targetDd.classList.remove('open');
+    targetTrig.classList.remove('rot-180');
+    minDd.classList.remove('open');
+    minTrig.classList.remove('rot-180');
+  }
+
+  function renderDropdown(menuEl, opts, currentVal, dotEl, lblEl, onPick) {
+    const cur = opts.find((o) => o.value === currentVal) || opts[0];
+    dotEl.style.background = cur.color;
+    lblEl.textContent = cur.label;
+    if (menuEl.dataset.renderedVal === currentVal) return;
+    menuEl.dataset.renderedVal = currentVal;
+    menuEl.innerHTML = opts.map((o) => {
+      const sel = o.value === currentVal;
+      return `<button class="dd-opt${sel ? ' selected' : ''}" type="button" data-value="${o.value}" value="${o.value}">
+        <span class="dd-opt-l"><span class="tier-dot" style="background:${o.color}"></span><span>${o.label}</span></span>
+        <span class="dd-opt-r"><span class="dd-tag">${o.tag}</span>${sel ? `<span class="dd-chk">${ICONS.check}</span>` : ''}</span>
+      </button>`;
+    }).join('');
+    menuEl.querySelectorAll('.dd-opt').forEach((btn) => {
+      btn.addEventListener('click', (e) => {
+        e.stopPropagation();
+        const v = btn.getAttribute('data-value');
+        onPick(v);
+        closeAllMenus();
+      });
+    });
+  }
+
+  function syncDropdowns() {
+    renderDropdown(targetMenu, TARGET_OPTS, curTarget, targetDot, targetValLbl, (v) => {
+      curTarget = v;
+      lastState.target_gpu = v;
+      syncDropdowns();
+      pushCmd({ action: 'config', target_gpu: curTarget, min_tier: curMin });
+    });
+    renderDropdown(minMenu, MIN_OPTS, curMin, minDot, minValLbl, (v) => {
+      curMin = v;
+      lastState.min_tier = v;
+      syncDropdowns();
+      pushCmd({ action: 'config', target_gpu: curTarget, min_tier: curMin });
+    });
+  }
+
+  targetTrig.addEventListener('click', (e) => {
+    e.stopPropagation();
+    const willOpen = !targetDd.classList.contains('open');
+    closeAllMenus();
+    if (willOpen) {
+      targetDd.classList.add('open');
+      targetTrig.classList.add('rot-180');
+    }
+  });
+  minTrig.addEventListener('click', (e) => {
+    e.stopPropagation();
+    const willOpen = !minDd.classList.contains('open');
+    closeAllMenus();
+    if (willOpen) {
+      minDd.classList.add('open');
+      minTrig.classList.add('rot-180');
+    }
+  });
+  window.addEventListener('click', () => closeAllMenus());
+  window.addEventListener('keydown', (e) => { if (e.key === 'Escape') closeAllMenus(); });
 
   function applyLayout() {
     if (ui.left !== null && typeof ui.left === 'number') {
@@ -526,14 +850,15 @@ HUD_INJECT_JS = r"""
     scaleLabel.textContent = Math.round(ui.scale * 100) + '%';
 
     if (ui.minimized) {
+      closeAllMenus();
       card.classList.add('mini');
-      drawer.classList.remove('open');
+      drawerShell.classList.remove('open', 'settled');
       histBtn.style.display = 'none';
       sepZoom.style.display = 'none';
       zoomOutBtn.style.display = 'none';
       zoomInBtn.style.display = 'none';
       metaPill.style.display = 'none';
-      minBtn.textContent = '⤢';
+      minBtn.innerHTML = ICONS.expand;
       minBtn.title = '还原抢卡栏';
     } else {
       card.classList.remove('mini');
@@ -542,31 +867,46 @@ HUD_INJECT_JS = r"""
       zoomOutBtn.style.display = '';
       zoomInBtn.style.display = '';
       metaPill.style.display = '';
-      minBtn.textContent = '—';
+      minBtn.innerHTML = ICONS.minimize;
       minBtn.title = '收成迷你胶囊';
       if (ui.expanded) {
-        drawer.classList.add('open');
+        histBtn.classList.add('rot-180');
+        const wasOpen = drawerShell.classList.contains('open');
+        drawerShell.classList.add('open');
+        if (!wasOpen && !drawerShell.classList.contains('settled')) {
+          clearTimeout(settleTimer);
+          settleTimer = setTimeout(() => {
+            if (ui.expanded && !ui.minimized) drawerShell.classList.add('settled');
+          }, 255);
+        }
       } else {
-        drawer.classList.remove('open');
+        closeAllMenus();
+        histBtn.classList.remove('rot-180');
+        drawerShell.classList.remove('settled');
+        drawerShell.classList.remove('open');
       }
     }
     saveJson(STORE_UI, ui);
   }
 
+  let lastHistSig = '';
   function renderHistory(items) {
     const list = Array.isArray(items) ? items : [];
-    histBtn.textContent = ui.expanded ? `记录(${list.length}) ▴` : `记录(${list.length}) ▾`;
+    histCount.textContent = String(list.length);
+    const sig = list.length + ':' + (list.length ? list[list.length - 1].ts + list[list.length - 1].msg : '');
+    if (sig === lastHistSig) return;
+    lastHistSig = sig;
     if (!list.length) {
       histBox.innerHTML = '<div class="hist-empty">暂无抢卡记录</div>';
       return;
     }
+    const esc = (s) => String(s || '').replace(/[&<>"]/g, (c) => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]));
     const rows = list.slice(-60).reverse().map((it) => {
       const cls =
         it.level === 'ok' ? 'b-ok' :
         it.level === 'warn' ? 'b-warn' :
         it.level === 'err' ? 'b-err' :
         it.level === 'info' ? 'b-info' : 'b-muted';
-      const esc = (s) => String(s || '').replace(/[&<>"]/g, (c) => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]));
       const att = it.attempt ? `#${it.attempt}` : '-';
       return `<div class="hist-row">
         <span class="h-ts">${esc(it.ts)}</span>
@@ -589,20 +929,24 @@ HUD_INJECT_JS = r"""
     const kind = lastState.status_kind || (lastState.paused ? 'paused' : 'running');
     dot.className = 'dot ' + kind;
     statusTxt.textContent = lastState.status_text || (lastState.paused ? '已暂停' : '运行中');
-    metaPill.textContent = lastState.pill_text || lastState.target_gpu || 'G4';
+    const pillVal = lastState.pill_text || lastState.target_gpu || 'G4';
+    metaText.textContent = pillVal;
+    metaDot.style.background = optColor(lastState.target_gpu || 'G4');
+
     if (lastState.paused) {
       toggleBtn.className = 'btn btn-start';
-      toggleBtn.textContent = '▶ 开始';
+      toggleBtn.innerHTML = `${ICONS.play}<span>开始</span>`;
     } else {
       toggleBtn.className = 'btn btn-pause';
-      toggleBtn.textContent = '⏸ 暂停';
+      toggleBtn.innerHTML = `${ICONS.pause}<span>暂停</span>`;
     }
-    if (lastState.target_gpu && targetSel.value !== lastState.target_gpu) {
-      targetSel.value = lastState.target_gpu;
+    if (lastState.target_gpu && curTarget !== lastState.target_gpu) {
+      curTarget = lastState.target_gpu;
     }
-    if (lastState.min_tier && minSel.value !== lastState.min_tier) {
-      minSel.value = lastState.min_tier;
+    if (lastState.min_tier && curMin !== lastState.min_tier) {
+      curMin = lastState.min_tier;
     }
+    syncDropdowns();
     subLeft.textContent = lastState.sub_left || '';
     subRight.textContent = lastState.sub_right || '';
     renderHistory(lastState.history || cachedHist);
@@ -617,15 +961,14 @@ HUD_INJECT_JS = r"""
     render(lastState);
     pushCmd({
       action: nextPaused ? 'pause' : 'start',
-      target_gpu: targetSel.value,
-      min_tier: minSel.value,
+      target_gpu: curTarget,
+      min_tier: curMin,
     });
   });
 
   histBtn.addEventListener('click', () => {
     ui.expanded = !ui.expanded;
     applyLayout();
-    renderHistory(lastState.history || cachedHist);
   });
 
   minBtn.addEventListener('click', () => {
@@ -643,12 +986,6 @@ HUD_INJECT_JS = r"""
   zoomOutBtn.addEventListener('click', () => stepScale(-1));
   zoomInBtn.addEventListener('click', () => stepScale(1));
 
-  targetSel.addEventListener('change', () => {
-    pushCmd({ action: 'config', target_gpu: targetSel.value, min_tier: minSel.value });
-  });
-  minSel.addEventListener('change', () => {
-    pushCmd({ action: 'config', target_gpu: targetSel.value, min_tier: minSel.value });
-  });
   cleanBtn.addEventListener('click', () => {
     pushCmd({ action: 'clean_sessions' });
   });
@@ -656,15 +993,16 @@ HUD_INJECT_JS = r"""
     cachedHist = [];
     saveJson(STORE_HIST, []);
     lastState.history = [];
+    lastHistSig = '';
     renderHistory([]);
     pushCmd({ action: 'clear_history' });
   });
 
-  // Drag handle to move HUD anywhere; double-click resets to top-center red-box slot
   let drag = null;
   grip.addEventListener('mousedown', (e) => {
     const r = wrap.getBoundingClientRect();
     drag = { dx: e.clientX - r.left, dy: e.clientY - r.top };
+    wrap.classList.add('dragging');
     e.preventDefault();
   });
   window.addEventListener('mousemove', (e) => {
@@ -673,7 +1011,12 @@ HUD_INJECT_JS = r"""
     ui.top = Math.round(e.clientY - drag.dy);
     applyLayout();
   });
-  window.addEventListener('mouseup', () => { drag = null; });
+  window.addEventListener('mouseup', () => {
+    if (drag) {
+      drag = null;
+      wrap.classList.remove('dragging');
+    }
+  });
   grip.addEventListener('dblclick', () => {
     ui.left = null;
     ui.top = 6;
