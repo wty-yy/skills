@@ -157,7 +157,7 @@ HUD_HOST_ID = "toc-grabber-hud-host"
 HUD_INJECT_JS = r"""
 () => {
   const HOST_ID = 'toc-grabber-hud-host';
-  const HUD_VERSION = '4';
+  const HUD_VERSION = '6';
   const existing = document.getElementById(HOST_ID);
   if (existing && existing.dataset.hudVersion === HUD_VERSION && window.__TOC_HUD_RENDER__) {
     return true;
@@ -167,6 +167,7 @@ HUD_INJECT_JS = r"""
   const STORE_UI = 'toc_grabber_ui_v1';
   const STORE_HIST = 'toc_grabber_hist_v1';
   const SCALES = [0.75, 0.85, 1.0, 1.15, 1.3];
+  const HIGH_TIER_GPUS = new Set(['A100', 'G4', 'H100']);
 
   const TARGET_OPTS = [
     { value: 'H100', label: 'H100', tag: 'GPU', color: '#a78bfa' },
@@ -199,7 +200,9 @@ HUD_INJECT_JS = r"""
     plus: `<svg viewBox="0 0 16 16" width="12" height="12" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round"><path d="M8 3.5v9M3.5 8h9"/></svg>`,
     minimize: `<svg viewBox="0 0 16 16" width="12" height="12" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M9.5 6.5L13.5 2.5M9.5 6.5H13M9.5 6.5V3M6.5 9.5L2.5 13.5M6.5 9.5H3M6.5 9.5V13"/></svg>`,
     expand: `<svg viewBox="0 0 16 16" width="12" height="12" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M10 2.5h3.5V6M13.5 2.5L9.5 6.5M6 13.5H2.5V10M2.5 13.5l4-4"/></svg>`,
-    broom: `<svg viewBox="0 0 16 16" width="12" height="12" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><path d="M2.5 5h11M5 8h6M6.8 11h2.4"/></svg>`,
+    power: `<svg viewBox="0 0 16 16" width="12" height="12" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M8 2.4v4.8M4.6 4.4a5.2 5.2 0 1 0 6.8 0"/></svg>`,
+    alert: `<svg viewBox="0 0 16 16" width="12" height="12" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M8 2.3L14 13H2L8 2.3z"/><path d="M8 6.4v2.9M8 11.4h.01"/></svg>`,
+    shield: `<svg viewBox="0 0 16 16" width="13" height="13" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><path d="M8 1.9l5 2v3.9c0 3.1-2.1 5.4-5 6.3-2.9-.9-5-3.2-5-6.3V3.9l5-2z"/><path d="M8 5.6v3M8 10.6h.01"/></svg>`,
     trash: `<svg viewBox="0 0 16 16" width="12" height="12" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><path d="M3 4.5h10M6 4.5V3.2a.7.7 0 0 1 .7-.7h2.6a.7.7 0 0 1 .7.7v1.3M4.5 4.5l.6 8.3a1 1 0 0 0 1 .9h3.8a1 1 0 0 0 1-.9l.6-8.3"/></svg>`,
     check: `<svg viewBox="0 0 16 16" width="12" height="12" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M3.5 8.4l3 3 6-6.4"/></svg>`,
   };
@@ -261,8 +264,8 @@ HUD_INJECT_JS = r"""
       border: 1px solid rgba(255, 255, 255, 0.13);
       border-radius: 11px;
       box-shadow: 0 8px 28px rgba(0, 0, 0, 0.52), inset 0 1px 0 rgba(255, 255, 255, 0.06);
-      min-width: 356px;
-      max-width: 560px;
+      min-width: 438px;
+      max-width: 580px;
       transition: border-radius 220ms cubic-bezier(0.22, 1, 0.36, 1),
                   box-shadow 200ms ease,
                   border-color 200ms ease;
@@ -403,6 +406,133 @@ HUD_INJECT_JS = r"""
       color: #cbd5e1;
     }
     .btn-ghost:hover { color: #ffffff; background: rgba(255, 255, 255, 0.11); }
+    .btn:disabled,
+    .btn.btn-disabled {
+      opacity: 0.42;
+      color: #64748b;
+      background: rgba(255, 255, 255, 0.03);
+      border-color: rgba(255, 255, 255, 0.06);
+      cursor: not-allowed;
+      box-shadow: none;
+      transform: none;
+    }
+    .btn:disabled:hover,
+    .btn.btn-disabled:hover {
+      background: rgba(255, 255, 255, 0.03);
+      border-color: rgba(255, 255, 255, 0.06);
+      color: #64748b;
+    }
+    .btn-arm-warn {
+      background: rgba(245, 158, 11, 0.2);
+      border-color: rgba(251, 191, 36, 0.65);
+      color: #fde68a;
+      box-shadow: 0 0 0 2px rgba(245, 158, 11, 0.16);
+    }
+    .btn-arm-warn:hover {
+      background: rgba(245, 158, 11, 0.3);
+      border-color: rgba(252, 211, 77, 0.8);
+      color: #fffbeb;
+    }
+    .btn-arm-danger {
+      background: rgba(244, 63, 94, 0.2);
+      border-color: rgba(251, 113, 133, 0.7);
+      color: #fecdd3;
+      box-shadow: 0 0 0 2px rgba(244, 63, 94, 0.18);
+    }
+    .btn-arm-danger:hover {
+      background: rgba(244, 63, 94, 0.32);
+      border-color: rgba(253, 164, 175, 0.85);
+      color: #ffffff;
+    }
+    .btn-danger {
+      background: linear-gradient(180deg, #f43f5e, #e11d48);
+      border-color: rgba(251, 113, 133, 0.65);
+      color: #ffffff;
+      box-shadow: 0 2px 8px rgba(244, 63, 94, 0.32), inset 0 1px 0 rgba(255,255,255,0.2);
+    }
+    .btn-danger:hover:not(:disabled) {
+      background: linear-gradient(180deg, #fb7185, #f43f5e);
+      border-color: rgba(253, 164, 175, 0.8);
+      box-shadow: 0 3px 12px rgba(244, 63, 94, 0.45);
+    }
+
+    /* Step-3 High-Tier GPU Disconnect Guard Panel */
+    .confirm-shell {
+      display: grid;
+      grid-template-rows: 0fr;
+      opacity: 0;
+      margin-bottom: 0;
+      transition: grid-template-rows 220ms cubic-bezier(0.22, 1, 0.36, 1),
+                  opacity 180ms ease,
+                  margin-bottom 220ms ease;
+    }
+    .confirm-shell.open {
+      grid-template-rows: 1fr;
+      opacity: 1;
+      margin-bottom: 7px;
+    }
+    .confirm-clip { overflow: hidden; }
+    .confirm-box {
+      background: rgba(244, 63, 94, 0.09);
+      border: 1px solid rgba(244, 63, 94, 0.38);
+      border-radius: 8px;
+      padding: 8px 9px;
+      display: flex;
+      flex-direction: column;
+      gap: 6px;
+    }
+    .confirm-hdr {
+      display: flex;
+      align-items: center;
+      gap: 6px;
+      color: #fecdd3;
+      font-size: 11px;
+      font-weight: 600;
+      line-height: 1.4;
+    }
+    .confirm-hdr svg { color: #fb7185; flex-shrink: 0; }
+    .gpu-code {
+      display: inline-block;
+      padding: 0 5px;
+      margin: 0 2px;
+      border-radius: 4px;
+      background: rgba(244, 63, 94, 0.24);
+      border: 1px solid rgba(251, 113, 133, 0.45);
+      color: #ffffff;
+      font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+      font-size: 11px;
+      font-weight: 700;
+    }
+    .confirm-row {
+      display: flex;
+      align-items: center;
+      gap: 6px;
+    }
+    .confirm-input {
+      flex: 1;
+      min-width: 90px;
+      height: 25px;
+      padding: 0 8px;
+      border-radius: 6px;
+      border: 1px solid rgba(255, 255, 255, 0.16);
+      background: rgba(12, 14, 19, 0.92);
+      color: #f8fafc;
+      font-size: 11px;
+      font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+      font-weight: 600;
+      outline: none;
+      user-select: text;
+      transition: border-color 150ms ease, box-shadow 150ms ease;
+    }
+    .confirm-input::placeholder { color: #64748b; font-weight: 400; }
+    .confirm-input:focus {
+      border-color: rgba(251, 113, 133, 0.7);
+      box-shadow: 0 0 0 2px rgba(244, 63, 94, 0.18);
+    }
+    .confirm-input.matched {
+      border-color: rgba(52, 211, 153, 0.75);
+      box-shadow: 0 0 0 2px rgba(16, 185, 129, 0.18);
+    }
     .count-chip {
       background: rgba(255, 255, 255, 0.1);
       color: #e2e8f0;
@@ -420,8 +550,9 @@ HUD_INJECT_JS = r"""
       width: 1px;
       height: 16px;
       background: rgba(255, 255, 255, 0.1);
-      margin: 0 1px;
+      margin: 0 1px 0 auto;
     }
+    .hud-card.mini .sep { margin-left: 1px; }
 
     /* Smooth CSS-Grid Drawer Expand / Collapse Animation */
     .drawer-shell {
@@ -695,8 +826,20 @@ HUD_INJECT_JS = r"""
                 <span id="scaleLabel" style="color:#64748b">100%</span>
               </div>
               <div class="cfg-group">
-                <button class="btn btn-ghost" id="cleanBtn" title="检查 Manage sessions 并清理多余会话">${ICONS.broom}<span>清会话</span></button>
-                <button class="btn btn-ghost" id="clearBtn" title="清空历史记录">${ICONS.trash}<span>清空</span></button>
+                <button class="btn btn-ghost btn-disabled" id="disconnectBtn" type="button" disabled title="当前未连接会话">${ICONS.power}<span>断开会话</span></button>
+                <button class="btn btn-ghost" id="clearBtn" type="button" title="清空历史记录与本地缓存（需二次确认）">${ICONS.trash}<span>清空记录</span></button>
+              </div>
+            </div>
+            <div class="confirm-shell" id="discConfirmShell">
+              <div class="confirm-clip">
+                <div class="confirm-box" id="discConfirmBox">
+                  <div class="confirm-hdr">${ICONS.shield}<span id="discConfirmMsg">高阶卡保护：请输入卡名确认断开</span></div>
+                  <div class="confirm-row">
+                    <input class="confirm-input" id="discInput" type="text" autocomplete="off" spellcheck="false" placeholder="输入卡名确认" />
+                    <button class="btn btn-danger" id="discFinalBtn" type="button" disabled>确认断开</button>
+                    <button class="btn btn-ghost" id="discCancelBtn" type="button">取消</button>
+                  </div>
+                </div>
               </div>
             </div>
             <div class="subline">
@@ -742,8 +885,14 @@ HUD_INJECT_JS = r"""
   const minValLbl = $('minValLbl');
   const minMenu = $('minMenu');
   const scaleLabel = $('scaleLabel');
-  const cleanBtn = $('cleanBtn');
+  const disconnectBtn = $('disconnectBtn');
   const clearBtn = $('clearBtn');
+  const discConfirmShell = $('discConfirmShell');
+  const discConfirmBox = $('discConfirmBox');
+  const discConfirmMsg = $('discConfirmMsg');
+  const discInput = $('discInput');
+  const discFinalBtn = $('discFinalBtn');
+  const discCancelBtn = $('discCancelBtn');
   const subLeft = $('subLeft');
   const subRight = $('subRight');
   const histBox = $('histBox');
@@ -753,8 +902,21 @@ HUD_INJECT_JS = r"""
   let curMin = 'A100';
   let settleTimer = null;
 
+  // Confirmation state machines:
+  //   clearArmed: false -> (click 1) true -> (click 2) clear history + cache
+  //   discStage:  0 (idle) -> (click 1) 1 (2nd click confirm)
+  //               -> (click 2, < A100) disconnect immediately
+  //               -> (click 2, >= A100) 2 (3rd confirm: type exact GPU name)
+  let clearArmed = false;
+  let clearArmTimer = null;
+  let discStage = 0;
+  let discArmTimer = null;
+  let discExpectedGpu = '';
+
   let lastState = {
     paused: true,
+    connected: false,
+    connected_gpu: null,
     status_kind: 'paused',
     status_text: '已暂停',
     target_gpu: 'G4',
@@ -764,6 +926,75 @@ HUD_INJECT_JS = r"""
     sub_right: '',
     history: cachedHist,
   };
+
+  function isHighTierGpu(gpu) {
+    return HIGH_TIER_GPUS.has(String(gpu || '').toUpperCase());
+  }
+
+  function resetClearArm() {
+    clearArmed = false;
+    clearTimeout(clearArmTimer);
+    clearArmTimer = null;
+  }
+
+  function resetDiscFlow() {
+    discStage = 0;
+    discExpectedGpu = '';
+    clearTimeout(discArmTimer);
+    discArmTimer = null;
+    discConfirmShell.classList.remove('open');
+    discInput.value = '';
+    discInput.classList.remove('matched');
+    discFinalBtn.disabled = true;
+  }
+
+  function syncActionButtons() {
+    const isConn = Boolean(lastState.connected);
+    const gpuUp = String(lastState.connected_gpu || '').toUpperCase();
+    const highTier = isConn && isHighTierGpu(gpuUp);
+
+    if (!isConn && discStage > 0) {
+      resetDiscFlow();
+    } else if (discStage === 2 && discExpectedGpu && gpuUp !== discExpectedGpu) {
+      resetDiscFlow();
+    }
+
+    if (!isConn) {
+      disconnectBtn.disabled = true;
+      disconnectBtn.className = 'btn btn-ghost btn-disabled';
+      disconnectBtn.innerHTML = `${ICONS.power}<span>断开会话</span>`;
+      disconnectBtn.title = '当前未连接会话';
+    } else if (discStage === 1) {
+      disconnectBtn.disabled = false;
+      disconnectBtn.className = 'btn btn-arm-danger';
+      disconnectBtn.innerHTML = `${ICONS.alert}<span>确认断开?</span>`;
+      disconnectBtn.title = highTier
+        ? `再次点击进入高阶卡 ${gpuUp} 第三步确认（需输入卡名）`
+        : `再次点击立即断开 ${gpuUp || '当前'} 会话`;
+    } else if (discStage === 2) {
+      disconnectBtn.disabled = false;
+      disconnectBtn.className = 'btn btn-arm-danger';
+      disconnectBtn.innerHTML = `${ICONS.shield}<span>三次确认</span>`;
+      disconnectBtn.title = `请在下方输入 ${discExpectedGpu} 完成第三次确认`;
+    } else {
+      disconnectBtn.disabled = false;
+      disconnectBtn.className = 'btn btn-ghost';
+      disconnectBtn.innerHTML = `${ICONS.power}<span>断开会话</span>`;
+      disconnectBtn.title = highTier
+        ? `断开 ${gpuUp} 会话（高阶卡需三次确认：二次点击 + 输入卡名）`
+        : '断开当前会话并清理（需二次点击确认）';
+    }
+
+    if (clearArmed) {
+      clearBtn.className = 'btn btn-arm-warn';
+      clearBtn.innerHTML = `${ICONS.alert}<span>确认清空?</span>`;
+      clearBtn.title = '再次点击以清空历史记录与本地缓存';
+    } else {
+      clearBtn.className = 'btn btn-ghost';
+      clearBtn.innerHTML = `${ICONS.trash}<span>清空记录</span>`;
+      clearBtn.title = '清空历史记录与本地缓存（需二次点击确认）';
+    }
+  }
 
   function optColor(val) {
     const hit = TARGET_OPTS.find((o) => o.value === val);
@@ -833,8 +1064,21 @@ HUD_INJECT_JS = r"""
       minTrig.classList.add('rot-180');
     }
   });
-  window.addEventListener('click', () => closeAllMenus());
-  window.addEventListener('keydown', (e) => { if (e.key === 'Escape') closeAllMenus(); });
+  window.addEventListener('click', () => {
+    closeAllMenus();
+    let changed = false;
+    if (clearArmed) { resetClearArm(); changed = true; }
+    if (discStage === 1) { resetDiscFlow(); changed = true; }
+    if (changed) syncActionButtons();
+  });
+  window.addEventListener('keydown', (e) => {
+    if (e.key === 'Escape') {
+      closeAllMenus();
+      resetClearArm();
+      resetDiscFlow();
+      syncActionButtons();
+    }
+  });
 
   function applyLayout() {
     if (ui.left !== null && typeof ui.left === 'number') {
@@ -851,6 +1095,9 @@ HUD_INJECT_JS = r"""
 
     if (ui.minimized) {
       closeAllMenus();
+      resetClearArm();
+      resetDiscFlow();
+      syncActionButtons();
       card.classList.add('mini');
       drawerShell.classList.remove('open', 'settled');
       histBtn.style.display = 'none';
@@ -881,6 +1128,9 @@ HUD_INJECT_JS = r"""
         }
       } else {
         closeAllMenus();
+        resetClearArm();
+        resetDiscFlow();
+        syncActionButtons();
         histBtn.classList.remove('rot-180');
         drawerShell.classList.remove('settled');
         drawerShell.classList.remove('open');
@@ -947,6 +1197,7 @@ HUD_INJECT_JS = r"""
       curMin = lastState.min_tier;
     }
     syncDropdowns();
+    syncActionButtons();
     subLeft.textContent = lastState.sub_left || '';
     subRight.textContent = lastState.sub_right || '';
     renderHistory(lastState.history || cachedHist);
@@ -986,15 +1237,125 @@ HUD_INJECT_JS = r"""
   zoomOutBtn.addEventListener('click', () => stepScale(-1));
   zoomInBtn.addEventListener('click', () => stepScale(1));
 
-  cleanBtn.addEventListener('click', () => {
-    pushCmd({ action: 'clean_sessions' });
+  disconnectBtn.addEventListener('click', (e) => {
+    e.stopPropagation();
+    if (!lastState.connected || disconnectBtn.disabled) return;
+    resetClearArm();
+    const gpuUp = String(lastState.connected_gpu || '').toUpperCase();
+    const highTier = isHighTierGpu(gpuUp);
+
+    if (discStage === 0) {
+      // Step 1 -> Step 2 (armed click confirm)
+      discStage = 1;
+      clearTimeout(discArmTimer);
+      discArmTimer = setTimeout(() => {
+        if (discStage === 1) {
+          resetDiscFlow();
+          syncActionButtons();
+        }
+      }, 6000);
+      syncActionButtons();
+      return;
+    }
+
+    if (discStage === 1) {
+      clearTimeout(discArmTimer);
+      discArmTimer = null;
+      if (highTier) {
+        // Step 2 -> Step 3 (typed card name guard for >= A100)
+        discStage = 2;
+        discExpectedGpu = gpuUp;
+        discConfirmMsg.innerHTML =
+          `高阶卡防误触（三次确认）：当前已连接 <code class="gpu-code">${gpuUp}</code>，请输入 <code class="gpu-code">${gpuUp}</code> 确认断开`;
+        discInput.value = '';
+        discInput.placeholder = `输入 ${gpuUp} 确认`;
+        discInput.classList.remove('matched');
+        discFinalBtn.disabled = true;
+        discConfirmShell.classList.add('open');
+        syncActionButtons();
+        setTimeout(() => discInput.focus(), 60);
+      } else {
+        // Step 2 complete for < A100 -> disconnect immediately
+        resetDiscFlow();
+        lastState.status_kind = 'paused';
+        lastState.status_text = '正在断开...';
+        syncActionButtons();
+        pushCmd({ action: 'disconnect_session', gpu: gpuUp });
+      }
+      return;
+    }
+
+    if (discStage === 2) {
+      discInput.focus();
+    }
   });
-  clearBtn.addEventListener('click', () => {
+
+  discConfirmBox.addEventListener('click', (e) => e.stopPropagation());
+
+  function updateDiscInputMatch() {
+    const typed = discInput.value.trim().toUpperCase();
+    const ok = Boolean(discExpectedGpu) && typed === discExpectedGpu;
+    discFinalBtn.disabled = !ok;
+    discInput.classList.toggle('matched', ok);
+    return ok;
+  }
+
+  discInput.addEventListener('input', () => updateDiscInputMatch());
+  discInput.addEventListener('keydown', (e) => {
+    e.stopPropagation();
+    if (e.key === 'Enter') {
+      e.preventDefault();
+      if (updateDiscInputMatch()) discFinalBtn.click();
+    } else if (e.key === 'Escape') {
+      e.preventDefault();
+      resetDiscFlow();
+      syncActionButtons();
+    }
+  });
+  discInput.addEventListener('keyup', (e) => e.stopPropagation());
+  discInput.addEventListener('keypress', (e) => e.stopPropagation());
+
+  discFinalBtn.addEventListener('click', (e) => {
+    e.stopPropagation();
+    if (discStage !== 2 || !updateDiscInputMatch()) return;
+    const confirmedGpu = discExpectedGpu;
+    resetDiscFlow();
+    lastState.status_kind = 'paused';
+    lastState.status_text = `正在断开 ${confirmedGpu}...`;
+    syncActionButtons();
+    pushCmd({ action: 'disconnect_session', confirmed_gpu: confirmedGpu });
+  });
+
+  discCancelBtn.addEventListener('click', (e) => {
+    e.stopPropagation();
+    resetDiscFlow();
+    syncActionButtons();
+  });
+
+  clearBtn.addEventListener('click', (e) => {
+    e.stopPropagation();
+    if (discStage === 1) resetDiscFlow();
+    if (!clearArmed) {
+      // Step 1 -> Step 2 (armed click confirm)
+      clearArmed = true;
+      clearTimeout(clearArmTimer);
+      clearArmTimer = setTimeout(() => {
+        if (clearArmed) {
+          resetClearArm();
+          syncActionButtons();
+        }
+      }, 5000);
+      syncActionButtons();
+      return;
+    }
+    // Step 2 confirmed -> wipe history & localStorage cache
+    resetClearArm();
     cachedHist = [];
     saveJson(STORE_HIST, []);
     lastState.history = [];
     lastHistSig = '';
     renderHistory([]);
+    syncActionButtons();
     pushCmd({ action: 'clear_history' });
   });
 
@@ -1255,6 +1616,13 @@ def parse_gpu_tier(text: str) -> str | None:
     return None
 
 
+def is_high_tier_gpu(gpu: str | None) -> bool:
+    """Return True for high-tier GPUs (A100 / G4 / H100) requiring 3-step typed disconnect confirm."""
+    if not gpu:
+        return False
+    return GPU_TIER_RANK.get(gpu.upper(), -1) >= GPU_TIER_RANK["A100"]
+
+
 def is_gpu_acceptable(
     gpu: str | None, *, min_tier: str = "A100", accept_gpus: set[str] | None = None
 ) -> bool:
@@ -1330,6 +1698,8 @@ class ColabBrowserController:
         self.attempt: int = 0
         self.history: list[dict[str, Any]] = []
         self._hud_seeded: bool = False
+        self._last_connected: bool = False
+        self._last_connected_gpu: str | None = None
 
         self.page.on("dialog", self._on_native_dialog)
 
@@ -1378,13 +1748,23 @@ class ColabBrowserController:
         sub_left: str | None = None,
         sub_right: str | None = None,
         pill_text: str | None = None,
+        connected: bool | None = None,
+        connected_gpu: str | None = None,
     ) -> None:
         """Push current controller state & history into the floating browser HUD."""
         if not self.enable_hud:
             return
         self.ensure_hud()
+        eff_conn = self._last_connected if connected is None else connected
+        eff_gpu = (
+            self._last_connected_gpu
+            if connected_gpu is None and connected is None
+            else (connected_gpu if eff_conn else None)
+        )
         payload: dict[str, Any] = {
             "paused": self.paused,
+            "connected": eff_conn,
+            "connected_gpu": eff_gpu,
             "target_gpu": self.target_gpu,
             "min_tier": self.min_tier,
             "attempt": self.attempt,
@@ -1464,7 +1844,50 @@ class ColabBrowserController:
                 )
             elif act == "clear_history":
                 self.history = []
-                log("[hud] User cleared HUD history.")
+                log("[hud] User confirmed Clear History & local cache.")
+                self.sync_hud()
+            elif act == "disconnect_session":
+                st = self.read_connection_state()
+                if not st["connected"]:
+                    log("[hud] Disconnect requested while not connected; ignored.")
+                    self.sync_hud()
+                    continue
+                gpu_label = st["gpu"] or "未知"
+                confirmed_gpu = str(c.get("confirmed_gpu") or "").strip().upper()
+                if is_high_tier_gpu(st["gpu"]) and confirmed_gpu != (st["gpu"] or "").upper():
+                    log(
+                        f"[hud-guard] Blocked disconnect for high-tier GPU {gpu_label} "
+                        f"(confirmed_gpu={confirmed_gpu!r})."
+                    )
+                    self.record_event(
+                        "拦截断开",
+                        f"高阶卡 {gpu_label} 未通过卡名三次确认",
+                        level="warn",
+                    )
+                    continue
+                self.paused = True
+                log(f"[hud] User confirmed Disconnect Session (gpu={gpu_label}).")
+                self.sync_hud(
+                    status_kind="paused",
+                    status_text=f"正在断开 {gpu_label}...",
+                    sub_left=f"正在断开 {gpu_label} 并清理会话...",
+                    sub_right="处理中",
+                )
+                self.disconnect_runtime()
+                res = self.inspect_and_clean_sessions(keep_current=False)
+                self.read_connection_state()
+                self.record_event(
+                    "断开会话",
+                    f"已断开 {gpu_label}（清理 {res['terminated']} 个，剩余 {len(res['sessions'])} 个）",
+                    level="warn",
+                )
+                self.sync_hud(
+                    status_kind="paused",
+                    status_text="已暂停",
+                    pill_text=self.target_gpu,
+                    sub_left=f"已断开 {gpu_label} · 点击 ▶ 开始重新抢卡",
+                    sub_right="已断开",
+                )
             elif act == "clean_sessions":
                 log("[hud] User triggered Manage sessions cleanup.")
                 st = self.read_connection_state()
@@ -1896,9 +2319,13 @@ class ColabBrowserController:
         else:
             phase = f"unknown:{btn_text or icon}:{rt_hint}"
 
+        is_connected = phase == "connected"
+        self._last_connected = is_connected
+        self._last_connected_gpu = gpu if is_connected else None
+
         return {
             "phase": phase,
-            "connected": phase == "connected",
+            "connected": is_connected,
             "connecting": phase.startswith("connecting:"),
             "disconnected": phase == "disconnected",
             "icon": icon,
@@ -2278,6 +2705,7 @@ class ColabBrowserController:
             f"hud={self.enable_hud}, start_paused={self.paused}, stay_alive={self.stay_alive}"
         )
         self.ensure_hud()
+        self.read_connection_state()
         if self.paused:
             self.record_event("已挂载", f"抢卡栏已就绪（当前暂停 · 目标 {self.target_gpu}）", level="muted", attempt=0)
         else:

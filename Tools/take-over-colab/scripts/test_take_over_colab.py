@@ -473,6 +473,14 @@ class TestBrowserConnectorHelpers(unittest.TestCase):
         self.assertFalse(m.is_gpu_acceptable("V5E1", min_tier="V6E1"))
         self.assertTrue(m.is_gpu_acceptable("CPU", min_tier="CPU"))
         self.assertTrue(m.is_gpu_acceptable("T4", min_tier="T4"))
+        self.assertTrue(m.is_high_tier_gpu("H100"))
+        self.assertTrue(m.is_high_tier_gpu("G4"))
+        self.assertTrue(m.is_high_tier_gpu("A100"))
+        self.assertFalse(m.is_high_tier_gpu("L4"))
+        self.assertFalse(m.is_high_tier_gpu("T4"))
+        self.assertFalse(m.is_high_tier_gpu("CPU"))
+        self.assertFalse(m.is_high_tier_gpu("V6E1"))
+        self.assertFalse(m.is_high_tier_gpu(None))
 
     def test_dialog_regex_classification(self) -> None:
         m = self._load_mod()
@@ -536,6 +544,13 @@ class TestBrowserConnectorHelpers(unittest.TestCase):
         self.assertIn("toggleBtn", m.HUD_INJECT_JS)
         self.assertIn("dd-menu", m.HUD_INJECT_JS)
         self.assertIn("<svg", m.HUD_INJECT_JS)
+        self.assertIn("disconnectBtn", m.HUD_INJECT_JS)
+        self.assertIn("断开会话", m.HUD_INJECT_JS)
+        self.assertIn("清空记录", m.HUD_INJECT_JS)
+        self.assertIn("discConfirmShell", m.HUD_INJECT_JS)
+        self.assertIn("discInput", m.HUD_INJECT_JS)
+        self.assertIn("HIGH_TIER_GPUS", m.HUD_INJECT_JS)
+        self.assertIn("disconnect_session", m.HUD_INJECT_JS)
         for acc in ("H100", "G4", "A100", "L4", "T4", "V6E1", "V5E1", "CPU"):
             self.assertIn(f"value: '{acc}'", m.HUD_INJECT_JS)
         ns = m.parse_args(
