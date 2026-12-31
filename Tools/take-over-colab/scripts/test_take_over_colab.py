@@ -521,6 +521,22 @@ class TestBrowserConnectorHelpers(unittest.TestCase):
             self.assertIn("Profile 2", res.stdout)
             self.assertIn("bob@example.com", res.stdout)
 
+    def test_hud_contract_and_cli_flags(self) -> None:
+        m = self._load_mod()
+        self.assertIn("toc-grabber-hud-host", m.HUD_INJECT_JS)
+        self.assertIn("__TOC_HUD_RENDER__", m.HUD_INJECT_JS)
+        self.assertIn("__TOC_HUD_CONSUME__", m.HUD_INJECT_JS)
+        self.assertIn("zoomOutBtn", m.HUD_INJECT_JS)
+        self.assertIn("zoomInBtn", m.HUD_INJECT_JS)
+        self.assertIn("toggleBtn", m.HUD_INJECT_JS)
+        ns = m.parse_args(
+            ["--url", "https://colab.research.google.com/", "--start-paused", "--exit-on-success"]
+        )
+        self.assertTrue(ns.start_paused)
+        self.assertTrue(ns.exit_on_success)
+        self.assertFalse(ns.no_hud)
+        self.assertEqual(ns.stuck_timeout, 0.0)
+
 
 if __name__ == "__main__":
     unittest.main()

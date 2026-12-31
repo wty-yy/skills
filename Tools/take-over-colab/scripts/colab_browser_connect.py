@@ -133,6 +133,538 @@ DISCONNECTED_PHASE_RE = re.compile(
     re.I,
 )
 
+HUD_HOST_ID = "toc-grabber-hud-host"
+
+HUD_INJECT_JS = r"""
+() => {
+  const HOST_ID = 'toc-grabber-hud-host';
+  if (document.getElementById(HOST_ID) && window.__TOC_HUD_RENDER__) {
+    return true;
+  }
+  const existing = document.getElementById(HOST_ID);
+  if (existing) existing.remove();
+
+  const STORE_UI = 'toc_grabber_ui_v1';
+  const STORE_HIST = 'toc_grabber_hist_v1';
+  const SCALES = [0.75, 0.85, 1.0, 1.15, 1.3];
+
+  function loadJson(key, fallback) {
+    try {
+      const raw = localStorage.getItem(key);
+      return raw ? JSON.parse(raw) : fallback;
+    } catch (_) {
+      return fallback;
+    }
+  }
+  function saveJson(key, val) {
+    try { localStorage.setItem(key, JSON.stringify(val)); } catch (_) {}
+  }
+
+  const ui = Object.assign(
+    { expanded: false, minimized: false, scale: 1.0, left: null, top: 6 },
+    loadJson(STORE_UI, {})
+  );
+  let cachedHist = loadJson(STORE_HIST, []);
+  if (!Array.isArray(cachedHist)) cachedHist = [];
+
+  window.__TOC_HUD_CMD_QUEUE__ = window.__TOC_HUD_CMD_QUEUE__ || [];
+  function pushCmd(cmd) {
+    window.__TOC_HUD_CMD_QUEUE__.push(Object.assign({ ts: Date.now() }, cmd));
+  }
+
+  const host = document.createElement('div');
+  host.id = HOST_ID;
+  host.style.cssText = 'position:fixed;z-index:2147483000;top:0;left:0;pointer-events:none;';
+  const shadow = host.attachShadow({ mode: 'open' });
+
+  const style = document.createElement('style');
+  style.textContent = `
+    :host { all: initial; }
+    * { box-sizing: border-box; }
+    .hud-wrap {
+      position: fixed;
+      top: 6px;
+      left: 50%;
+      transform: translateX(-50%);
+      transform-origin: top center;
+      pointer-events: auto;
+      font-family: 'Inter', -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, 'Noto Sans SC', sans-serif;
+      font-size: 12px;
+      line-height: 1.35;
+      color: #e6e8ec;
+      font-variant-numeric: tabular-nums;
+      user-select: none;
+    }
+    .hud-card {
+      background: rgba(24, 26, 31, 0.94);
+      backdrop-filter: blur(10px);
+      -webkit-backdrop-filter: blur(10px);
+      border: 1px solid rgba(255, 255, 255, 0.13);
+      border-radius: 10px;
+      box-shadow: 0 6px 24px rgba(0, 0, 0, 0.48);
+      overflow: hidden;
+      min-width: 340px;
+      max-width: 560px;
+    }
+    .hud-card.mini {
+      min-width: auto;
+      border-radius: 999px;
+    }
+    .hud-bar {
+      display: flex;
+      align-items: center;
+      gap: 6px;
+      padding: 5px 8px;
+      height: 36px;
+      white-space: nowrap;
+    }
+    .drag-grip {
+      cursor: grab;
+      color: #7c8494;
+      padding: 2px 3px;
+      font-size: 12px;
+      letter-spacing: -1px;
+      border-radius: 4px;
+    }
+    .drag-grip:active { cursor: grabbing; background: rgba(255,255,255,0.08); }
+    .dot {
+      width: 8px;
+      height: 8px;
+      border-radius: 50%;
+      flex-shrink: 0;
+      background: #94a3b8;
+    }
+    .dot.running { background: #10b981; box-shadow: 0 0 0 3px rgba(16,185,129,0.22); animation: pulse 1.6s infinite; }
+    .dot.paused { background: #f59e0b; }
+    .dot.connected { background: #38bdf8; box-shadow: 0 0 0 3px rgba(56,189,248,0.22); }
+    .dot.cooldown { background: #fb923c; }
+    .dot.alert { background: #f43f5e; box-shadow: 0 0 0 3px rgba(244,63,94,0.28); animation: pulse 1s infinite; }
+    @keyframes pulse {
+      0%, 100% { opacity: 1; }
+      50% { opacity: 0.45; }
+    }
+    .status-txt {
+      font-weight: 600;
+      color: #f1f5f9;
+      max-width: 145px;
+      overflow: hidden;
+      text-overflow: ellipsis;
+    }
+    .meta-pill {
+      font-size: 11px;
+      color: #9aa4b6;
+      background: rgba(255, 255, 255, 0.06);
+      border: 1px solid rgba(255, 255, 255, 0.08);
+      padding: 1px 6px;
+      border-radius: 5px;
+    }
+    .btn {
+      appearance: none;
+      border: 1px solid rgba(255, 255, 255, 0.12);
+      background: rgba(255, 255, 255, 0.07);
+      color: #e6e8ec;
+      border-radius: 6px;
+      padding: 3px 8px;
+      font-size: 11px;
+      font-weight: 600;
+      cursor: pointer;
+      display: inline-flex;
+      align-items: center;
+      gap: 4px;
+      transition: background 0.12s, border-color 0.12s;
+    }
+    .btn:hover { background: rgba(255, 255, 255, 0.14); border-color: rgba(255, 255, 255, 0.22); }
+    .btn:active { transform: translateY(0.5px); }
+    .btn-start {
+      background: #059669;
+      border-color: #10b981;
+      color: #ffffff;
+    }
+    .btn-start:hover { background: #10b981; }
+    .btn-pause {
+      background: #b45309;
+      border-color: #f59e0b;
+      color: #ffffff;
+    }
+    .btn-pause:hover { background: #d97706; }
+    .btn-icon {
+      padding: 2px 5px;
+      min-width: 22px;
+      justify-content: center;
+      color: #cbd5e1;
+    }
+    .sep {
+      width: 1px;
+      height: 16px;
+      background: rgba(255, 255, 255, 0.1);
+      margin: 0 1px;
+    }
+    .drawer {
+      border-top: 1px solid rgba(255, 255, 255, 0.09);
+      padding: 8px 10px 9px;
+      display: none;
+      background: rgba(18, 20, 24, 0.96);
+    }
+    .drawer.open { display: block; }
+    .cfg-row {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+      margin-bottom: 6px;
+      flex-wrap: wrap;
+    }
+    .cfg-group {
+      display: inline-flex;
+      align-items: center;
+      gap: 5px;
+      color: #9aa4b6;
+      font-size: 11px;
+    }
+    select.sel {
+      background: #232730;
+      color: #f1f5f9;
+      border: 1px solid rgba(255,255,255,0.14);
+      border-radius: 5px;
+      padding: 2px 5px;
+      font-size: 11px;
+      cursor: pointer;
+    }
+    .subline {
+      font-size: 11px;
+      color: #94a3b8;
+      background: rgba(255, 255, 255, 0.04);
+      border: 1px solid rgba(255, 255, 255, 0.06);
+      border-radius: 6px;
+      padding: 4px 7px;
+      margin-bottom: 7px;
+      display: flex;
+      justify-content: space-between;
+      gap: 8px;
+      overflow: hidden;
+    }
+    .subline span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+    .hist-box {
+      max-height: 210px;
+      min-height: 60px;
+      overflow-y: auto;
+      resize: vertical;
+      border: 1px solid rgba(255, 255, 255, 0.07);
+      border-radius: 6px;
+      background: rgba(12, 13, 16, 0.85);
+    }
+    .hist-empty {
+      padding: 16px;
+      text-align: center;
+      color: #64748b;
+      font-size: 11px;
+    }
+    .hist-row {
+      display: grid;
+      grid-template-columns: 56px 28px 66px 1fr;
+      gap: 6px;
+      align-items: center;
+      padding: 4px 7px;
+      border-bottom: 1px solid rgba(255, 255, 255, 0.05);
+      font-size: 11px;
+    }
+    .hist-row:last-child { border-bottom: none; }
+    .h-ts { color: #7c8494; font-family: ui-monospace, SFMono-Regular, Menlo, monospace; }
+    .h-att { color: #94a3b8; font-family: ui-monospace, SFMono-Regular, Menlo, monospace; }
+    .badge {
+      display: inline-block;
+      text-align: center;
+      font-size: 10px;
+      font-weight: 700;
+      padding: 1px 5px;
+      border-radius: 4px;
+      white-space: nowrap;
+    }
+    .b-ok { background: rgba(16,185,129,0.2); color: #34d399; border: 1px solid rgba(16,185,129,0.35); }
+    .b-warn { background: rgba(245,158,11,0.18); color: #fbbf24; border: 1px solid rgba(245,158,11,0.35); }
+    .b-err { background: rgba(244,63,94,0.2); color: #fb7185; border: 1px solid rgba(244,63,94,0.35); }
+    .b-info { background: rgba(56,189,248,0.16); color: #7dd3fc; border: 1px solid rgba(56,189,248,0.3); }
+    .b-muted { background: rgba(148,163,184,0.15); color: #cbd5e1; border: 1px solid rgba(148,163,184,0.25); }
+    .h-msg {
+      color: #cbd5e1;
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+    }
+    .h-msg:hover { white-space: normal; word-break: break-word; }
+  `;
+
+  const wrap = document.createElement('div');
+  wrap.className = 'hud-wrap';
+  wrap.innerHTML = `
+    <div class="hud-card" id="card">
+      <div class="hud-bar" id="bar">
+        <span class="drag-grip" id="grip" title="拖动调整位置（双击重置居中）">⋮⋮</span>
+        <span class="dot paused" id="dot"></span>
+        <span class="status-txt" id="statusTxt">已暂停</span>
+        <span class="meta-pill" id="metaPill">G4</span>
+        <button class="btn btn-start" id="toggleBtn">▶ 开始</button>
+        <button class="btn" id="histBtn" title="展开/收起历史记录">记录(0) ▾</button>
+        <span class="sep" id="sepZoom"></span>
+        <button class="btn btn-icon" id="zoomOutBtn" title="缩小">−</button>
+        <button class="btn btn-icon" id="zoomInBtn" title="放大">+</button>
+        <button class="btn btn-icon" id="minBtn" title="迷你模式/还原">—</button>
+      </div>
+      <div class="drawer" id="drawer">
+        <div class="cfg-row">
+          <div class="cfg-group">
+            <span>目标</span>
+            <select class="sel" id="targetSel">
+              <option value="G4">G4</option>
+              <option value="H100">H100</option>
+              <option value="A100">A100</option>
+              <option value="L4">L4</option>
+            </select>
+            <span>最低</span>
+            <select class="sel" id="minSel">
+              <option value="A100">A100+</option>
+              <option value="G4">G4+</option>
+              <option value="H100">H100</option>
+              <option value="L4">L4+</option>
+            </select>
+            <span id="scaleLabel" style="color:#64748b">100%</span>
+          </div>
+          <div class="cfg-group">
+            <button class="btn" id="cleanBtn" title="检查 Manage sessions 并清理多余会话">清会话</button>
+            <button class="btn" id="clearBtn" title="清空历史记录">清空</button>
+          </div>
+        </div>
+        <div class="subline">
+          <span id="subLeft">就绪</span>
+          <span id="subRight">--</span>
+        </div>
+        <div class="hist-box" id="histBox">
+          <div class="hist-empty">暂无抢卡记录</div>
+        </div>
+      </div>
+    </div>
+  `;
+
+  shadow.appendChild(style);
+  shadow.appendChild(wrap);
+  (document.documentElement || document.body).appendChild(host);
+
+  const $ = (id) => shadow.getElementById(id);
+  const card = $('card');
+  const dot = $('dot');
+  const statusTxt = $('statusTxt');
+  const metaPill = $('metaPill');
+  const toggleBtn = $('toggleBtn');
+  const histBtn = $('histBtn');
+  const sepZoom = $('sepZoom');
+  const zoomOutBtn = $('zoomOutBtn');
+  const zoomInBtn = $('zoomInBtn');
+  const minBtn = $('minBtn');
+  const drawer = $('drawer');
+  const targetSel = $('targetSel');
+  const minSel = $('minSel');
+  const scaleLabel = $('scaleLabel');
+  const cleanBtn = $('cleanBtn');
+  const clearBtn = $('clearBtn');
+  const subLeft = $('subLeft');
+  const subRight = $('subRight');
+  const histBox = $('histBox');
+  const grip = $('grip');
+
+  let lastState = {
+    paused: true,
+    status_kind: 'paused',
+    status_text: '已暂停',
+    target_gpu: 'G4',
+    min_tier: 'A100',
+    attempt: 0,
+    sub_left: '点击 ▶ 开始自动抢卡',
+    sub_right: '',
+    history: cachedHist,
+  };
+
+  function applyLayout() {
+    if (ui.left !== null && typeof ui.left === 'number') {
+      wrap.style.left = Math.max(4, Math.min(window.innerWidth - 120, ui.left)) + 'px';
+      wrap.style.transform = `scale(${ui.scale})`;
+      wrap.style.transformOrigin = 'top left';
+    } else {
+      wrap.style.left = '50%';
+      wrap.style.transform = `translateX(-50%) scale(${ui.scale})`;
+      wrap.style.transformOrigin = 'top center';
+    }
+    wrap.style.top = Math.max(2, Math.min(window.innerHeight - 40, ui.top || 6)) + 'px';
+    scaleLabel.textContent = Math.round(ui.scale * 100) + '%';
+
+    if (ui.minimized) {
+      card.classList.add('mini');
+      drawer.classList.remove('open');
+      histBtn.style.display = 'none';
+      sepZoom.style.display = 'none';
+      zoomOutBtn.style.display = 'none';
+      zoomInBtn.style.display = 'none';
+      metaPill.style.display = 'none';
+      minBtn.textContent = '⤢';
+      minBtn.title = '还原抢卡栏';
+    } else {
+      card.classList.remove('mini');
+      histBtn.style.display = '';
+      sepZoom.style.display = '';
+      zoomOutBtn.style.display = '';
+      zoomInBtn.style.display = '';
+      metaPill.style.display = '';
+      minBtn.textContent = '—';
+      minBtn.title = '收成迷你胶囊';
+      if (ui.expanded) {
+        drawer.classList.add('open');
+      } else {
+        drawer.classList.remove('open');
+      }
+    }
+    saveJson(STORE_UI, ui);
+  }
+
+  function renderHistory(items) {
+    const list = Array.isArray(items) ? items : [];
+    histBtn.textContent = ui.expanded ? `记录(${list.length}) ▴` : `记录(${list.length}) ▾`;
+    if (!list.length) {
+      histBox.innerHTML = '<div class="hist-empty">暂无抢卡记录</div>';
+      return;
+    }
+    const rows = list.slice(-60).reverse().map((it) => {
+      const cls =
+        it.level === 'ok' ? 'b-ok' :
+        it.level === 'warn' ? 'b-warn' :
+        it.level === 'err' ? 'b-err' :
+        it.level === 'info' ? 'b-info' : 'b-muted';
+      const esc = (s) => String(s || '').replace(/[&<>"]/g, (c) => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]));
+      const att = it.attempt ? `#${it.attempt}` : '-';
+      return `<div class="hist-row">
+        <span class="h-ts">${esc(it.ts)}</span>
+        <span class="h-att">${esc(att)}</span>
+        <span class="badge ${cls}">${esc(it.tag)}</span>
+        <span class="h-msg" title="${esc(it.msg)}">${esc(it.msg)}</span>
+      </div>`;
+    });
+    histBox.innerHTML = rows.join('');
+  }
+
+  function render(st) {
+    if (st) {
+      lastState = Object.assign({}, lastState, st);
+      if (Array.isArray(st.history)) {
+        cachedHist = st.history;
+        saveJson(STORE_HIST, cachedHist.slice(-60));
+      }
+    }
+    const kind = lastState.status_kind || (lastState.paused ? 'paused' : 'running');
+    dot.className = 'dot ' + kind;
+    statusTxt.textContent = lastState.status_text || (lastState.paused ? '已暂停' : '运行中');
+    metaPill.textContent = lastState.pill_text || lastState.target_gpu || 'G4';
+    if (lastState.paused) {
+      toggleBtn.className = 'btn btn-start';
+      toggleBtn.textContent = '▶ 开始';
+    } else {
+      toggleBtn.className = 'btn btn-pause';
+      toggleBtn.textContent = '⏸ 暂停';
+    }
+    if (lastState.target_gpu && targetSel.value !== lastState.target_gpu) {
+      targetSel.value = lastState.target_gpu;
+    }
+    if (lastState.min_tier && minSel.value !== lastState.min_tier) {
+      minSel.value = lastState.min_tier;
+    }
+    subLeft.textContent = lastState.sub_left || '';
+    subRight.textContent = lastState.sub_right || '';
+    renderHistory(lastState.history || cachedHist);
+    applyLayout();
+  }
+
+  toggleBtn.addEventListener('click', () => {
+    const nextPaused = !lastState.paused;
+    lastState.paused = nextPaused;
+    lastState.status_kind = nextPaused ? 'paused' : 'running';
+    lastState.status_text = nextPaused ? '正在暂停...' : '正在启动...';
+    render(lastState);
+    pushCmd({
+      action: nextPaused ? 'pause' : 'start',
+      target_gpu: targetSel.value,
+      min_tier: minSel.value,
+    });
+  });
+
+  histBtn.addEventListener('click', () => {
+    ui.expanded = !ui.expanded;
+    applyLayout();
+    renderHistory(lastState.history || cachedHist);
+  });
+
+  minBtn.addEventListener('click', () => {
+    ui.minimized = !ui.minimized;
+    applyLayout();
+  });
+
+  function stepScale(delta) {
+    let idx = SCALES.findIndex((s) => Math.abs(s - ui.scale) < 0.03);
+    if (idx < 0) idx = 2;
+    idx = Math.max(0, Math.min(SCALES.length - 1, idx + delta));
+    ui.scale = SCALES[idx];
+    applyLayout();
+  }
+  zoomOutBtn.addEventListener('click', () => stepScale(-1));
+  zoomInBtn.addEventListener('click', () => stepScale(1));
+
+  targetSel.addEventListener('change', () => {
+    pushCmd({ action: 'config', target_gpu: targetSel.value, min_tier: minSel.value });
+  });
+  minSel.addEventListener('change', () => {
+    pushCmd({ action: 'config', target_gpu: targetSel.value, min_tier: minSel.value });
+  });
+  cleanBtn.addEventListener('click', () => {
+    pushCmd({ action: 'clean_sessions' });
+  });
+  clearBtn.addEventListener('click', () => {
+    cachedHist = [];
+    saveJson(STORE_HIST, []);
+    lastState.history = [];
+    renderHistory([]);
+    pushCmd({ action: 'clear_history' });
+  });
+
+  // Drag handle to move HUD anywhere; double-click resets to top-center red-box slot
+  let drag = null;
+  grip.addEventListener('mousedown', (e) => {
+    const r = wrap.getBoundingClientRect();
+    drag = { dx: e.clientX - r.left, dy: e.clientY - r.top };
+    e.preventDefault();
+  });
+  window.addEventListener('mousemove', (e) => {
+    if (!drag) return;
+    ui.left = Math.round(e.clientX - drag.dx);
+    ui.top = Math.round(e.clientY - drag.dy);
+    applyLayout();
+  });
+  window.addEventListener('mouseup', () => { drag = null; });
+  grip.addEventListener('dblclick', () => {
+    ui.left = null;
+    ui.top = 6;
+    ui.scale = 1.0;
+    applyLayout();
+  });
+
+  window.__TOC_HUD_RENDER__ = render;
+  window.__TOC_HUD_CONSUME__ = () => {
+    const q = window.__TOC_HUD_CMD_QUEUE__ || [];
+    window.__TOC_HUD_CMD_QUEUE__ = [];
+    return q;
+  };
+  window.__TOC_HUD_GET_CACHED_HIST__ = () => cachedHist;
+
+  render(lastState);
+  return true;
+}
+"""
+
 
 def _ts() -> str:
     return datetime.now().strftime("%H:%M:%S")
@@ -394,6 +926,9 @@ class ColabBrowserController:
         max_attempts: int = 0,
         run_handoff: bool = False,
         bring_to_front: bool = False,
+        enable_hud: bool = True,
+        start_paused: bool = False,
+        stay_alive: bool = True,
     ):
         self.page = page
         self.target_url = target_url
@@ -407,8 +942,161 @@ class ColabBrowserController:
         self.max_attempts = max_attempts
         self.run_handoff = run_handoff
         self.bring_to_front = bring_to_front
+        self.enable_hud = enable_hud
+        self.paused = start_paused
+        self.stay_alive = stay_alive
+
+        self.attempt: int = 0
+        self.history: list[dict[str, Any]] = []
+        self._hud_seeded: bool = False
 
         self.page.on("dialog", self._on_native_dialog)
+
+    def ensure_hud(self) -> None:
+        """Inject or restore the floating in-page Colab grabber HUD."""
+        if not self.enable_hud:
+            return
+        try:
+            self.page.evaluate(HUD_INJECT_JS)
+            if not self._hud_seeded:
+                cached = self.page.evaluate(
+                    "() => window.__TOC_HUD_GET_CACHED_HIST__ ? window.__TOC_HUD_GET_CACHED_HIST__() : []"
+                )
+                if isinstance(cached, list) and cached and not self.history:
+                    self.history = list(cached)[-60:]
+                self._hud_seeded = True
+        except Exception:
+            pass
+
+    def record_event(
+        self,
+        tag: str,
+        msg: str,
+        *,
+        level: str = "info",
+        attempt: int | None = None,
+    ) -> None:
+        """Append a structured history item and refresh the in-page HUD."""
+        entry = {
+            "ts": _ts(),
+            "attempt": self.attempt if attempt is None else attempt,
+            "tag": tag,
+            "msg": msg[:180],
+            "level": level,
+        }
+        self.history.append(entry)
+        if len(self.history) > 80:
+            self.history = self.history[-80:]
+        self.sync_hud()
+
+    def sync_hud(
+        self,
+        *,
+        status_kind: str | None = None,
+        status_text: str | None = None,
+        sub_left: str | None = None,
+        sub_right: str | None = None,
+        pill_text: str | None = None,
+    ) -> None:
+        """Push current controller state & history into the floating browser HUD."""
+        if not self.enable_hud:
+            return
+        self.ensure_hud()
+        payload: dict[str, Any] = {
+            "paused": self.paused,
+            "target_gpu": self.target_gpu,
+            "min_tier": self.min_tier,
+            "attempt": self.attempt,
+            "history": self.history[-60:],
+        }
+        if status_kind is not None:
+            payload["status_kind"] = status_kind
+        if status_text is not None:
+            payload["status_text"] = status_text
+        if sub_left is not None:
+            payload["sub_left"] = sub_left
+        if sub_right is not None:
+            payload["sub_right"] = sub_right
+        if pill_text is not None:
+            payload["pill_text"] = pill_text
+        try:
+            self.page.evaluate(
+                "(st) => { if (window.__TOC_HUD_RENDER__) window.__TOC_HUD_RENDER__(st); }",
+                payload,
+            )
+        except Exception:
+            pass
+
+    def poll_hud_commands(self) -> list[str]:
+        """Consume user clicks from the floating browser HUD; return list of actions."""
+        if not self.enable_hud:
+            return []
+        self.ensure_hud()
+        try:
+            cmds = self.page.evaluate(
+                "() => window.__TOC_HUD_CONSUME__ ? window.__TOC_HUD_CONSUME__() : []"
+            )
+        except Exception:
+            return []
+        actions: list[str] = []
+        for c in cmds or []:
+            act = str(c.get("action") or "")
+            actions.append(act)
+            if c.get("target_gpu"):
+                self.target_gpu = str(c["target_gpu"]).upper()
+            if c.get("min_tier"):
+                self.min_tier = str(c["min_tier"]).upper()
+            if act == "pause":
+                if not self.paused:
+                    self.paused = True
+                    log("[hud] User clicked Pause.")
+                    self.record_event("手动暂停", "已在界面暂停自动抢卡", level="muted")
+                self.sync_hud(
+                    status_kind="paused",
+                    status_text="已暂停",
+                    pill_text=self.target_gpu,
+                    sub_left="已暂停 · 点击 ▶ 开始继续抢卡",
+                )
+            elif act == "start":
+                was_paused = self.paused
+                self.paused = False
+                if was_paused:
+                    log(
+                        f"[hud] User clicked Start (target={self.target_gpu}, min={self.min_tier})."
+                    )
+                    self.record_event(
+                        "开始抢卡",
+                        f"目标 {self.target_gpu} / 最低 {self.min_tier}+",
+                        level="info",
+                    )
+                self.sync_hud(
+                    status_kind="running",
+                    status_text="准备抢卡...",
+                    pill_text=self.target_gpu,
+                )
+            elif act == "config":
+                log(f"[hud] Updated config: target={self.target_gpu}, min_tier={self.min_tier}")
+                self.record_event(
+                    "改配置",
+                    f"目标={self.target_gpu}, 最低={self.min_tier}+",
+                    level="muted",
+                )
+            elif act == "clear_history":
+                self.history = []
+                log("[hud] User cleared HUD history.")
+            elif act == "clean_sessions":
+                log("[hud] User triggered Manage sessions cleanup.")
+                st = self.read_connection_state()
+                keep = st["connected"] and is_gpu_acceptable(
+                    st["gpu"], min_tier=self.min_tier, accept_gpus=self.accept_gpus
+                )
+                res = self.inspect_and_clean_sessions(keep_current=keep)
+                self.record_event(
+                    "清会话",
+                    f"已清理 {res['terminated']} 个，剩余 {len(res['sessions'])} 个",
+                    level="info",
+                )
+        return actions
 
     def _on_native_dialog(self, dialog: Any) -> None:
         try:
@@ -532,6 +1220,7 @@ class ColabBrowserController:
                         }
                     }
                     for (const el of root.querySelectorAll('*')) {
+                        if (el.id === 'toc-grabber-hud-host') continue;
                         if (el.shadowRoot) {
                             const hit = walkDlgs(el.shadowRoot, depth + 1);
                             if (hit) return hit;
@@ -554,6 +1243,12 @@ class ColabBrowserController:
             "[CAPTCHA] Automation PAUSED (never clicks/bypasses CAPTCHA). "
             "Please open the Colab Chrome window and solve it manually..."
         )
+        self.record_event("人机验证", reason, level="err")
+        self.sync_hud(
+            status_kind="alert",
+            status_text="需人机验证",
+            sub_left="请手动完成人机验证，完成后自动恢复",
+        )
         notify_user(
             "Colab CAPTCHA Required",
             "Human verification detected in Colab. Please solve it in the Colab Chrome window.",
@@ -564,9 +1259,11 @@ class ColabBrowserController:
             except Exception:
                 pass
         while True:
-            time.sleep(2.0)
+            self.poll_hud_commands()
+            time.sleep(1.5)
             if not self.detect_captcha():
                 log("[CAPTCHA] Challenge cleared by user; resuming automation.")
+                self.record_event("验证通过", "人机验证已解除", level="ok")
                 time.sleep(1.0)
                 return True
 
@@ -618,6 +1315,7 @@ class ColabBrowserController:
                         });
                     }
                     for (const el of root.querySelectorAll('*')) {
+                        if (el.id === 'toc-grabber-hud-host') continue;
                         if (el.shadowRoot) walk(el.shadowRoot, depth + 1);
                     }
                 }
@@ -674,17 +1372,25 @@ class ColabBrowserController:
             "[REVIEW-NEEDED] Automation PAUSED so you can inspect/handle it in the "
             "Colab Chrome window; will resume automatically once the dialog closes."
         )
+        self.record_event("异常审理", snippet, level="err")
+        self.sync_hud(
+            status_kind="alert",
+            status_text="需人工审理",
+            sub_left=f"未识别弹窗: {snippet[:60]}",
+        )
         notify_user(
             "Colab Exception — Manual Review Needed",
             snippet[:140],
         )
         while True:
-            time.sleep(2.0)
+            self.poll_hud_commands()
+            time.sleep(1.5)
             still_open = any(
                 d["txt"][:120] == txt[:120] for d in self.read_open_dialogs()
             )
             if not still_open:
                 log("[REVIEW-NEEDED] Dialog closed by user; resuming automation.")
+                self.record_event("审理完成", "异常弹窗已关闭", level="info")
                 time.sleep(1.0)
                 return
 
@@ -1138,27 +1844,91 @@ class ColabBrowserController:
         else:
             log("[handoff-warn] Could not find colab-run-button; run the cell manually in Chrome.")
 
+    def _wait_while_paused(self) -> None:
+        """Idle quietly while paused, refreshing live server telemetry in the HUD."""
+        while self.paused:
+            self.poll_hud_commands()
+            if not self.paused:
+                return
+            st = self.read_connection_state()
+            if st["connected"] and is_gpu_acceptable(
+                st["gpu"], min_tier=self.min_tier, accept_gpus=self.accept_gpus
+            ):
+                self.sync_hud(
+                    status_kind="connected",
+                    status_text=f"已连上 {st['gpu']}",
+                    pill_text=st["gpu"] or self.target_gpu,
+                    sub_left=f"当前运行: {st['runtime_label'] or st['gpu']}",
+                    sub_right="已停止抢卡",
+                )
+            elif st["connected"]:
+                self.sync_hud(
+                    status_kind="paused",
+                    status_text=f"已暂停 ({st['gpu']})",
+                    pill_text=self.target_gpu,
+                    sub_left=f"当前: {st['runtime_label'] or st['gpu']} · 点击 ▶ 开始切换 {self.target_gpu}",
+                    sub_right="暂停中",
+                )
+            elif st["connecting"]:
+                self.sync_hud(
+                    status_kind="paused",
+                    status_text="已暂停 (连接中)",
+                    pill_text=self.target_gpu,
+                    sub_left=f"页面仍在连接: {st['status_hint'] or st['btn_text']}",
+                    sub_right="未接管",
+                )
+            else:
+                self.sync_hud(
+                    status_kind="paused",
+                    status_text="已暂停",
+                    pill_text=self.target_gpu,
+                    sub_left=f"未连接 · 点击 ▶ 开始抢 {self.target_gpu} ({self.min_tier}+)",
+                    sub_right=st["btn_text"] or "空闲",
+                )
+            time.sleep(0.8)
+
     def acquire_gpu(self) -> dict[str, Any]:
-        """Main state machine loop until an acceptable GPU is connected."""
+        """Main state machine loop with live in-page HUD Start/Pause & history."""
         acct = self.wait_for_signed_in_colab(timeout_s=600.0)
         log(f"[init] Verified Colab account: {acct.replace(chr(10), ' ')}")
         log(
             f"[init] Target GPU={self.target_gpu}, min_tier={self.min_tier}, "
-            f"stuck_timeout={self.stuck_timeout_sec}s, no_gpu_wait={self.no_gpu_wait_sec}s"
+            f"stuck_timeout={self.stuck_timeout_sec}s, no_gpu_wait={self.no_gpu_wait_sec}s, "
+            f"hud={self.enable_hud}, start_paused={self.paused}, stay_alive={self.stay_alive}"
         )
+        self.ensure_hud()
+        if self.paused:
+            self.record_event("已挂载", f"抢卡栏已就绪（当前暂停 · 目标 {self.target_gpu}）", level="muted", attempt=0)
+        else:
+            self.record_event("已启动", f"自动抢卡启动（目标 {self.target_gpu} / 最低 {self.min_tier}+）", level="info", attempt=0)
 
-        attempt = 0
         sessions_just_cleaned = False
         while True:
-            attempt += 1
-            if self.max_attempts > 0 and attempt > self.max_attempts:
+            self.poll_hud_commands()
+            if self.paused:
+                self._wait_while_paused()
+                sessions_just_cleaned = False
+                continue
+
+            self.attempt += 1
+            if self.max_attempts > 0 and self.attempt > self.max_attempts:
                 raise RuntimeError(
                     f"Reached max attempts ({self.max_attempts}) without acquiring GPU >= {self.min_tier}."
                 )
-            log(f"================ Attempt #{attempt} ================")
+            log(f"================ Attempt #{self.attempt} ================")
+            self.sync_hud(
+                status_kind="running",
+                status_text=f"抢卡中 #{self.attempt}",
+                pill_text=self.target_gpu,
+                sub_left=f"第 #{self.attempt} 轮检查页面状态...",
+                sub_right=f"最低 {self.min_tier}+",
+            )
 
             dlg_event = self.handle_blocking_dialogs()
+            if self.paused:
+                continue
             if dlg_event == "no_gpu":
+                self.record_event("无卡弹窗", f"检测到无 GPU 弹窗，冷却 {int(self.no_gpu_wait_sec)}s", level="err")
                 self._wait_no_gpu_cooldown("GPU unavailable dialog at cycle start")
                 sessions_just_cleaned = False
                 continue
@@ -1174,22 +1944,46 @@ class ColabBrowserController:
                 st["gpu"], min_tier=self.min_tier, accept_gpus=self.accept_gpus
             ):
                 log(f"[SUCCESS] Connected to acceptable GPU: {st['gpu']} ({st['runtime_label']})!")
-                self.inspect_and_clean_sessions(keep_current=True)
+                clean_res = self.inspect_and_clean_sessions(keep_current=True)
+                if clean_res["terminated"] > 0:
+                    self.record_event(
+                        "清多余会话",
+                        f"已关闭 {clean_res['terminated']} 个多余会话",
+                        level="info",
+                    )
+                self.record_event(
+                    f"{st['gpu']} 成功",
+                    f"已连上 {st['runtime_label'] or st['gpu']}（剩余会话 {len(clean_res['sessions'])}）",
+                    level="ok",
+                )
                 if self.run_handoff:
                     self.run_first_code_cell()
                 notify_user(
                     f"Colab GPU Ready: {st['gpu']}",
                     f"Connected to {st['gpu']} ({st['runtime_label']}) with clean sessions.",
                 )
-                return {
+                result = {
                     "gpu": st["gpu"],
                     "runtime_label": st["runtime_label"],
-                    "attempts": attempt,
+                    "attempts": self.attempt,
                 }
+                if self.enable_hud and self.stay_alive:
+                    self.paused = True
+                    self.sync_hud(
+                        status_kind="connected",
+                        status_text=f"已连上 {st['gpu']}",
+                        pill_text=st["gpu"] or self.target_gpu,
+                        sub_left=f"成功: {st['runtime_label'] or st['gpu']} · 随时可再点 ▶ 开始",
+                        sub_right=f"共 {self.attempt} 轮",
+                    )
+                    log("[hud] Staying alive in paused state so in-page HUD remains interactive.")
+                    continue
+                return result
 
             # 2. Connected to CPU / no accelerator -> 5m cooldown
             if st["connected"] and st["gpu"] == "CPU":
                 log("[fallback] Connected to CPU / no accelerator! Disconnecting and waiting cooldown...")
+                self.record_event("跳无加速卡", f"分配到 CPU，断开后冷却 {int(self.no_gpu_wait_sec // 60)}m", level="err")
                 self.disconnect_runtime()
                 self.inspect_and_clean_sessions(keep_current=False)
                 self._wait_no_gpu_cooldown("Fallback to CPU / no accelerator")
@@ -1202,6 +1996,16 @@ class ColabBrowserController:
                     f"[downgrade] Connected to {st['gpu']} (< {self.min_tier}); "
                     f"disconnecting and re-selecting {self.target_gpu}..."
                 )
+                self.record_event(
+                    f"{st['gpu']} 降级",
+                    f"低于 {self.min_tier}，已断开重选 {self.target_gpu}",
+                    level="warn",
+                )
+                self.sync_hud(
+                    status_kind="running",
+                    status_text=f"断开 {st['gpu']}...",
+                    sub_left=f"{st['gpu']} < {self.min_tier}，正在断开并重选 {self.target_gpu}",
+                )
                 self.disconnect_runtime()
                 self.inspect_and_clean_sessions(keep_current=False)
                 sessions_just_cleaned = True
@@ -1209,7 +2013,10 @@ class ColabBrowserController:
             # 4. Already connecting -> monitor / refresh if stuck
             elif st["connecting"]:
                 outcome = self._wait_for_connection_result()
+                if outcome == "paused":
+                    continue
                 if outcome == "reloaded":
+                    self.record_event("超时刷新", "连接卡住已刷新网页并检查会话", level="warn")
                     st_after = self.read_connection_state()
                     keep = st_after["connected"] and is_gpu_acceptable(
                         st_after["gpu"], min_tier=self.min_tier, accept_gpus=self.accept_gpus
@@ -1217,6 +2024,7 @@ class ColabBrowserController:
                     self.inspect_and_clean_sessions(keep_current=keep)
                     sessions_just_cleaned = True
                 elif outcome == "no_gpu":
+                    self.record_event("暂时无卡", f"无法连接 GPU，等待 {int(self.no_gpu_wait_sec // 60)}m 后重试", level="err")
                     self.disconnect_runtime()
                     self.inspect_and_clean_sessions(keep_current=False)
                     self._wait_no_gpu_cooldown("GPU unavailable while connecting")
@@ -1226,8 +2034,18 @@ class ColabBrowserController:
             # 5. Disconnected -> clean stray sessions once if not just cleaned
             else:
                 if not sessions_just_cleaned:
-                    self.inspect_and_clean_sessions(keep_current=False)
+                    clean_res = self.inspect_and_clean_sessions(keep_current=False)
+                    if clean_res["terminated"] > 0:
+                        self.record_event(
+                            "清多余会话",
+                            f"清理了 {clean_res['terminated']} 个残留会话",
+                            level="info",
+                        )
                     sessions_just_cleaned = True
+
+            self.poll_hud_commands()
+            if self.paused:
+                continue
 
             # Select target GPU unless Connect button already displays target_gpu
             st_now = self.read_connection_state()
@@ -1236,7 +2054,13 @@ class ColabBrowserController:
                 and parse_gpu_tier(st_now["btn_text"]) == self.target_gpu
             )
             if not already_target:
+                self.sync_hud(
+                    status_kind="running",
+                    status_text=f"选择 {self.target_gpu}...",
+                    sub_left=f"正在更改运行时类型为 {self.target_gpu}",
+                )
                 if not self.select_gpu_in_runtime_dialog(self.target_gpu):
+                    self.record_event("选卡失败", f"未能选中 {self.target_gpu}，稍后重试", level="err")
                     self._wait_no_gpu_cooldown(f"Could not select {self.target_gpu}")
                     sessions_just_cleaned = False
                     continue
@@ -1244,15 +2068,24 @@ class ColabBrowserController:
             time.sleep(0.8)
             dlg_event = self.handle_blocking_dialogs()
             if dlg_event == "no_gpu":
+                self.record_event("暂时无卡", "保存运行时后提示无可用 GPU", level="err")
                 self.inspect_and_clean_sessions(keep_current=False)
                 self._wait_no_gpu_cooldown("GPU unavailable right after Save")
                 sessions_just_cleaned = True
                 continue
 
+            self.poll_hud_commands()
+            if self.paused:
+                continue
+
             self.click_connect()
+            self.record_event("点击连接", f"发起第 #{self.attempt} 轮 {self.target_gpu} 连接", level="info")
             sessions_just_cleaned = False
             outcome = self._wait_for_connection_result()
+            if outcome == "paused":
+                continue
             if outcome == "reloaded":
+                self.record_event("超时刷新", "连接卡住已刷新网页并查会话", level="warn")
                 st_after = self.read_connection_state()
                 keep = st_after["connected"] and is_gpu_acceptable(
                     st_after["gpu"], min_tier=self.min_tier, accept_gpus=self.accept_gpus
@@ -1260,33 +2093,37 @@ class ColabBrowserController:
                 self.inspect_and_clean_sessions(keep_current=keep)
                 sessions_just_cleaned = True
             elif outcome == "no_gpu":
+                self.record_event("暂时无卡", f"无可用 GPU，冷却 {int(self.no_gpu_wait_sec // 60)}m", level="err")
                 self.disconnect_runtime()
                 self.inspect_and_clean_sessions(keep_current=False)
                 self._wait_no_gpu_cooldown("Cannot connect to GPU backend")
                 sessions_just_cleaned = True
             elif outcome == "too_many_sessions":
-                self.inspect_and_clean_sessions(keep_current=False)
+                clean_res = self.inspect_and_clean_sessions(keep_current=False)
+                self.record_event("会话过多", f"自动清理 {clean_res['terminated']} 个会话", level="warn")
                 sessions_just_cleaned = True
 
     def _wait_for_connection_result(self) -> str:
-        """Wait passively during Connecting / Allocating runtime until result or toast appears.
-
-        Does NOT prematurely refresh while Colab is legitimately allocating a runtime.
-        Only reloads if stuck_timeout_sec > 0 AND the state makes zero progress for
-        that full safety ceiling (default: 180s).
-        """
+        """Wait passively during Connecting / Allocating runtime until result, toast, or user Pause."""
         last_sig: str | None = None
-        sig_since = time.monotonic()
+        started_wait = time.monotonic()
+        sig_since = started_wait
         seen_toasts: set[str] = set()
         saw_no_gpu_toast = False
         saw_connecting = False
 
         while True:
+            self.poll_hud_commands()
+            if self.paused:
+                return "paused"
+
             if self.pause_if_captcha():
                 sig_since = time.monotonic()
                 continue
 
             dlg_event = self.handle_blocking_dialogs()
+            if self.paused:
+                return "paused"
             if dlg_event == "no_gpu":
                 return "no_gpu"
             if dlg_event == "too_many_sessions":
@@ -1294,19 +2131,19 @@ class ColabBrowserController:
             if dlg_event == "confirmed":
                 sig_since = time.monotonic()
 
-            # Watch bottom-left toasts/banners for downgrade or GPU-unavailable messages
             for toast in self.read_toasts():
                 if toast not in seen_toasts:
                     seen_toasts.add(toast)
                     log(f"[toast] {toast}")
                     if NO_GPU_DIALOG_RE.search(toast):
                         saw_no_gpu_toast = True
+                        self.record_event("无卡提示", toast, level="err")
                     elif DOWNGRADE_TOAST_RE.search(toast):
                         log(f"[toast:downgrade] Detected non-{self.target_gpu} notice; awaiting server label...")
+                        self.record_event("降级提示", toast, level="warn")
 
             st = self.read_connection_state()
             if st["connected"]:
-                # Wait briefly if bottom-right #runtime-options hasn't rendered the GPU label yet
                 if not st["runtime_label"]:
                     for _ in range(10):
                         time.sleep(0.5)
@@ -1322,13 +2159,20 @@ class ColabBrowserController:
             if st["connecting"]:
                 saw_connecting = True
 
-            # If Colab exited Connecting back to Disconnected cleanly (e.g. assign failed/aborted)
             if saw_connecting and st["disconnected"]:
                 log(f"[connect] Returned to disconnected state ({st['btn_text']!r}).")
                 return "no_gpu" if saw_no_gpu_toast else "disconnected"
 
             sig = f"{st['phase']}|{st['btn_text']}|{st['status_hint']}"
             now = time.monotonic()
+            wait_s = int(now - started_wait)
+            self.sync_hud(
+                status_kind="running",
+                status_text=f"连接中 #{self.attempt}",
+                pill_text=f"{wait_s // 60:02d}:{wait_s % 60:02d}",
+                sub_left=f"状态: {st['status_hint'] or st['btn_text'] or 'Connecting'}",
+                sub_right=f"目标 {self.target_gpu}",
+            )
             if sig != last_sig:
                 log(f"[connect] Waiting: {sig}")
                 last_sig = sig
@@ -1353,13 +2197,26 @@ class ColabBrowserController:
             f"{reason}. Waiting {wait_s // 60} min before retrying {self.target_gpu}.",
         )
         end = time.monotonic() + wait_s
+        last_min_log = -1
         while time.monotonic() < end:
+            self.poll_hud_commands()
+            if self.paused:
+                log("[cooldown] Paused by user during no-GPU cooldown.")
+                return
             if self.pause_if_captcha():
                 pass
-            rem = int(end - time.monotonic())
-            if rem > 0 and rem % 60 == 0:
+            rem = max(0, int(end - time.monotonic()))
+            self.sync_hud(
+                status_kind="cooldown",
+                status_text=f"无卡冷却 {rem // 60:02d}:{rem % 60:02d}",
+                pill_text=self.target_gpu,
+                sub_left=f"等待重试 ({reason[:45]})",
+                sub_right=f"剩余 {rem}s",
+            )
+            if rem > 0 and rem % 60 == 0 and rem != last_min_log:
+                last_min_log = rem
                 log(f"[cooldown] {rem}s remaining before retrying {self.target_gpu}...")
-            time.sleep(min(5.0, max(0.5, end - time.monotonic())))
+            time.sleep(min(1.0, max(0.2, end - time.monotonic())))
 
 
 def open_or_find_colab_page(
@@ -1620,6 +2477,21 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         help="Allow bringing the Chrome tab to foreground on CAPTCHA (disabled by default to never steal focus).",
     )
     p.add_argument(
+        "--no-hud",
+        action="store_true",
+        help="Disable the floating in-page Start/Pause & History toolbar overlay.",
+    )
+    p.add_argument(
+        "--start-paused",
+        action="store_true",
+        help="Attach and render the floating HUD in Paused state (wait for user to click Start in Chrome).",
+    )
+    p.add_argument(
+        "--exit-on-success",
+        action="store_true",
+        help="Exit the Python process immediately once an acceptable GPU connects (default with HUD: pause & stay interactive).",
+    )
+    p.add_argument(
         "--list-profiles",
         action="store_true",
         help="List discovered Chrome profiles in main Chrome Local State and exit.",
@@ -1724,6 +2596,9 @@ def main(argv: list[str] | None = None) -> int:
                 max_attempts=args.max_attempts,
                 run_handoff=args.run_handoff,
                 bring_to_front=args.bring_to_front,
+                enable_hud=not args.no_hud,
+                start_paused=args.start_paused,
+                stay_alive=(not args.no_hud) and (not args.exit_on_success),
             )
             if args.login_only:
                 acct = ctl.wait_for_signed_in_colab(timeout_s=600.0)
