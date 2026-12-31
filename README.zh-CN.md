@@ -8,6 +8,12 @@
 
 类别采用 `<category>/<skill>/SKILL.md` 结构，安装器自动发现。
 
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="assets/skills-tree-dark.svg">
+  <source media="(prefers-color-scheme: light)" srcset="assets/skills-tree-light.svg">
+  <img alt="Skills 分类树状图" src="assets/skills-tree-light.svg">
+</picture>
+
 ### Coding
 
 - [code-simplifier](Coding/code-simplifier/)：保持行为不变，简化代码。

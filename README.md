@@ -8,6 +8,12 @@ English | [简体中文](README.zh-CN.md)
 
 Categories follow `<category>/<skill>/SKILL.md`; the installers discover them automatically.
 
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="assets/skills-tree-dark.svg">
+  <source media="(prefers-color-scheme: light)" srcset="assets/skills-tree-light.svg">
+  <img alt="Skills directory tree" src="assets/skills-tree-light.svg">
+</picture>
+
 ### Coding
 
 - [code-simplifier](Coding/code-simplifier/): simplify code without changing behavior.

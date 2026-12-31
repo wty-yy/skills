@@ -1,0 +1,199 @@
+<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" width="941" height="487" viewBox="0 0 941 487" role="img" aria-label="Skills directory tree (29 skills)">
+<style>
+  .root-title { font: 700 13.5px 'Segoe UI', -apple-system, BlinkMacSystemFont, 'Noto Sans', Helvetica, Arial, sans-serif; fill: #f0f6fc; }
+  .root-badge { font: 600 10.5px 'Segoe UI', -apple-system, BlinkMacSystemFont, 'Noto Sans', Helvetica, Arial, sans-serif; fill: #c9d1d9; }
+  .cat-label { font: 600 12.5px 'Segoe UI', -apple-system, BlinkMacSystemFont, 'Noto Sans', Helvetica, Arial, sans-serif; }
+  .cat-count { font: 600 10.5px 'Segoe UI', -apple-system, BlinkMacSystemFont, 'Noto Sans', Helvetica, Arial, sans-serif; opacity: 0.8; }
+  .sub-label { font: 600 11.5px 'Segoe UI', -apple-system, BlinkMacSystemFont, 'Noto Sans', Helvetica, Arial, sans-serif; }
+  .sub-direct { font: 500 11.5px 'Segoe UI', -apple-system, BlinkMacSystemFont, 'Noto Sans', Helvetica, Arial, sans-serif; fill: #8b949e; font-style: italic; }
+  .chip-text { font: 450 11.3px ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, 'Noto Mono', 'DejaVu Sans Mono', monospace; fill: #e6edf3; }
+  a { text-decoration: none; cursor: pointer; }
+  .node-link:hover rect { opacity: 0.88; }
+  .chip-link:hover rect { stroke: #58a6ff; fill: #1c2d42; }
+  .chip-link:hover .chip-text { fill: #79c0ff; }
+</style>
+<rect x="0.5" y="0.5" width="940" height="486" rx="12" fill="#0d1117" stroke="#30363d" stroke-width="1"/>
+<a href="https://github.com/wty-yy/skills" xlink:href="https://github.com/wty-yy/skills" target="_top" class="node-link">
+  <rect x="28" y="26" width="90" height="34" rx="8" fill="#21262d" stroke="#3d444d" stroke-width="1"/>
+  <text x="43" y="47.5" class="root-title">skills</text>
+  <rect x="89" y="34" width="22" height="18" rx="9" fill="#30363d"/>
+  <text x="100" y="46.5" text-anchor="middle" class="root-badge">29</text>
+</a>
+<path d="M 50,60 L 50,275.5" fill="none" stroke="#3d444d" stroke-width="1.8" stroke-linecap="round"/>
+<path d="M 50,100.5 Q 50,110.5 60,110.5 L 84,110.5" fill="none" stroke="#3d444d" stroke-width="1.8" stroke-linecap="round"/>
+<a href="https://github.com/wty-yy/skills/tree/master/Coding" xlink:href="https://github.com/wty-yy/skills/tree/master/Coding" target="_top" class="node-link">
+  <rect x="84" y="96.5" width="104" height="28" rx="7" fill="#12233b" stroke="#1f6feb" stroke-width="1.2"/>
+  <text x="96" y="114.8" class="cat-label" fill="#58a6ff">Coding</text>
+  <text x="177" y="114.3" text-anchor="end" class="cat-count" fill="#58a6ff">5</text>
+</a>
+<line x1="188" y1="110.5" x2="210" y2="110.5" stroke="#388bfd" stroke-width="1.5" stroke-dasharray="3,2.5"/>
+<path d="M 215.0,88.0 Q 210.0,88.0 210.0,94.0 L 210.0,127.0 Q 210.0,133.0 215.0,133.0" fill="none" stroke="#388bfd" stroke-width="1.35" opacity="0.75"/>
+<a href="https://github.com/wty-yy/skills/tree/master/Coding/code-simplifier" xlink:href="https://github.com/wty-yy/skills/tree/master/Coding/code-simplifier" target="_top" class="chip-link">
+  <rect x="218" y="82.0" width="124" height="25" rx="6" fill="#161b22" stroke="#30363d" stroke-width="1"/>
+  <text x="280.0" y="98.3" text-anchor="middle" class="chip-text">code-simplifier</text>
+</a>
+<a href="https://github.com/wty-yy/skills/tree/master/Coding/coding-project-standards" xlink:href="https://github.com/wty-yy/skills/tree/master/Coding/coding-project-standards" target="_top" class="chip-link">
+  <rect x="350" y="82.0" width="186" height="25" rx="6" fill="#161b22" stroke="#30363d" stroke-width="1"/>
+  <text x="443.0" y="98.3" text-anchor="middle" class="chip-text">coding-project-standards</text>
+</a>
+<a href="https://github.com/wty-yy/skills/tree/master/Coding/git-version-workflow" xlink:href="https://github.com/wty-yy/skills/tree/master/Coding/git-version-workflow" target="_top" class="chip-link">
+  <rect x="544" y="82.0" width="159" height="25" rx="6" fill="#161b22" stroke="#30363d" stroke-width="1"/>
+  <text x="623.5" y="98.3" text-anchor="middle" class="chip-text">git-version-workflow</text>
+</a>
+<a href="https://github.com/wty-yy/skills/tree/master/Coding/polish-ui" xlink:href="https://github.com/wty-yy/skills/tree/master/Coding/polish-ui" target="_top" class="chip-link">
+  <rect x="711" y="82.0" width="82" height="25" rx="6" fill="#161b22" stroke="#30363d" stroke-width="1"/>
+  <text x="752.0" y="98.3" text-anchor="middle" class="chip-text">polish-ui</text>
+</a>
+<a href="https://github.com/wty-yy/skills/tree/master/Coding/python-docstring-standard" xlink:href="https://github.com/wty-yy/skills/tree/master/Coding/python-docstring-standard" target="_top" class="chip-link">
+  <rect x="218" y="114.0" width="193" height="25" rx="6" fill="#161b22" stroke="#30363d" stroke-width="1"/>
+  <text x="314.5" y="130.3" text-anchor="middle" class="chip-text">python-docstring-standard</text>
+</a>
+<path d="M 50,163.0 Q 50,173.0 60,173.0 L 84,173.0" fill="none" stroke="#3d444d" stroke-width="1.8" stroke-linecap="round"/>
+<a href="https://github.com/wty-yy/skills/tree/master/Daily" xlink:href="https://github.com/wty-yy/skills/tree/master/Daily" target="_top" class="node-link">
+  <rect x="84" y="159.0" width="104" height="28" rx="7" fill="#2b2111" stroke="#9e6a03" stroke-width="1.2"/>
+  <text x="96" y="177.3" class="cat-label" fill="#e3b341">Daily</text>
+  <text x="177" y="176.8" text-anchor="end" class="cat-count" fill="#e3b341">1</text>
+</a>
+<line x1="188" y1="173.0" x2="218" y2="173.0" stroke="#bb8009" stroke-width="1.5" stroke-dasharray="3,2.5"/>
+<a href="https://github.com/wty-yy/skills/tree/master/Daily/invoice-manager" xlink:href="https://github.com/wty-yy/skills/tree/master/Daily/invoice-manager" target="_top" class="chip-link">
+  <rect x="218" y="160.5" width="124" height="25" rx="6" fill="#161b22" stroke="#30363d" stroke-width="1"/>
+  <text x="280.0" y="176.8" text-anchor="middle" class="chip-text">invoice-manager</text>
+</a>
+<path d="M 50,211.0 Q 50,221.0 60,221.0 L 84,221.0" fill="none" stroke="#3d444d" stroke-width="1.8" stroke-linecap="round"/>
+<a href="https://github.com/wty-yy/skills/tree/master/Writing" xlink:href="https://github.com/wty-yy/skills/tree/master/Writing" target="_top" class="node-link">
+  <rect x="84" y="207.0" width="104" height="28" rx="7" fill="#241838" stroke="#8957e5" stroke-width="1.2"/>
+  <text x="96" y="225.3" class="cat-label" fill="#bc8cff">Writing</text>
+  <text x="177" y="224.8" text-anchor="end" class="cat-count" fill="#bc8cff">5</text>
+</a>
+<line x1="188" y1="221.0" x2="218" y2="221.0" stroke="#a371f7" stroke-width="1.5" stroke-dasharray="3,2.5"/>
+<a href="https://github.com/wty-yy/skills/tree/master/Writing/no-ai-slop" xlink:href="https://github.com/wty-yy/skills/tree/master/Writing/no-ai-slop" target="_top" class="chip-link">
+  <rect x="218" y="208.5" width="89" height="25" rx="6" fill="#161b22" stroke="#30363d" stroke-width="1"/>
+  <text x="262.5" y="224.8" text-anchor="middle" class="chip-text">no-ai-slop</text>
+</a>
+<a href="https://github.com/wty-yy/skills/tree/master/Writing/ppt-design" xlink:href="https://github.com/wty-yy/skills/tree/master/Writing/ppt-design" target="_top" class="chip-link">
+  <rect x="315" y="208.5" width="89" height="25" rx="6" fill="#161b22" stroke="#30363d" stroke-width="1"/>
+  <text x="359.5" y="224.8" text-anchor="middle" class="chip-text">ppt-design</text>
+</a>
+<a href="https://github.com/wty-yy/skills/tree/master/Writing/write-paper" xlink:href="https://github.com/wty-yy/skills/tree/master/Writing/write-paper" target="_top" class="chip-link">
+  <rect x="412" y="208.5" width="96" height="25" rx="6" fill="#161b22" stroke="#30363d" stroke-width="1"/>
+  <text x="460.0" y="224.8" text-anchor="middle" class="chip-text">write-paper</text>
+</a>
+<a href="https://github.com/wty-yy/skills/tree/master/Writing/writing-a-project-proposal" xlink:href="https://github.com/wty-yy/skills/tree/master/Writing/writing-a-project-proposal" target="_top" class="chip-link">
+  <rect x="516" y="208.5" width="200" height="25" rx="6" fill="#161b22" stroke="#30363d" stroke-width="1"/>
+  <text x="616.0" y="224.8" text-anchor="middle" class="chip-text">writing-a-project-proposal</text>
+</a>
+<a href="https://github.com/wty-yy/skills/tree/master/Writing/wty-markdown-standards" xlink:href="https://github.com/wty-yy/skills/tree/master/Writing/wty-markdown-standards" target="_top" class="chip-link">
+  <rect x="724" y="208.5" width="172" height="25" rx="6" fill="#161b22" stroke="#30363d" stroke-width="1"/>
+  <text x="810.0" y="224.8" text-anchor="middle" class="chip-text">wty-markdown-standards</text>
+</a>
+<path d="M 50,273.5 Q 50,283.5 60,283.5 L 84,283.5" fill="none" stroke="#3d444d" stroke-width="1.8" stroke-linecap="round"/>
+<a href="https://github.com/wty-yy/skills/tree/master/Tools" xlink:href="https://github.com/wty-yy/skills/tree/master/Tools" target="_top" class="node-link">
+  <rect x="84" y="269.5" width="104" height="28" rx="7" fill="#12261e" stroke="#2ea043" stroke-width="1.2"/>
+  <text x="96" y="287.8" class="cat-label" fill="#3fb950">Tools</text>
+  <text x="177" y="287.3" text-anchor="end" class="cat-count" fill="#3fb950">18</text>
+</a>
+<line x1="188" y1="283.5" x2="201" y2="283.5" stroke="#3fb950" stroke-width="1.6"/>
+<line x1="201" y1="283.5" x2="201" y2="441.5" stroke="#3fb950" stroke-width="1.6" stroke-linecap="round"/>
+<path d="M 201,283.5 Q 201,283.5 208,283.5 L 214,283.5" fill="none" stroke="#3fb950" stroke-width="1.5"/>
+<a href="https://github.com/wty-yy/skills/tree/master/Tools" xlink:href="https://github.com/wty-yy/skills/tree/master/Tools" target="_top" class="node-link">
+  <rect x="214" y="271.0" width="112" height="25" rx="6" fill="#161b22" stroke="#3d444d" stroke-width="1" stroke-dasharray="3,2"/>
+  <text x="225" y="287.5" class="sub-direct">direct</text>
+  <text x="316" y="287.3" text-anchor="end" class="cat-count" fill="#8b949e">7</text>
+</a>
+<line x1="326" y1="283.5" x2="344" y2="283.5" stroke="#3fb950" stroke-width="1.35" stroke-dasharray="3,2.5"/>
+<path d="M 349.0,261.0 Q 344.0,261.0 344.0,267.0 L 344.0,300.0 Q 344.0,306.0 349.0,306.0" fill="none" stroke="#3fb950" stroke-width="1.35" opacity="0.75"/>
+<a href="https://github.com/wty-yy/skills/tree/master/Tools/build-vps" xlink:href="https://github.com/wty-yy/skills/tree/master/Tools/build-vps" target="_top" class="chip-link">
+  <rect x="352" y="255.0" width="82" height="25" rx="6" fill="#161b22" stroke="#30363d" stroke-width="1"/>
+  <text x="393.0" y="271.3" text-anchor="middle" class="chip-text">build-vps</text>
+</a>
+<a href="https://github.com/wty-yy/skills/tree/master/Tools/data-collection" xlink:href="https://github.com/wty-yy/skills/tree/master/Tools/data-collection" target="_top" class="chip-link">
+  <rect x="442" y="255.0" width="124" height="25" rx="6" fill="#161b22" stroke="#30363d" stroke-width="1"/>
+  <text x="504.0" y="271.3" text-anchor="middle" class="chip-text">data-collection</text>
+</a>
+<a href="https://github.com/wty-yy/skills/tree/master/Tools/intranet-traversal" xlink:href="https://github.com/wty-yy/skills/tree/master/Tools/intranet-traversal" target="_top" class="chip-link">
+  <rect x="574" y="255.0" width="145" height="25" rx="6" fill="#161b22" stroke="#30363d" stroke-width="1"/>
+  <text x="646.5" y="271.3" text-anchor="middle" class="chip-text">intranet-traversal</text>
+</a>
+<a href="https://github.com/wty-yy/skills/tree/master/Tools/linux-vnc-remote-control" xlink:href="https://github.com/wty-yy/skills/tree/master/Tools/linux-vnc-remote-control" target="_top" class="chip-link">
+  <rect x="727" y="255.0" width="186" height="25" rx="6" fill="#161b22" stroke="#30363d" stroke-width="1"/>
+  <text x="820.0" y="271.3" text-anchor="middle" class="chip-text">linux-vnc-remote-control</text>
+</a>
+<a href="https://github.com/wty-yy/skills/tree/master/Tools/sshd-ip-config" xlink:href="https://github.com/wty-yy/skills/tree/master/Tools/sshd-ip-config" target="_top" class="chip-link">
+  <rect x="352" y="287.0" width="117" height="25" rx="6" fill="#161b22" stroke="#30363d" stroke-width="1"/>
+  <text x="410.5" y="303.3" text-anchor="middle" class="chip-text">sshd-ip-config</text>
+</a>
+<a href="https://github.com/wty-yy/skills/tree/master/Tools/take-over-colab" xlink:href="https://github.com/wty-yy/skills/tree/master/Tools/take-over-colab" target="_top" class="chip-link">
+  <rect x="477" y="287.0" width="124" height="25" rx="6" fill="#161b22" stroke="#30363d" stroke-width="1"/>
+  <text x="539.0" y="303.3" text-anchor="middle" class="chip-text">take-over-colab</text>
+</a>
+<a href="https://github.com/wty-yy/skills/tree/master/Tools/yuketang-background" xlink:href="https://github.com/wty-yy/skills/tree/master/Tools/yuketang-background" target="_top" class="chip-link">
+  <rect x="609" y="287.0" width="152" height="25" rx="6" fill="#161b22" stroke="#30363d" stroke-width="1"/>
+  <text x="685.0" y="303.3" text-anchor="middle" class="chip-text">yuketang-background</text>
+</a>
+<path d="M 201,346.5 Q 201,354.5 208,354.5 L 214,354.5" fill="none" stroke="#3fb950" stroke-width="1.5"/>
+<a href="https://github.com/wty-yy/skills/tree/master/Tools/Downloader" xlink:href="https://github.com/wty-yy/skills/tree/master/Tools/Downloader" target="_top" class="node-link">
+  <rect x="214" y="342.0" width="112" height="25" rx="6" fill="#0f2019" stroke="#2ea043" stroke-width="1.1"/>
+  <text x="225" y="358.5" class="sub-label" fill="#56d364">Downloader</text>
+  <text x="316" y="358.3" text-anchor="end" class="cat-count" fill="#3fb950">4</text>
+</a>
+<line x1="326" y1="354.5" x2="344" y2="354.5" stroke="#3fb950" stroke-width="1.35" stroke-dasharray="3,2.5"/>
+<path d="M 349.0,332.0 Q 344.0,332.0 344.0,338.0 L 344.0,371.0 Q 344.0,377.0 349.0,377.0" fill="none" stroke="#3fb950" stroke-width="1.35" opacity="0.75"/>
+<a href="https://github.com/wty-yy/skills/tree/master/Tools/Downloader/cloud189-download" xlink:href="https://github.com/wty-yy/skills/tree/master/Tools/Downloader/cloud189-download" target="_top" class="chip-link">
+  <rect x="352" y="326.0" width="138" height="25" rx="6" fill="#161b22" stroke="#30363d" stroke-width="1"/>
+  <text x="421.0" y="342.3" text-anchor="middle" class="chip-text">cloud189-download</text>
+</a>
+<a href="https://github.com/wty-yy/skills/tree/master/Tools/Downloader/get-wandb-data-from-chrome-cookie" xlink:href="https://github.com/wty-yy/skills/tree/master/Tools/Downloader/get-wandb-data-from-chrome-cookie" target="_top" class="chip-link">
+  <rect x="498" y="326.0" width="249" height="25" rx="6" fill="#161b22" stroke="#30363d" stroke-width="1"/>
+  <text x="622.5" y="342.3" text-anchor="middle" class="chip-text">get-wandb-data-from-chrome-cookie</text>
+</a>
+<a href="https://github.com/wty-yy/skills/tree/master/Tools/Downloader/wechat-get-data" xlink:href="https://github.com/wty-yy/skills/tree/master/Tools/Downloader/wechat-get-data" target="_top" class="chip-link">
+  <rect x="755" y="326.0" width="124" height="25" rx="6" fill="#161b22" stroke="#30363d" stroke-width="1"/>
+  <text x="817.0" y="342.3" text-anchor="middle" class="chip-text">wechat-get-data</text>
+</a>
+<a href="https://github.com/wty-yy/skills/tree/master/Tools/Downloader/youtube-download" xlink:href="https://github.com/wty-yy/skills/tree/master/Tools/Downloader/youtube-download" target="_top" class="chip-link">
+  <rect x="352" y="358.0" width="131" height="25" rx="6" fill="#161b22" stroke="#30363d" stroke-width="1"/>
+  <text x="417.5" y="374.3" text-anchor="middle" class="chip-text">youtube-download</text>
+</a>
+<path d="M 201,401.5 Q 201,409.5 208,409.5 L 214,409.5" fill="none" stroke="#3fb950" stroke-width="1.5"/>
+<a href="https://github.com/wty-yy/skills/tree/master/Tools/Linux" xlink:href="https://github.com/wty-yy/skills/tree/master/Tools/Linux" target="_top" class="node-link">
+  <rect x="214" y="397.0" width="112" height="25" rx="6" fill="#0f2019" stroke="#2ea043" stroke-width="1.1"/>
+  <text x="225" y="413.5" class="sub-label" fill="#56d364">Linux</text>
+  <text x="316" y="413.3" text-anchor="end" class="cat-count" fill="#3fb950">2</text>
+</a>
+<line x1="326" y1="409.5" x2="352" y2="409.5" stroke="#3fb950" stroke-width="1.35" stroke-dasharray="3,2.5"/>
+<a href="https://github.com/wty-yy/skills/tree/master/Tools/Linux/doublecmd-setup" xlink:href="https://github.com/wty-yy/skills/tree/master/Tools/Linux/doublecmd-setup" target="_top" class="chip-link">
+  <rect x="352" y="397.0" width="124" height="25" rx="6" fill="#161b22" stroke="#30363d" stroke-width="1"/>
+  <text x="414.0" y="413.3" text-anchor="middle" class="chip-text">doublecmd-setup</text>
+</a>
+<a href="https://github.com/wty-yy/skills/tree/master/Tools/Linux/server-space-sniffer" xlink:href="https://github.com/wty-yy/skills/tree/master/Tools/Linux/server-space-sniffer" target="_top" class="chip-link">
+  <rect x="484" y="397.0" width="159" height="25" rx="6" fill="#161b22" stroke="#30363d" stroke-width="1"/>
+  <text x="563.5" y="413.3" text-anchor="middle" class="chip-text">server-space-sniffer</text>
+</a>
+<path d="M 201,440.5 Q 201,448.5 208,448.5 L 214,448.5" fill="none" stroke="#3fb950" stroke-width="1.5"/>
+<a href="https://github.com/wty-yy/skills/tree/master/Tools/LLM" xlink:href="https://github.com/wty-yy/skills/tree/master/Tools/LLM" target="_top" class="node-link">
+  <rect x="214" y="436.0" width="112" height="25" rx="6" fill="#0f2019" stroke="#2ea043" stroke-width="1.1"/>
+  <text x="225" y="452.5" class="sub-label" fill="#56d364">LLM</text>
+  <text x="316" y="452.3" text-anchor="end" class="cat-count" fill="#3fb950">5</text>
+</a>
+<line x1="326" y1="448.5" x2="352" y2="448.5" stroke="#3fb950" stroke-width="1.35" stroke-dasharray="3,2.5"/>
+<a href="https://github.com/wty-yy/skills/tree/master/Tools/LLM/commandcode-tools" xlink:href="https://github.com/wty-yy/skills/tree/master/Tools/LLM/commandcode-tools" target="_top" class="chip-link">
+  <rect x="352" y="436.0" width="138" height="25" rx="6" fill="#161b22" stroke="#30363d" stroke-width="1"/>
+  <text x="421.0" y="452.3" text-anchor="middle" class="chip-text">commandcode-tools</text>
+</a>
+<a href="https://github.com/wty-yy/skills/tree/master/Tools/LLM/dsh-tools" xlink:href="https://github.com/wty-yy/skills/tree/master/Tools/LLM/dsh-tools" target="_top" class="chip-link">
+  <rect x="498" y="436.0" width="82" height="25" rx="6" fill="#161b22" stroke="#30363d" stroke-width="1"/>
+  <text x="539.0" y="452.3" text-anchor="middle" class="chip-text">dsh-tools</text>
+</a>
+<a href="https://github.com/wty-yy/skills/tree/master/Tools/LLM/opencode-tools" xlink:href="https://github.com/wty-yy/skills/tree/master/Tools/LLM/opencode-tools" target="_top" class="chip-link">
+  <rect x="588" y="436.0" width="117" height="25" rx="6" fill="#161b22" stroke="#30363d" stroke-width="1"/>
+  <text x="646.5" y="452.3" text-anchor="middle" class="chip-text">opencode-tools</text>
+</a>
+<a href="https://github.com/wty-yy/skills/tree/master/Tools/LLM/switch-agy" xlink:href="https://github.com/wty-yy/skills/tree/master/Tools/LLM/switch-agy" target="_top" class="chip-link">
+  <rect x="713" y="436.0" width="89" height="25" rx="6" fill="#161b22" stroke="#30363d" stroke-width="1"/>
+  <text x="757.5" y="452.3" text-anchor="middle" class="chip-text">switch-agy</text>
+</a>
+<a href="https://github.com/wty-yy/skills/tree/master/Tools/LLM/token-usage" xlink:href="https://github.com/wty-yy/skills/tree/master/Tools/LLM/token-usage" target="_top" class="chip-link">
+  <rect x="810" y="436.0" width="96" height="25" rx="6" fill="#161b22" stroke="#30363d" stroke-width="1"/>
+  <text x="858.0" y="452.3" text-anchor="middle" class="chip-text">token-usage</text>
+</a>
+</svg>
