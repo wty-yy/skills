@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Collect persistent Hysteria2 + 3x-ui per-user traffic stats and render merged reports.
+"""Collect persistent Hysteria2 + 3x-ui per-user traffic stats and NIC deltas, and render merged reports.
 
 Zero third-party dependencies (Python 3 stdlib only).
 """
@@ -32,8 +32,15 @@ DEFAULT_USAGE_CANDIDATES = (
     '/var/cache/racknerd-traffic/status.json',
 )
 DEFAULT_HY2_SERVICE = 'hysteria-server.service'
+DEFAULT_PROC_NET_DEV = '/proc/net/dev'
+DEFAULT_PROC_NET_ROUTE = '/proc/net/route'
 HTTP_TIMEOUT = 3.0
 SCHEMA_VERSION = 1
+STALE_USAGE_SECONDS = 1800
+
+VIRTUAL_IFACE_PREFIXES = (
+    'lo', 'docker', 'br-', 'veth', 'virbr', 'zt', 'et', 'tun', 'tap', 'Meta', 'utun', 'wg', 'tailscale',
+)
 
 TRANSPORT_SUFFIX_RE = re.compile(
     r'[-_](?:reality|vmess|vless|xhttp|splithttp|ws|hy2|hysteria2?|direct|cf)$',
@@ -41,6 +48,7 @@ TRANSPORT_SUFFIX_RE = re.compile(
 )
 NODE_PREFIX_RE = re.compile(r'^(?:rn|racknerd)(\d+)[-_](.+)$', re.IGNORECASE)
 RACKNERD_NODE_RE = re.compile(r'^racknerd(\d+)$', re.IGNORECASE)
+COMPOSITE_XRAY_KEY_RE = re.compile(r'^(\d+):(.*)$')
 
 
 def utc_now_ts() -> int:
@@ -52,15 +60,26 @@ def utc_month_key(ts: int | None = None) -> str:
     return now.strftime('%Y-%m')
 
 
-def format_bytes(num_bytes: int) -> str:
+def utc_month_start_ts(month_str: str) -> int | None:
+    try:
+        year_s, mon_s = month_str.split('-', 1)
+        return int(dt.datetime(int(year_s), int(mon_s), 1, tzinfo=dt.timezone.utc).timestamp())
+    except Exception:
+        return None
+
+
+def format_bytes(num_bytes: int, max_unit: str = 'TiB') -> str:
+    """Format byte counts cleanly; set max_unit='GiB' to match RackNerd 3000.00 GiB billing display."""
+    units = ('B', 'KiB', 'MiB', 'GiB', 'TiB')
+    cap = max_unit if max_unit in units else 'TiB'
     val = float(max(0, int(num_bytes)))
-    for unit in ('B', 'KiB', 'MiB', 'GiB', 'TiB'):
-        if val < 1024.0 or unit == 'TiB':
+    for unit in units:
+        if val < 1024.0 or unit == cap:
             if unit == 'B':
                 return f'{int(val)} B'
             return f'{val:.2f} {unit}'
         val /= 1024.0
-    return f'{val:.2f} TiB'
+    return f'{val:.2f} {cap}'
 
 
 def is_loopback_listen(listen_addr: str) -> bool:
@@ -85,14 +104,46 @@ def is_loopback_listen(listen_addr: str) -> bool:
 
 
 def _strip_yaml_scalar(value: str) -> str:
+    """Parse single-quoted, double-quoted, or unquoted YAML scalars with optional trailing # comments."""
     value = value.strip()
     if not value:
         return ''
-    if (value[0] == '"' and value[-1] == '"') or (value[0] == "'" and value[-1] == "'"):
-        if len(value) >= 2:
-            return value[1:-1]
-    if ' #' in value:
-        value = value.split(' #', 1)[0].strip()
+    if value[0] == '"':
+        chars = []
+        i = 1
+        n = len(value)
+        while i < n:
+            ch = value[i]
+            if ch == '\\' and i + 1 < n:
+                nxt = value[i + 1]
+                escapes = {'"': '"', '\\': '\\', 'n': '\n', 'r': '\r', 't': '\t'}
+                chars.append(escapes.get(nxt, nxt))
+                i += 2
+                continue
+            if ch == '"':
+                return ''.join(chars)
+            chars.append(ch)
+            i += 1
+        return ''.join(chars)
+    if value[0] == "'":
+        chars = []
+        i = 1
+        n = len(value)
+        while i < n:
+            ch = value[i]
+            if ch == "'":
+                if i + 1 < n and value[i + 1] == "'":
+                    chars.append("'")
+                    i += 2
+                    continue
+                return ''.join(chars)
+            chars.append(ch)
+            i += 1
+        return ''.join(chars)
+    # Unquoted scalar: strip inline YAML comment preceded by whitespace
+    for idx, ch in enumerate(value):
+        if ch == '#' and (idx == 0 or value[idx - 1] in (' ', '\t')):
+            return value[:idx].strip()
     return value
 
 
@@ -224,8 +275,21 @@ def fetch_hysteria_endpoint(
     return data
 
 
+def _xray_client_key(inbound_id: int, email: str) -> str:
+    return f'{int(inbound_id)}:{email}'
+
+
+def _extract_xray_email(key: str, entry: dict) -> str:
+    if isinstance(entry, dict) and entry.get('email'):
+        return str(entry['email'])
+    m = COMPOSITE_XRAY_KEY_RE.match(key)
+    if m:
+        return m.group(2)
+    return key
+
+
 def read_xui_traffics(db_path: Path) -> dict[str, dict]:
-    """Read per-client cumulative traffic and protocol metadata from 3x-ui SQLite DB (read-only)."""
+    """Read per-client cumulative traffic keyed by (inbound_id, email) from 3x-ui SQLite DB (read-only)."""
     if not db_path.is_file():
         return {}
     uri = f'file:{db_path}?mode=ro'
@@ -261,23 +325,73 @@ def read_xui_traffics(db_path: Path) -> dict[str, dict]:
             inb_id, email, up_b, down_b, enable = row
             if not email:
                 continue
-            proto = inbound_proto.get(int(inb_id), 'xray')
+            inb_int = int(inb_id)
+            proto = inbound_proto.get(inb_int, 'xray')
             up_i = max(0, int(up_b or 0))
             down_i = max(0, int(down_b or 0))
-            if email in clients:
-                clients[email]['up'] += up_i
-                clients[email]['down'] += down_i
+            key = _xray_client_key(inb_int, email)
+            if key in clients:
+                clients[key]['up'] += up_i
+                clients[key]['down'] += down_i
             else:
-                clients[email] = {
+                clients[key] = {
+                    'email': email,
                     'up': up_i,
                     'down': down_i,
                     'protocol': proto,
-                    'inbound_id': int(inb_id),
+                    'inbound_id': inb_int,
                     'enable': bool(enable),
                 }
         return clients
     finally:
         conn.close()
+
+
+def detect_default_nic(
+    proc_net_dev: Path = Path(DEFAULT_PROC_NET_DEV),
+    proc_net_route: Path = Path(DEFAULT_PROC_NET_ROUTE),
+) -> str | None:
+    """Detect the primary WAN network interface from /proc/net/route or /proc/net/dev."""
+    if proc_net_route.is_file():
+        try:
+            lines = proc_net_route.read_text(encoding='utf-8', errors='replace').splitlines()
+            for line in lines[1:]:
+                fields = line.split()
+                if len(fields) >= 2 and fields[1] == '00000000':
+                    return fields[0]
+        except OSError:
+            pass
+    counters = read_proc_net_dev(proc_net_dev)
+    for iface in counters:
+        if not any(iface.startswith(prefix) for prefix in VIRTUAL_IFACE_PREFIXES):
+            return iface
+    return None
+
+
+def read_proc_net_dev(proc_net_dev: Path = Path(DEFAULT_PROC_NET_DEV)) -> dict[str, dict[str, int]]:
+    """Parse /proc/net/dev into {iface: {'rx': rx_bytes, 'tx': tx_bytes}}."""
+    if not proc_net_dev.is_file():
+        return {}
+    result: dict[str, dict[str, int]] = {}
+    try:
+        lines = proc_net_dev.read_text(encoding='utf-8', errors='replace').splitlines()
+    except OSError:
+        return {}
+    for line in lines[2:]:
+        if ':' not in line:
+            continue
+        iface_raw, rest = line.split(':', 1)
+        iface = iface_raw.strip()
+        cols = rest.split()
+        if not iface or len(cols) < 9:
+            continue
+        try:
+            rx_bytes = max(0, int(cols[0]))
+            tx_bytes = max(0, int(cols[8]))
+        except ValueError:
+            continue
+        result[iface] = {'rx': rx_bytes, 'tx': tx_bytes}
+    return result
 
 
 def load_aliases(aliases_path: Path | None) -> dict[str, str]:
@@ -297,7 +411,7 @@ def normalize_user(
     known_hy2_users: set[str] | list[str] | None = None,
     aliases: dict[str, str] | None = None,
 ) -> str:
-    """Map protocol-scoped client emails (rn188-wty-reality, rn241-zbc-xhttp, racknerd246-vmess) to canonical user."""
+    """Map protocol-scoped client emails (rn101-alice-reality, rn202-bob-xhttp, racknerd303-vmess) to canonical user."""
     raw = (email or '').strip()
     if not raw:
         return 'unknown'
@@ -307,13 +421,11 @@ def normalize_user(
     if raw in known:
         return raw
 
-    # Strip repeated transport suffixes (e.g. -reality, -vmess, -xhttp, -vless)
     base = raw
     m = NODE_PREFIX_RE.match(base)
     if m:
         node_num, rest = m.group(1), m.group(2)
         stripped = TRANSPORT_SUFFIX_RE.sub('', rest)
-        # Single-user node email like racknerd246-vmess -> rest='vmess', stripped='vmess' (no leading dash)
         if rest.lower() in (
             'vmess', 'vless', 'xhttp', 'splithttp', 'reality', 'ws', 'hy2', 'hysteria', 'hysteria2', 'direct',
         ):
@@ -351,6 +463,13 @@ def empty_state(now_ts: int) -> dict:
             'last_raw': {},
             'monthly': {},
         },
+        'nic': {
+            'iface': None,
+            'monthly_since': None,
+            'last_raw': None,
+            'cumulative': {'rx': 0, 'tx': 0},
+            'monthly': {},
+        },
     }
 
 
@@ -373,6 +492,12 @@ def load_state(state_file: Path, now_ts: int) -> dict:
         xr.setdefault('monthly_since', None)
         xr.setdefault('last_raw', {})
         xr.setdefault('monthly', {})
+        nic = data.setdefault('nic', {})
+        nic.setdefault('iface', None)
+        nic.setdefault('monthly_since', None)
+        nic.setdefault('last_raw', None)
+        nic.setdefault('cumulative', {'rx': 0, 'tx': 0})
+        nic.setdefault('monthly', {})
         return data
     except Exception as exc:
         backup = state_file.with_name(f'{state_file.name}.corrupt.{now_ts}')
@@ -478,17 +603,22 @@ def apply_xray_sample(
     month_key: str,
     now_ts: int,
 ) -> dict[str, tuple[int, int]]:
-    """Track Xray monthly deltas from 3x-ui cumulative client_traffics without fabricating pre-install history."""
+    """Track Xray monthly deltas keyed by (inbound_id, email), seamlessly migrating legacy plain-email keys."""
     xr = state['xray']
     prev_raw = xr.get('last_raw') or {}
     deltas: dict[str, tuple[int, int]] = {}
 
     if xr.get('monthly_since') is None:
-        # Baseline initialization: record live counters so subsequent deltas are accurate for the month.
         xr['monthly_since'] = now_ts
         xr['last_raw'] = {
-            email: {'up': info['up'], 'down': info['down'], 'protocol': info['protocol']}
-            for email, info in live_xray.items()
+            key: {
+                'email': _extract_xray_email(key, info),
+                'inbound_id': info.get('inbound_id'),
+                'up': info['up'],
+                'down': info['down'],
+                'protocol': info['protocol'],
+            }
+            for key, info in live_xray.items()
         }
         xr['monthly'].setdefault(month_key, {})
         return deltas
@@ -496,26 +626,110 @@ def apply_xray_sample(
     month_bucket = xr['monthly'].setdefault(month_key, {})
     new_raw = dict(prev_raw)
 
-    for email, info in live_xray.items():
+    # Count how many live inbounds share each email to migrate legacy plain-email keys safely
+    email_counts: dict[str, int] = {}
+    for key, info in live_xray.items():
+        em = _extract_xray_email(key, info)
+        email_counts[em] = email_counts.get(em, 0) + 1
+
+    migrated_legacy: set[str] = set()
+    for key, info in live_xray.items():
+        email = _extract_xray_email(key, info)
         curr_up = max(0, int(info['up']))
         curr_down = max(0, int(info['down']))
         proto = info['protocol']
-        if email not in prev_raw:
+        inb_id = info.get('inbound_id')
+
+        prev_entry = None
+        if key in prev_raw:
+            prev_entry = prev_raw[key]
+        elif email in prev_raw and email not in migrated_legacy:
+            # Seamless upgrade from legacy state.json keyed by email alone:
+            # avoid fabricating huge deltas from all-time counters.
+            legacy = prev_raw[email]
+            if email_counts.get(email, 0) == 1:
+                prev_entry = legacy
+                migrated_legacy.add(email)
+                new_raw.pop(email, None)
+            else:
+                # Multiple inbounds share this legacy email: baseline without double-counting
+                prev_entry = {'up': curr_up, 'down': curr_down}
+
+        if prev_entry is None:
             d_up = curr_up
             d_down = curr_down
         else:
-            prev_up = max(0, int(prev_raw[email].get('up', 0) or 0))
-            prev_down = max(0, int(prev_raw[email].get('down', 0) or 0))
+            prev_up = max(0, int(prev_entry.get('up', 0) or 0))
+            prev_down = max(0, int(prev_entry.get('down', 0) or 0))
             d_up = (curr_up - prev_up) if curr_up >= prev_up else curr_up
             d_down = (curr_down - prev_down) if curr_down >= prev_down else curr_down
 
-        new_raw[email] = {'up': curr_up, 'down': curr_down, 'protocol': proto}
+        new_raw[key] = {
+            'email': email,
+            'inbound_id': inb_id,
+            'up': curr_up,
+            'down': curr_down,
+            'protocol': proto,
+        }
         if d_up > 0 or d_down > 0:
-            _add_pair(month_bucket, email, 'up', d_up, 'down', d_down, extra={'protocol': proto})
-            deltas[email] = (d_up, d_down)
+            _add_pair(
+                month_bucket,
+                key,
+                'up',
+                d_up,
+                'down',
+                d_down,
+                extra={'email': email, 'inbound_id': inb_id, 'protocol': proto},
+            )
+            deltas[key] = (d_up, d_down)
 
     xr['last_raw'] = new_raw
     return deltas
+
+
+def apply_nic_sample(
+    state: dict,
+    nic_counters: dict[str, dict[str, int]],
+    iface: str | None,
+    month_key: str,
+    now_ts: int,
+) -> tuple[int, int] | None:
+    """Track /proc/net/dev RX/TX monthly & cumulative deltas safely across reboots."""
+    if not iface or iface not in nic_counters:
+        return None
+    nic = state.setdefault('nic', {
+        'iface': None,
+        'monthly_since': None,
+        'last_raw': None,
+        'cumulative': {'rx': 0, 'tx': 0},
+        'monthly': {},
+    })
+    curr_rx = max(0, int(nic_counters[iface].get('rx', 0) or 0))
+    curr_tx = max(0, int(nic_counters[iface].get('tx', 0) or 0))
+    prev_iface = nic.get('iface')
+    prev_raw = nic.get('last_raw')
+
+    if nic.get('monthly_since') is None or prev_raw is None or (prev_iface and prev_iface != iface):
+        nic['iface'] = iface
+        nic['monthly_since'] = now_ts
+        nic['last_raw'] = {'rx': curr_rx, 'tx': curr_tx}
+        nic['monthly'].setdefault(month_key, {'rx': 0, 'tx': 0})
+        return (0, 0)
+
+    prev_rx = max(0, int(prev_raw.get('rx', 0) or 0))
+    prev_tx = max(0, int(prev_raw.get('tx', 0) or 0))
+    d_rx = (curr_rx - prev_rx) if curr_rx >= prev_rx else curr_rx
+    d_tx = (curr_tx - prev_tx) if curr_tx >= prev_tx else curr_tx
+
+    nic['iface'] = iface
+    nic['last_raw'] = {'rx': curr_rx, 'tx': curr_tx}
+    cum = nic.setdefault('cumulative', {'rx': 0, 'tx': 0})
+    cum['rx'] = int(cum.get('rx', 0)) + d_rx
+    cum['tx'] = int(cum.get('tx', 0)) + d_tx
+    m_bucket = nic['monthly'].setdefault(month_key, {'rx': 0, 'tx': 0})
+    m_bucket['rx'] = int(m_bucket.get('rx', 0)) + d_rx
+    m_bucket['tx'] = int(m_bucket.get('tx', 0)) + d_tx
+    return (d_rx, d_tx)
 
 
 def collect_once(
@@ -525,6 +739,9 @@ def collect_once(
     service_name: str = DEFAULT_HY2_SERVICE,
     now_ts: int | None = None,
     quiet: bool = False,
+    nic_iface: str | None = None,
+    proc_net_dev: Path = Path(DEFAULT_PROC_NET_DEV),
+    proc_net_route: Path = Path(DEFAULT_PROC_NET_ROUTE),
 ) -> dict:
     ts = utc_now_ts() if now_ts is None else now_ts
     month_key = utc_month_key(ts)
@@ -560,6 +777,25 @@ def collect_once(
             if not quiet:
                 print(f'vps-traffic-stats: 3x-ui poll skipped: {exc}', file=sys.stderr)
 
+        nic_delta = None
+        try:
+            nic_counters = read_proc_net_dev(proc_net_dev)
+            if nic_counters:
+                target_iface = nic_iface or state.get('nic', {}).get('iface') or detect_default_nic(
+                    proc_net_dev=proc_net_dev,
+                    proc_net_route=proc_net_route,
+                )
+                if target_iface and target_iface not in nic_counters:
+                    target_iface = detect_default_nic(
+                        proc_net_dev=proc_net_dev,
+                        proc_net_route=proc_net_route,
+                    )
+                if target_iface:
+                    nic_delta = apply_nic_sample(state, nic_counters, target_iface, month_key, ts)
+        except Exception as exc:
+            if not quiet:
+                print(f'vps-traffic-stats: NIC poll skipped: {exc}', file=sys.stderr)
+
         state['updated_at'] = ts
         save_state_atomic(state_file, state)
 
@@ -568,13 +804,20 @@ def collect_once(
         'month': month_key,
         'hy2_deltas': hy_deltas,
         'xray_deltas': xr_deltas,
+        'nic_delta': nic_delta,
         'hy2_error': hy_error,
         'xray_error': xr_error,
     }
 
 
-def load_official_usage(explicit_path: Path | None = None) -> dict | None:
+def load_official_usage(
+    explicit_path: Path | None = None,
+    target_month: str | None = None,
+    now_ts: int | None = None,
+) -> dict | None:
+    """Load official usage.json and validate its month and freshness against target_month."""
     candidates = [explicit_path] if explicit_path else [Path(p) for p in DEFAULT_USAGE_CANDIDATES]
+    ts = utc_now_ts() if now_ts is None else now_ts
     for path in candidates:
         if not path or not path.is_file():
             continue
@@ -585,27 +828,31 @@ def load_official_usage(explicit_path: Path | None = None) -> dict | None:
                 total = int(data['total'])
                 rem = int(data.get('remaining', max(0, total - used)))
                 checked = int(data.get('checked_at', 0))
-                return {
-                    'source': str(path),
-                    'used': used,
-                    'total': total,
-                    'remaining': rem,
-                    'percent': (used * 100.0 / total) if total > 0 else 0.0,
-                    'checked_at': checked,
-                }
-            if 'used_bytes' in data and 'total_bytes' in data:
+            elif 'used_bytes' in data and 'total_bytes' in data:
                 used = int(data['used_bytes'])
                 total = int(data['total_bytes'])
                 rem = int(data.get('free_bytes', max(0, total - used)))
                 checked = int(data.get('updated', 0))
-                return {
-                    'source': str(path),
-                    'used': used,
-                    'total': total,
-                    'remaining': rem,
-                    'percent': (used * 100.0 / total) if total > 0 else 0.0,
-                    'checked_at': checked,
-                }
+            else:
+                continue
+
+            usage_month = data.get('month') if isinstance(data.get('month'), str) else None
+            rollover_pending = bool(data.get('rollover_pending', False))
+            month_match = (usage_month == target_month) if (target_month and usage_month) else None
+            stale = bool(checked > 0 and (ts - checked) > STALE_USAGE_SECONDS)
+            return {
+                'source': str(path),
+                'used': used,
+                'total': total,
+                'remaining': rem,
+                'percent': (used * 100.0 / total) if total > 0 else 0.0,
+                'checked_at': checked,
+                'month': usage_month,
+                'target_month': target_month,
+                'month_match': month_match,
+                'rollover_pending': rollover_pending,
+                'stale': stale,
+            }
         except Exception:
             continue
     return None
@@ -652,7 +899,8 @@ def _build_merged_table(
         row['hy2_rx'] += rx
         row['hy2'] += tx + rx
 
-    for email, c in (xray_map or {}).items():
+    for key, c in (xray_map or {}).items():
+        email = _extract_xray_email(key, c)
         canon = normalize_user(email, known_hy2_users, aliases)
         row = get_row(canon)
         up_b = max(0, int(c.get('up', 0) or 0))
@@ -676,11 +924,23 @@ def _build_merged_table(
         row['online'] += int(cnt or 0)
 
     grand_total = 0
-    totals = {'hy2': 0, 'vmess': 0, 'xhttp': 0, 'reality': 0, 'other_xray': 0, 'total': 0, 'online': 0}
+    totals = {
+        'hy2_tx': 0,
+        'hy2_rx': 0,
+        'hy2': 0,
+        'vmess': 0,
+        'xhttp': 0,
+        'reality': 0,
+        'other_xray': 0,
+        'xray_up': 0,
+        'xray_down': 0,
+        'total': 0,
+        'online': 0,
+    }
     for row in users.values():
         row['total'] = row['hy2'] + row['vmess'] + row['xhttp'] + row['reality'] + row['other_xray']
         grand_total += row['total']
-        for k in ('hy2', 'vmess', 'xhttp', 'reality', 'other_xray', 'total', 'online'):
+        for k in totals:
             totals[k] += row[k]
 
     for row in users.values():
@@ -688,6 +948,34 @@ def _build_merged_table(
 
     rows = sorted(users.values(), key=lambda r: (-r['total'], r['user']))
     return {'rows': rows, 'totals': totals}
+
+
+def _build_nic_summary(nic_bucket: dict | None, proxy_total: int, iface: str | None, since: int | None) -> dict | None:
+    if not nic_bucket or not iface:
+        return None
+    rx = max(0, int(nic_bucket.get('rx', 0) or 0))
+    tx = max(0, int(nic_bucket.get('tx', 0) or 0))
+    nic_total = rx + tx
+    est_bilateral = proxy_total * 2
+    overhead_ratio = (nic_total / float(est_bilateral)) if est_bilateral > 0 else None
+    nic_to_proxy = (nic_total / float(proxy_total)) if proxy_total > 0 else None
+    tx_rx_ratio = (tx / float(rx)) if rx > 0 else None
+    unaccounted_bytes = nic_total - est_bilateral
+    unaccounted_pct = (unaccounted_bytes * 100.0 / est_bilateral) if est_bilateral > 0 else None
+    return {
+        'iface': iface,
+        'since': since,
+        'rx': rx,
+        'tx': tx,
+        'total': nic_total,
+        'tx_rx_ratio': round(tx_rx_ratio, 3) if tx_rx_ratio is not None else None,
+        'proxy_total': proxy_total,
+        'est_bilateral': est_bilateral,
+        'overhead_ratio': round(overhead_ratio, 3) if overhead_ratio is not None else None,
+        'nic_to_proxy_ratio': round(nic_to_proxy, 3) if nic_to_proxy is not None else None,
+        'unaccounted_bytes': unaccounted_bytes,
+        'unaccounted_pct': round(unaccounted_pct, 2) if unaccounted_pct is not None else None,
+    }
 
 
 def build_report(
@@ -701,6 +989,9 @@ def build_report(
     do_collect: bool = True,
     service_name: str = DEFAULT_HY2_SERVICE,
     now_ts: int | None = None,
+    nic_iface: str | None = None,
+    proc_net_dev: Path = Path(DEFAULT_PROC_NET_DEV),
+    proc_net_route: Path = Path(DEFAULT_PROC_NET_ROUTE),
 ) -> dict:
     ts = utc_now_ts() if now_ts is None else now_ts
     target_month = month or utc_month_key(ts)
@@ -708,7 +999,6 @@ def build_report(
     known_hy2_users = hy_cfg.get('users') or []
     aliases = load_aliases(aliases_path)
 
-    collect_info = None
     if do_collect:
         collect_info = collect_once(
             hy2_config_path,
@@ -717,6 +1007,9 @@ def build_report(
             service_name=service_name,
             now_ts=ts,
             quiet=True,
+            nic_iface=nic_iface,
+            proc_net_dev=proc_net_dev,
+            proc_net_route=proc_net_route,
         )
         state = collect_info['state']
     else:
@@ -735,7 +1028,10 @@ def build_report(
             online_map = {}
 
     live_xray = read_xui_traffics(xui_db_path)
-    official = load_official_usage(usage_path)
+    official = load_official_usage(usage_path, target_month=target_month, now_ts=ts)
+    nic_state = state.get('nic') or {}
+    nic_name = nic_state.get('iface')
+    nic_since = nic_state.get('monthly_since')
 
     out = {
         'hostname': socket.gethostname(),
@@ -747,23 +1043,35 @@ def build_report(
         'hy2_instance_id': state.get('hysteria', {}).get('instance_id'),
         'state_created_at': state.get('created_at'),
         'xray_monthly_since': state.get('xray', {}).get('monthly_since'),
+        'nic_iface': nic_name,
+        'nic_monthly_since': nic_since,
         'official_usage': official,
         'online': online_map,
         'tables': {},
+        'nic': {},
     }
 
     if period in ('month', 'both'):
         hy_month = state.get('hysteria', {}).get('monthly', {}).get(target_month, {})
         xr_month = state.get('xray', {}).get('monthly', {}).get(target_month, {})
-        out['tables']['month'] = _build_merged_table(
+        month_table = _build_merged_table(
             hy_month, xr_month, known_hy2_users, aliases, online_map=online_map
         )
+        out['tables']['month'] = month_table
+        nic_m = nic_state.get('monthly', {}).get(target_month)
+        nic_summary = _build_nic_summary(nic_m, month_table['totals']['total'], nic_name, nic_since)
+        if nic_summary is not None:
+            out['nic']['month'] = nic_summary
 
     if period in ('total', 'both'):
         hy_cum = state.get('hysteria', {}).get('cumulative', {})
-        out['tables']['total'] = _build_merged_table(
+        total_table = _build_merged_table(
             hy_cum, live_xray, known_hy2_users, aliases, online_map=online_map
         )
+        out['tables']['total'] = total_table
+        nic_c = nic_state.get('cumulative')
+        if nic_name and nic_c and (nic_c.get('rx', 0) > 0 or nic_c.get('tx', 0) > 0):
+            out['nic']['total'] = _build_nic_summary(nic_c, total_table['totals']['total'], nic_name, nic_since)
 
     return out
 
@@ -774,21 +1082,34 @@ def _fmt_utc(ts: int | None) -> str:
     return dt.datetime.fromtimestamp(int(ts), tz=dt.timezone.utc).strftime('%Y-%m-%d %H:%M UTC')
 
 
-def render_table(title: str, table: dict, note: str = '') -> str:
+def render_table(
+    title: str,
+    table: dict,
+    note: str = '',
+    max_unit: str = 'TiB',
+    nic_summary: dict | None = None,
+) -> str:
     rows = table['rows']
     totals = table['totals']
     show_other = totals.get('other_xray', 0) > 0
-    col_w = max(14, max((len(r['user']) for r in rows), default=10))
+    col_w = max(12, max((len(r['user']) for r in rows), default=10))
     tot_share = '100.0%' if totals['total'] > 0 else '0.0%'
+    fmt = lambda b: format_bytes(b, max_unit=max_unit)
 
     lines = [f'=== {title} ===']
     if note:
         lines.append(f'  {note}')
 
     if show_other:
-        hdr = f'{"User":<{col_w}} {"HY2":>11} {"VMess":>11} {"XHTTP":>11} {"Reality":>11} {"Other":>11} {"Total":>11} {"Share":>7} {"Online":>6}'
+        hdr = (
+            f'{"User":<{col_w}} {"HY2":>11} {"HY2-TX":>11} {"HY2-RX":>11} '
+            f'{"VMess":>11} {"XHTTP":>11} {"Reality":>11} {"Other":>11} {"Total":>11} {"Share":>7} {"Online":>6}'
+        )
     else:
-        hdr = f'{"User":<{col_w}} {"HY2":>11} {"VMess":>11} {"XHTTP":>11} {"Reality":>11} {"Total":>11} {"Share":>7} {"Online":>6}'
+        hdr = (
+            f'{"User":<{col_w}} {"HY2":>11} {"HY2-TX":>11} {"HY2-RX":>11} '
+            f'{"VMess":>11} {"XHTTP":>11} {"Reality":>11} {"Total":>11} {"Share":>7} {"Online":>6}'
+        )
     sep = '-' * len(hdr)
     lines.append(hdr)
     lines.append(sep)
@@ -797,59 +1118,107 @@ def render_table(title: str, table: dict, note: str = '') -> str:
         on_s = str(r['online']) if r['online'] > 0 else '-'
         if show_other:
             lines.append(
-                f'{r["user"]:<{col_w}} {format_bytes(r["hy2"]):>11} {format_bytes(r["vmess"]):>11} '
-                f'{format_bytes(r["xhttp"]):>11} {format_bytes(r["reality"]):>11} '
-                f'{format_bytes(r["other_xray"]):>11} {format_bytes(r["total"]):>11} '
-                f'{r["share_pct"]:6.1f}% {on_s:>6}'
+                f'{r["user"]:<{col_w}} {fmt(r["hy2"]):>11} {fmt(r["hy2_tx"]):>11} {fmt(r["hy2_rx"]):>11} '
+                f'{fmt(r["vmess"]):>11} {fmt(r["xhttp"]):>11} {fmt(r["reality"]):>11} '
+                f'{fmt(r["other_xray"]):>11} {fmt(r["total"]):>11} {r["share_pct"]:6.1f}% {on_s:>6}'
             )
         else:
             lines.append(
-                f'{r["user"]:<{col_w}} {format_bytes(r["hy2"]):>11} {format_bytes(r["vmess"]):>11} '
-                f'{format_bytes(r["xhttp"]):>11} {format_bytes(r["reality"]):>11} '
-                f'{format_bytes(r["total"]):>11} {r["share_pct"]:6.1f}% {on_s:>6}'
+                f'{r["user"]:<{col_w}} {fmt(r["hy2"]):>11} {fmt(r["hy2_tx"]):>11} {fmt(r["hy2_rx"]):>11} '
+                f'{fmt(r["vmess"]):>11} {fmt(r["xhttp"]):>11} {fmt(r["reality"]):>11} '
+                f'{fmt(r["total"]):>11} {r["share_pct"]:6.1f}% {on_s:>6}'
             )
 
     lines.append(sep)
     on_tot = str(totals['online']) if totals['online'] > 0 else '-'
     if show_other:
         lines.append(
-            f'{"TOTAL":<{col_w}} {format_bytes(totals["hy2"]):>11} {format_bytes(totals["vmess"]):>11} '
-            f'{format_bytes(totals["xhttp"]):>11} {format_bytes(totals["reality"]):>11} '
-            f'{format_bytes(totals["other_xray"]):>11} {format_bytes(totals["total"]):>11} '
-            f'{tot_share:>7} {on_tot:>6}'
+            f'{"TOTAL":<{col_w}} {fmt(totals["hy2"]):>11} {fmt(totals["hy2_tx"]):>11} {fmt(totals["hy2_rx"]):>11} '
+            f'{fmt(totals["vmess"]):>11} {fmt(totals["xhttp"]):>11} {fmt(totals["reality"]):>11} '
+            f'{fmt(totals["other_xray"]):>11} {fmt(totals["total"]):>11} {tot_share:>7} {on_tot:>6}'
         )
     else:
         lines.append(
-            f'{"TOTAL":<{col_w}} {format_bytes(totals["hy2"]):>11} {format_bytes(totals["vmess"]):>11} '
-            f'{format_bytes(totals["xhttp"]):>11} {format_bytes(totals["reality"]):>11} '
-            f'{format_bytes(totals["total"]):>11} {tot_share:>7} {on_tot:>6}'
+            f'{"TOTAL":<{col_w}} {fmt(totals["hy2"]):>11} {fmt(totals["hy2_tx"]):>11} {fmt(totals["hy2_rx"]):>11} '
+            f'{fmt(totals["vmess"]):>11} {fmt(totals["xhttp"]):>11} {fmt(totals["reality"]):>11} '
+            f'{fmt(totals["total"]):>11} {tot_share:>7} {on_tot:>6}'
         )
 
     lines.append(
-        f'  Proxy sum: {format_bytes(totals["total"])} (est. ~2x bilateral ISP billing: {format_bytes(totals["total"] * 2)})'
+        f'  Proxy sum: {fmt(totals["total"])} (est. ~2x bilateral ISP billing: {fmt(totals["total"] * 2)})'
     )
+    if totals['hy2'] > 0:
+        hy2_ratio = (totals['hy2_tx'] / float(totals['hy2_rx'])) if totals['hy2_rx'] > 0 else None
+        ratio_s = f'{hy2_ratio:.2f}x' if hy2_ratio is not None else 'n/a'
+        lines.append(
+            f'  HY2 direction: TX {fmt(totals["hy2_tx"])} / RX {fmt(totals["hy2_rx"])} (TX/RX: {ratio_s})'
+        )
+    if nic_summary is not None:
+        tx_rx_s = f'{nic_summary["tx_rx_ratio"]:.2f}x' if nic_summary['tx_rx_ratio'] is not None else 'n/a'
+        nic_line = (
+            f'  NIC ({nic_summary["iface"]}) delta: {fmt(nic_summary["total"])} '
+            f'(RX {fmt(nic_summary["rx"])} + TX {fmt(nic_summary["tx"])}, TX/RX: {tx_rx_s})'
+        )
+        if nic_summary['overhead_ratio'] is not None:
+            sign = '+' if nic_summary['unaccounted_bytes'] >= 0 else '-'
+            nic_line += (
+                f' | NIC / 2x Proxy: {nic_summary["overhead_ratio"]:.2f}x '
+                f'({sign}{abs(nic_summary["unaccounted_pct"]):.1f}%, '
+                f'{sign}{fmt(abs(nic_summary["unaccounted_bytes"]))} overhead; '
+                f'{nic_summary["nic_to_proxy_ratio"]:.2f}x proxy)'
+            )
+        lines.append(nic_line)
     return '\n'.join(lines)
 
 
-def format_report_text(report: dict) -> str:
+def format_report_text(report: dict, prefer_gib: bool = False) -> str:
+    table_unit = 'GiB' if prefer_gib else 'TiB'
     lines = [
         f'VPS User Traffic Report | host={report["hostname"]} | time={_fmt_utc(report["generated_at"])}',
         f'HY2 trafficStats: {"enabled (" + str(report["hy2_listen"]) + ")" if report["hy2_enabled"] else "DISABLED"}',
     ]
     off = report.get('official_usage')
     if off:
-        lines.append(
-            f'RackNerd Official Monthly Meter: {format_bytes(off["used"])} / {format_bytes(off["total"])} '
-            f'({off["percent"]:.1f}% used, {format_bytes(off["remaining"])} remaining; checked {_fmt_utc(off["checked_at"])})'
-        )
+        stale_tag = ' [STALE >30m]' if off.get('stale') else ''
+        if off.get('rollover_pending'):
+            lines.append(
+                f'RackNerd Official Monthly Meter: [ROLLOVER PENDING - provider still on {off.get("month")}, '
+                f'awaiting {report["month"]} reset; checked {_fmt_utc(off["checked_at"])}]{stale_tag}'
+            )
+        elif off.get('month_match') is False:
+            lines.append(
+                f'RackNerd Official Monthly Meter: [STALE / MONTH MISMATCH - usage.json month={off.get("month")} '
+                f'!= report month={report["month"]}; checked {_fmt_utc(off["checked_at"])}]{stale_tag}'
+            )
+        else:
+            # Always display official RackNerd meter in GiB-capped units (e.g. 3000.00 GiB, never confusing 2.93 TiB)
+            lines.append(
+                f'RackNerd Official Monthly Meter: {format_bytes(off["used"], max_unit="GiB")} / '
+                f'{format_bytes(off["total"], max_unit="GiB")} '
+                f'({off["percent"]:.1f}% used, {format_bytes(off["remaining"], max_unit="GiB")} remaining; '
+                f'checked {_fmt_utc(off["checked_at"])}){stale_tag}'
+            )
     lines.append('')
 
+    month_start = utc_month_start_ts(report['month'])
     if 'month' in report['tables']:
+        created = report.get('state_created_at')
+        xr_since = report.get('xray_monthly_since')
+        hy2_label_ts = max(created, month_start) if (created and month_start) else (created or month_start)
+        xr_label_ts = max(xr_since, month_start) if (xr_since and month_start) else (xr_since or month_start)
         note = (
-            f'UTC month {report["month"]} | HY2 tracked since {_fmt_utc(report["state_created_at"])}; '
-            f'3x-ui monthly delta since {_fmt_utc(report["xray_monthly_since"])}'
+            f'UTC month {report["month"]} | HY2 tracked since {_fmt_utc(hy2_label_ts)}; '
+            f'3x-ui monthly delta since {_fmt_utc(xr_label_ts)}'
         )
-        lines.append(render_table(f'Monthly ({report["month"]} UTC)', report['tables']['month'], note=note))
+        lines.append(
+            render_table(
+                f'Monthly ({report["month"]} UTC)',
+                report['tables']['month'],
+                note=note,
+                max_unit=table_unit,
+                nic_summary=(report.get('nic') or {}).get('month'),
+            )
+        )
         lines.append('')
 
     if 'total' in report['tables']:
@@ -857,7 +1226,15 @@ def format_report_text(report: dict) -> str:
             f'HY2 persistent cumulative since {_fmt_utc(report["state_created_at"])} + '
             f'3x-ui live cumulative (all-time client_traffics)'
         )
-        lines.append(render_table('Cumulative (HY2 Persistent + 3x-ui All-Time)', report['tables']['total'], note=note))
+        lines.append(
+            render_table(
+                'Cumulative (HY2 Persistent + 3x-ui All-Time)',
+                report['tables']['total'],
+                note=note,
+                max_unit=table_unit,
+                nic_summary=(report.get('nic') or {}).get('total'),
+            )
+        )
 
     return '\n'.join(lines).rstrip() + '\n'
 
@@ -872,10 +1249,11 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument('--aliases', default=os.environ.get('VPS_TRAFFIC_ALIASES', DEFAULT_ALIASES_FILE))
     parser.add_argument('--usage-json', default=os.environ.get('VPS_USAGE_JSON', ''))
     parser.add_argument('--service', default=os.environ.get('HY2_SERVICE', DEFAULT_HY2_SERVICE))
+    parser.add_argument('--nic', default=os.environ.get('VPS_TRAFFIC_NIC', ''), help='Override WAN NIC name (e.g. eth0)')
 
     sub = parser.add_subparsers(dest='command')
 
-    p_col = sub.add_parser('collect', help='Poll Hysteria2 trafficStats and 3x-ui DB and persist deltas.')
+    p_col = sub.add_parser('collect', help='Poll Hysteria2 trafficStats, 3x-ui DB, and NIC deltas.')
     p_col.add_argument('--quiet', action='store_true', help='Suppress non-fatal stderr warnings and stdout.')
     p_col.add_argument('--json', action='store_true', help='Output collection result as JSON.')
 
@@ -883,12 +1261,14 @@ def build_parser() -> argparse.ArgumentParser:
     p_rep.add_argument('--period', choices=('month', 'total', 'both'), default=argparse.SUPPRESS)
     p_rep.add_argument('--month', default=argparse.SUPPRESS, help='Specific UTC month (YYYY-MM), implies monthly view.')
     p_rep.add_argument('--no-collect', action='store_true', default=argparse.SUPPRESS, help='Skip live poll before reporting.')
+    p_rep.add_argument('--gib', action='store_true', default=argparse.SUPPRESS, help='Display table totals in GiB instead of TiB.')
     p_rep.add_argument('--json', action='store_true', default=argparse.SUPPRESS, help='Output machine-readable JSON.')
 
     # Convenience flags when invoked as vps-traffic-report without explicit subcommand
     parser.add_argument('--period', choices=('month', 'total', 'both'), default='both')
     parser.add_argument('--month', default=None)
     parser.add_argument('--no-collect', action='store_true')
+    parser.add_argument('--gib', action='store_true')
     parser.add_argument('--json', action='store_true')
     return parser
 
@@ -903,6 +1283,7 @@ def main(argv: list[str] | None = None) -> int:
     state_dir = Path(args.state_dir)
     aliases = Path(args.aliases) if args.aliases else None
     usage_json = Path(args.usage_json) if args.usage_json else None
+    nic_iface = args.nic or None
 
     if cmd == 'collect':
         res = collect_once(
@@ -911,12 +1292,14 @@ def main(argv: list[str] | None = None) -> int:
             state_dir,
             service_name=args.service,
             quiet=args.quiet,
+            nic_iface=nic_iface,
         )
         if args.json:
             print(json.dumps({
                 'month': res['month'],
                 'hy2_deltas': res['hy2_deltas'],
                 'xray_deltas': res['xray_deltas'],
+                'nic_delta': res['nic_delta'],
                 'hy2_error': res['hy2_error'],
                 'xray_error': res['xray_error'],
             }, ensure_ascii=False))
@@ -924,7 +1307,8 @@ def main(argv: list[str] | None = None) -> int:
             print(
                 f'Collected {res["month"]}: '
                 f'hy2_users_updated={len(res["hy2_deltas"])}, '
-                f'xray_clients_updated={len(res["xray_deltas"])}'
+                f'xray_clients_updated={len(res["xray_deltas"])}, '
+                f'nic_delta={res["nic_delta"]}'
             )
         return 0
 
@@ -939,11 +1323,12 @@ def main(argv: list[str] | None = None) -> int:
         month=args.month,
         do_collect=not args.no_collect,
         service_name=args.service,
+        nic_iface=nic_iface,
     )
     if args.json:
         print(json.dumps(rep, ensure_ascii=False, indent=2))
     else:
-        sys.stdout.write(format_report_text(rep))
+        sys.stdout.write(format_report_text(rep, prefer_gib=bool(args.gib)))
     return 0
 
 

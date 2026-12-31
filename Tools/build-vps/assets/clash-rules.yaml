@@ -1,4 +1,7 @@
 # Merge into clash-nodes.yaml.template for automatic regional split routing.
+# Replace <NODE_DOMAIN> with your actual subscription/node domain (and prepend
+# IP-CIDR,<SERVER_IPV4>/32,DIRECT,no-resolve + IP-CIDR6,<SERVER_IPV6>/128,DIRECT,no-resolve
+# unless <SERVER_IPV4> is GFW-blocked).
 # Also add these rule-set entries to dns.nameserver-policy and dns.fake-ip-filter
 # (keep "+.local": [rcode://name_error] FIRST — never use "system" under Linux TUN —
 # and keep "+.googleapis.cn" ahead of "rule-set:domestic-domain" and "+.cn"):
@@ -53,22 +56,49 @@ rule-providers:
     url: https://raw.githubusercontent.com/MetaCubeX/meta-rules-dat/meta/geo/geoip/cn.mrs
 
 rules:
+  # Domestic DNS upstreams, NTP, own node/subscription domain, and P2P VPN/remote-desktop control
   - IP-CIDR,223.5.5.5/32,DIRECT,no-resolve
   - IP-CIDR,1.12.12.12/32,DIRECT,no-resolve
   - IP-CIDR,119.29.29.29/32,DIRECT,no-resolve
+  - DOMAIN-SUFFIX,<NODE_DOMAIN>,DIRECT
   - DST-PORT,123,DIRECT
   - DST-PORT,9993,DIRECT
   - SRC-PORT,9993,DIRECT
+  - DOMAIN-SUFFIX,zerotier.com,DIRECT
+  - DOMAIN-SUFFIX,rustdesk.com,DIRECT
+  - DST-PORT,21115-21119,DIRECT
+  - DOMAIN-SUFFIX,easytier.top,DIRECT
+  - DOMAIN-SUFFIX,easytier.cn,DIRECT
+  # WeChat domains + Tencent CDN bare-IP ASN fallback
   - DOMAIN-SUFFIX,weixin.qq.com,DIRECT
   - DOMAIN-SUFFIX,wechat.com,DIRECT
   - DOMAIN-SUFFIX,qpic.cn,DIRECT
   - DOMAIN-SUFFIX,qlogo.cn,DIRECT
   - IP-ASN,132203,DIRECT,no-resolve
   - IP-ASN,139341,DIRECT,no-resolve
+  # Private LAN domains and CIDRs
   - RULE-SET,private-domain,DIRECT
   - RULE-SET,private-address,DIRECT,no-resolve
+  # China-ROM Google Play fix: keep googleapis.cn on PROXY ahead of domestic-domain
   - AND,((NETWORK,UDP),(DST-PORT,443),(DOMAIN-SUFFIX,googleapis.cn)),REJECT
   - DOMAIN-SUFFIX,googleapis.cn,PROXY
+  # Mainland-reachable mirrors & bulk CDNs ahead of foreign-domain (prevent metered quota burn)
+  - DOMAIN-SUFFIX,hf-mirror.com,DIRECT
+  - DOMAIN-SUFFIX,steamcontent.com,DIRECT
+  - DOMAIN-SUFFIX,steampowered.com,DIRECT
+  - DOMAIN-SUFFIX,steamstatic.com,DIRECT
+  - DOMAIN-SUFFIX,steamserver.net,DIRECT
+  - DOMAIN-SUFFIX,cdn-apple.com,DIRECT
+  - DOMAIN-SUFFIX,mzstatic.com,DIRECT
+  - DOMAIN-SUFFIX,swdist.apple.com,DIRECT
+  - DOMAIN-SUFFIX,icloud-content.com,DIRECT
+  - DOMAIN-SUFFIX,onedrive.live.com,DIRECT
+  - DOMAIN-SUFFIX,onedrive.com,DIRECT
+  - DOMAIN-SUFFIX,sharepoint.com,DIRECT
+  - DOMAIN-SUFFIX,windowsupdate.com,DIRECT
+  - DOMAIN-SUFFIX,update.microsoft.com,DIRECT
+  - DOMAIN-SUFFIX,delivery.mp.microsoft.com,DIRECT
+  # Regional split routing + proxy-only QUIC (UDP/443) rejection
   - RULE-SET,domestic-domain,DIRECT
   - AND,((NETWORK,UDP),(DST-PORT,443),(RULE-SET,foreign-domain)),REJECT
   - RULE-SET,foreign-domain,PROXY

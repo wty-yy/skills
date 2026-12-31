@@ -13,13 +13,18 @@ using the skill.
 ## Ordered routing policy
 
 The fragment implements this ordered policy:
-1. VPS own IPv4/IPv6 (`<SERVER_IPV4>/32`, `<SERVER_IPV6>/128`, `no-resolve`),
-   domestic encrypted DNS upstreams (`223.5.5.5/32`, `1.12.12.12/32`,
-   `119.29.29.29/32`, `no-resolve`), NTP (`DST-PORT,123`), and standard ZeroTier
-   UDP/TCP (`DST-PORT,9993`, `SRC-PORT,9993`) go `DIRECT` so direct SSH to the
-   VPS and cold-start DNS never hairpin through the proxy, local clock sync
-   stays accurate for VMess AEAD's ±90s window, and ZeroTier P2P control/data
-   planes stay off `MATCH,PROXY`.
+1. VPS own IPv4/IPv6 (`<SERVER_IPV4>/32` unless IPv4 is GFW-blocked,
+   `<SERVER_IPV6>/128`, `no-resolve`), domestic encrypted DNS upstreams
+   (`223.5.5.5/32`, `1.12.12.12/32`, `119.29.29.29/32`, `no-resolve`), own
+   node/subscription domain (`DOMAIN-SUFFIX,<NODE_DOMAIN>,DIRECT`), NTP
+   (`DST-PORT,123`), and P2P VPN / remote-desktop control planes — ZeroTier
+   (`DST-PORT,9993`, `SRC-PORT,9993`, `DOMAIN-SUFFIX,zerotier.com`), RustDesk
+   (`DOMAIN-SUFFIX,rustdesk.com`, `DST-PORT,21115-21119`), and EasyTier
+   (`DOMAIN-SUFFIX,easytier.top`, `DOMAIN-SUFFIX,easytier.cn`) — go `DIRECT` so
+   SSH, subscription refreshes, clock sync, and mesh/remote-desktop control
+   never hairpin through `PROXY` (putting domains only in `fake-ip-filter` /
+   `nameserver-policy` is NOT enough, because `sniffer.override-destination:
+   true` restores the domain and matches `foreign-domain` or `MATCH,PROXY`).
 2. WeChat traffic goes direct via WeChat domain suffixes (`weixin.qq.com`,
    `wechat.com`, `qpic.cn`, `qlogo.cn`) and Tencent CDN `IP-ASN` fallbacks
    (`132203`, `139341`, `no-resolve`).
@@ -30,15 +35,25 @@ The fragment implements this ordered policy:
    (`rr*---sn-2x3e*.xn--ngstr-lra8j.com`) over `DIRECT` and then stall when
    `foreign-domain` forwards those domestic GGC connections through an overseas
    proxy.
-5. Chinese domains go direct.
-6. Proxied QUIC (`UDP/443`) to known non-Chinese domains is rejected (`REJECT`)
+5. Mainland-reachable mirrors and bulk CDNs go `DIRECT` **ahead of
+   `foreign-domain`** so multi-GB downloads never burn metered VPS quota at 2×
+   bilateral billing: Chinese HuggingFace mirror (`hf-mirror.com` — absent from
+   `domestic-domain.mrs` and otherwise caught by `MATCH,PROXY` because
+   `domestic-address` uses `,no-resolve`), Steam CDN (`steamcontent.com`,
+   `steampowered.com`, `steamstatic.com`, `steamserver.net`), Apple/iCloud CN
+   (`cdn-apple.com`, `mzstatic.com`, `swdist.apple.com`, `icloud-content.com`),
+   and OneDrive/Microsoft update CDN (`onedrive.live.com`, `onedrive.com`,
+   `sharepoint.com`, `windowsupdate.com`, `update.microsoft.com`,
+   `delivery.mp.microsoft.com`).
+6. Chinese domains (`domestic-domain`) go direct.
+7. Proxied QUIC (`UDP/443`) to known non-Chinese domains is rejected (`REJECT`)
    so browsers fall back instantaneously to HTTP/2 over TCP (avoiding
    QUIC-over-TCP and QUIC-over-QUIC double congestion control).
-7. Known non-Chinese domains use `PROXY`.
-8. Other Chinese destination addresses (`domestic-address`, `no-resolve`) go direct.
-9. Remaining unmatched QUIC (`UDP/443`) is rejected (`REJECT`) ahead of
-   `MATCH,PROXY`.
-10. Unmatched traffic uses `PROXY`.
+8. Known non-Chinese domains (`foreign-domain`) use `PROXY`.
+9. Other Chinese destination addresses (`domestic-address`, `no-resolve`) go direct.
+10. Remaining unmatched QUIC (`UDP/443`) is rejected (`REJECT`) ahead of
+    `MATCH,PROXY`.
+11. Unmatched traffic uses `PROXY`.
 
 Domain rules alone do not catch WeChat image uploads/downloads that connect to
 bare Tencent IPs, so keep the `IP-ASN` rules (`132203`, `139341`, `no-resolve`)
@@ -49,21 +64,28 @@ overseas Tencent Cloud IPs, so bare-IP connections to those non-WeChat hosts
 will also go direct.
 
 `IP-ASN` requires `GeoLite2-ASN.mmdb` / `ASN.mmdb` in the Mihomo home directory
-(bundled in Clash Verge Rev). `assets/clash-nodes.yaml.template` sets
-`geodata-mode: true`, `geodata-loader: standard`, `geo-auto-update: true`,
-`geo-update-interval: 168`, and `geox-url.asn` so standalone Mihomo clients
-fetch and refresh it automatically; omit the `IP-ASN` lines only if a target
-client lacks ASN database support.
+(bundled in Clash Verge Rev / `clash-verge-tui`, or fetched once automatically
+on first run). Because this ruleset uses `.mrs` `RULE-SET` providers and **zero**
+`GEOIP`/`GEOSITE` rules, `assets/clash-nodes.yaml.template` sets
+**`geodata-mode: false`** and **`geo-auto-update: false`** — eliminating
+`~27.5 MiB/week/device` (`geoip.dat` + `geosite.dat` + `Country.mmdb`, `~2–3
+GiB/month` across multi-user fleets) of wasted weekly downloads over `PROXY`
+and unused RAM. Omit the `IP-ASN` lines only if a target client lacks ASN
+database support.
 
-**Why `find-process-mode: off` and no default `PROCESS-NAME` rules**: Measured
-nanosecond rule evaluation on Linux desktops shows that `find-process-mode:
-strict` paired with `PROCESS-NAME` rules walks `/proc/*/fd/*` on **every** new
-connection, adding **`11.4–12.5 ms` per connection** (`99.95%` of total rule
-evaluation time, vs `~2–6 µs` for all remaining rules combined). Relying on
-WeChat's domains + Tencent `IP-ASN` rules with `find-process-mode: off` delivers
-**>2,000x faster rule matching** across Linux, macOS, Windows, and routers. Add
-platform-specific `PROCESS-NAME` rules only via a local client override when a
-bare-IP app genuinely cannot be matched by domain or ASN.
+**Why `find-process-mode: 'off'` (quoted!) and no default `PROCESS-NAME` rules**:
+Measured nanosecond rule evaluation on Linux desktops shows that
+`find-process-mode: strict` paired with `PROCESS-NAME` rules walks
+`/proc/*/fd/*` on **every** new connection, adding **`11.4–12.5 ms` per
+connection** (`99.95%` of total rule evaluation time, vs `~2–6 µs` for all
+remaining rules combined). Relying on WeChat's domains + Tencent `IP-ASN` rules
+with `find-process-mode: 'off'` delivers **>2,000x faster rule matching**
+across Linux, macOS, Windows, and routers. **YAML 1.1 quoting trap**: always
+quote `'off'` — unquoted `find-process-mode: off` is parsed by PyYAML
+(`yaml.safe_load`) as boolean `False`, which breaks Python profile generators
+and fails `mihomo -t`. Add platform-specific `PROCESS-NAME` rules only via a
+local client override when a bare-IP app genuinely cannot be matched by domain
+or ASN.
 
 Rules are first-match wins. Keep explicit user overrides before broad regional
 rules. This baseline does not claim a separate classification for every service.
@@ -86,24 +108,47 @@ Ask for service-specific exceptions only when they matter to the user's task.
   `.local` instantaneously, and route `+.lan` / `rule-set:private-domain` to
   fast direct resolvers (`[223.5.5.5#DIRECT, 119.29.29.29#DIRECT]` in shared
   profiles, or the local gateway IP in a single-LAN client override).
-- **`dns.ipv6: false` + `fake-ip-ttl: 300`**: Setting `dns.ipv6: false` while
-  keeping top-level `ipv6: true` preserves IPv6 proxy dialing (`*-HY2-IPv6`,
-  `*-IPv6-Direct`) and VPS IPv6 exits, while preventing Clash Verge Rev v2.5+'s
-  auto-injected `fake-ip-range6: 2001:2::0/64` from synthesizing phantom `AAAA`
-  records for IPv4-only UDP apps (such as RustDesk) or causing Fake-IP/Real-IP
-  CNAME split-brain. Setting `fake-ip-ttl: 300` (instead of Mihomo's default `1`
-  or `60`) raises OS DNS cache hit rate (`systemd-resolved` / Windows DNS
-  Client) and eliminates repeated cold lookups.
+- **`dns.ipv6: false` + `fake-ip-ttl: 300` (and Clash Verge Rev 2.6.0 `Script.js`
+  fix)**: Setting `dns.ipv6: false` while keeping top-level `ipv6: true`
+  preserves IPv6 proxy dialing (`*-HY2-IPv6`, `*-Direct-IPv6`) and VPS IPv6
+  exits, while preventing Clash Verge Rev's auto-injected
+  `fake-ip-range6: 2001:2::0/64` from synthesizing phantom `AAAA` records for
+  IPv4-only apps or causing Fake-IP/Real-IP split-brain. **Clash Verge Rev
+  2.6.0 caveat**: its built-in merge overwrites `dns.ipv6: false` back to
+  `true` and re-injects `fake-ip-range6: 2001:2::0/64` whenever top-level
+  `ipv6: true` is present in `config.yaml`! Enforce it in Clash Verge Rev's
+  global Enhancement `Script.js` (which executes *after* built-in merge):
+  ```js
+  function main(config) {
+    if (config.dns) {
+      config.dns.ipv6 = false;
+      delete config.dns['fake-ip-range6'];
+    }
+    return config;
+  }
+  ```
+  Setting `fake-ip-ttl: 300` (instead of Mihomo's default `1` or `60`) raises
+  OS DNS cache hit rate (`systemd-resolved` / Windows DNS Client) and
+  eliminates repeated cold lookups.
 - **Multi-label `fake-ip-filter` globs + matching `nameserver-policy` `#DIRECT`
-  entries**: Mihomo `*` matches only one DNS label (`ntp.*` fails to match
-  `ntp1.aliyun.com` or `ntp.ubuntu.com`). Use multi-label patterns
-  (`time.*.com`, `ntp.*.com`, `+.ntp.org`, `+.pool.ntp.org`, `stun.*.*`,
-  `stun.*.*.*`, `+.stun.*.*`, `connectivity-check.ubuntu.com`, `+.zerotier.com`,
-  `+.rustdesk.com`). **Critical**: every non-Chinese domain placed in
-  `fake-ip-filter` (NTP, Windows NCSI, STUN, ZeroTier, RustDesk) must **also**
-  appear in `dns.nameserver-policy` pointed at domestic `#DIRECT` DoH —
-  otherwise real-IP queries fall through to default `#PROXY` DNS across the
-  Pacific (`387–2,427 ms` latency + wrong US GeoDNS IPs for NCSI/STUN/ZeroTier).
+  entries + `rules:` bypasses**: Mihomo `*` matches only one DNS label
+  (`ntp.*` fails to match `ntp1.aliyun.com` or `ntp.ubuntu.com`). Use
+  multi-label patterns (`time.*.com`, `ntp.*.com`, `+.ntp.org`,
+  `+.pool.ntp.org`, `stun.*.*`, `stun.*.*.*`, `+.stun.*.*`,
+  `connectivity-check.ubuntu.com`, `+.zerotier.com`, `+.rustdesk.com`,
+  `+.easytier.top`, `+.easytier.cn`). **Critical**: every non-Chinese domain
+  placed in `fake-ip-filter` must **also** appear in `dns.nameserver-policy`
+  pointed at domestic `#DIRECT` DoH (otherwise real-IP queries cross the
+  Pacific via `#PROXY` DNS) **and** have a matching `DIRECT` rule in `rules:`
+  for P2P/remote-desktop services (`zerotier.com`, `rustdesk.com`,
+  `easytier.top`, `easytier.cn`), or `sniffer.override-destination: true` will
+  still route their connections over `PROXY`.
+- **Internal LAN/campus domain resolver note**: Shared remote profiles map
+  `"+.lan"` and `"rule-set:private-domain"` to `[223.5.5.5#DIRECT,
+  119.29.29.29#DIRECT]` to guarantee zero Linux TUN `system` DNS deadlocks, but
+  public DNS returns `NXDOMAIN` for private campus/office domains. On a
+  single-LAN client that resolves internal domains, override those two policy
+  entries locally to the LAN gateway/campus DNS IP (with `#DIRECT`).
 - `proxy-server-nameserver` and `direct-nameserver` use domestic IP-literal DoH
   suffixed with `#DIRECT` (`https://223.5.5.5/dns-query#DIRECT`,
   `https://1.12.12.12/dns-query#DIRECT`). `#DIRECT` combined with the top
@@ -221,15 +266,29 @@ can conflict with local TUN toggles, DNS port bindings, LAN/WSL2/Docker routes,
 or IPv6-disabled hosts. Apply TUN tuning only in the local client's TUN settings
 or Profile Enhancement Script:
 
-- **Recommended Linux desktop local TUN baseline (Mihomo v1.19+ / Linux 6.x + `nftables`)**:
-  Replace default `stack: gvisor` + `mtu: 9000` (which imposes a 64 KiB `rwnd`
-  ceiling, drops domestic throughput ~`24%`, and burns `~22%` CPU at 200 Mbps)
-  with `stack: mixed`, `auto-redirect: true` (kernel `nftables` TCP fast-path),
-  `gso: true`, `gso-max-size: 65536`, `mtu: 1400` (safely below common `1480 B`
-  ISP WAN PMTU), `endpoint-independent-nat: true`, and local
-  `exclude-uid`/`exclude-interface`/`route-exclude-address` for ZeroTier/Docker/LAN.
-  Also note that users who enable Clash Verge Rev's global DNS Override setting
-  must reconcile it with the profile's `dns:` block.
+- **Recommended Linux desktop local TUN & security baseline (Mihomo v1.19+ / Linux 6.x + `nftables`)**:
+  - Keep `allow-lan: false` (or bind `127.0.0.1` / enforce `authentication` +
+    RFC1918 `lan-allowed-ips`) and set a strong random controller `secret` so
+    `*:7890` is never exposed unauthenticated on public campus/ISP IPv6!
+  - Replace default `stack: gvisor` + `mtu: 9000` (which imposes a 64 KiB `rwnd`
+    ceiling, drops domestic throughput ~`24%`, and burns `~22%` CPU at 200 Mbps)
+    with `stack: mixed`, `auto-redirect: true` (kernel `nftables` TCP fast-path),
+    `gso: true`, `gso-max-size: 65536`, `mtu: 1400` (safely below common `1480 B`
+    ISP WAN PMTU), `endpoint-independent-nat: true`, and local
+    `exclude-uid`/`exclude-interface`/`route-exclude-address` for all VPS IPs,
+    ZeroTier/EasyTier hubs & virtual subnets, Docker, and LAN (verify
+    `config.yaml` does not silently overwrite `Merge.yaml`'s
+    `route-exclude-address`).
+  - Apply the Clash Verge Rev 2.6.0 `Script.js` `dns.ipv6 = false` enhancement
+    above so built-in merge does not re-enable `fake-ip-range6: 2001:2::0/64`.
+  - Disable `allow_auto_update` on inactive/retired subscriptions in
+    `profiles.yaml` so the GUI does not poll unused subscriptions every hour.
+  - **`clash-verge-tui` headless server warning**: Clear
+    `workspace-state.json` → `state.overrides.dns` if `clash-verge-tui` injects
+    domestic DoH as default `nameserver` with unproxied `fallback`, which
+    overwrites the profile's `#PROXY` split-DNS and causes 100% GFW DNS
+    poisoning on foreign domains. Also confirm `find-process-mode: 'off'` and
+    `geodata-mode: false` survive into generated `core/config.yaml`.
 
 ## Validation and atomic rollout
 

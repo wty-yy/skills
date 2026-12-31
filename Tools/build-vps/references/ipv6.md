@@ -63,11 +63,12 @@ NDP eviction, and PMTUD blackholes:
    ```
 
 2. **Gate `accept-ra` on observed route provenance**: Inspect `ip -6 route`
-   first. Set `accept-ra: false` in Netplan (and
-   `net.ipv6.conf.<PRIMARY_IFACE>.accept_ra = 0`) only when the default route is
-   explicitly `proto static` and confirmed reachable without Router
-   Advertisements. If the hypervisor supplies the gateway via `proto ra`, keep
-   `accept-ra: true` so static lockdown does not sever IPv6 routing.
+   first. Set `accept-ra: false` explicitly in Netplan (and
+   `net.ipv6.conf.<PRIMARY_IFACE>.accept_ra = 0`) whenever the default route is
+   `proto static` and confirmed reachable without Router Advertisements — do
+   not rely on implicit `networkd` defaults. If the hypervisor supplies the
+   gateway via `proto ra`, keep `accept-ra: true` so static lockdown does not
+   sever IPv6 routing.
 3. **Eliminate boot-time DAD bind races**: Set `net.ipv6.ip_nonlocal_bind = 1`
    in `/etc/sysctl.d/99-proxy-tuning.conf` and order `x-ui.service` with
    `After=network-online.target` / `Wants=network-online.target` (see
@@ -87,8 +88,10 @@ NDP eviction, and PMTUD blackholes:
    low-traffic origin or secondary IPv6 addresses, run a lightweight 60–120s
    systemd timer that emits one ICMPv6 probe per assigned address
    (`ping -6 -c 1 -W 2 -I '<ASSIGNED_IPV6>' '<IPV6_GATEWAY_OR_PUBLIC_TARGET>'`)
-   to keep neighbor entries warm. Deploy `ndppd` only when the provider routes a
-   subnet explicitly requiring proxy-NDP.
+   to keep neighbor entries warm. Add `LogLevelMax=warning` to the oneshot
+   service unit so high-frequency timer runs do not flood `journald` with
+   thousands of routine start/stop lines per day. Deploy `ndppd` only when the
+   provider routes a subnet explicitly requiring proxy-NDP.
 5. **Protect ICMPv6 and clamp MSS for `X25519MLKEM768` PMTUD safety**: IPv6 does
    not permit in-network router fragmentation, and post-quantum Reality
    `X25519MLKEM768` expands TLS `ClientHello` beyond a single 1280–1500B
@@ -96,9 +99,11 @@ NDP eviction, and PMTUD blackholes:
    permit ICMPv6 Types `1, 2, 3, 4, 128, 129, 133, 134, 135, 136` (never block
    Type 2 Packet Too Big or NDP Types 133–136), enable
    `net.ipv4.tcp_mtu_probing = 1` and `net.ipv4.tcp_base_mss = 1024`, and load
-   SYN MSS clamping in its own dedicated table (never `flush ruleset`, so
-   `fail2ban`'s `table inet f2b-table` stays intact; clamp IPv6 proxy MSS to
-   `1360` or `1220` only if empirical probes still hit PMTUD blackholes):
+   SYN MSS clamping in its own dedicated table under `/etc/nftables.d/vps-tuning.nft`
+   included by a non-flushing `/etc/nftables.conf` with `nftables.service`
+   enabled (never `flush ruleset`, so `fail2ban`'s `table inet f2b-table` and
+   `hy2_redirect` stay intact across reboots; clamp IPv6 proxy MSS to `1360` or
+   `1220` only if empirical probes still hit PMTUD blackholes):
 
    ```nft
    # /etc/nftables.d/vps-tuning.nft (validate with: nft -c -f)

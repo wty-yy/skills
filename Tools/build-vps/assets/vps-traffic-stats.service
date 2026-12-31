@@ -5,6 +5,7 @@ After=network-online.target hysteria-server.service x-ui.service
 [Service]
 Type=oneshot
 ExecStart=/usr/local/bin/vps-traffic-stats collect --quiet
+LogLevelMax=warning
 UMask=0077
 NoNewPrivileges=yes
 PrivateTmp=yes

@@ -44,18 +44,26 @@ attempting to solve a challenge through unsupported automation.
 
 Resources:
 - `scripts/subscription_server.py`: zero-dependency standard-library HTTPS server
-  and usage CLI with dual-stack `::` (`IPV6_V6ONLY=0`, automatic IPv4 fallback),
-  off-thread TLS handshakes in a bounded `ThreadPoolExecutor(max_workers=64)`
-  (`request_queue_size=128`, 5s TLS handshake timeout -> 15s HTTP timeout),
-  async background stale-while-revalidate (SWR) usage refresh (`150s` default +
-  exponential backoff + non-fatal startup), HTTP/1.1 Keep-Alive (5s idle,
-  `TCP_NODELAY`, `Connection: close` on 404/503 or >50% active worker load),
-  mtime-cached raw + pre-gzipped YAML with last-known-good fallback, `SIGHUP` +
-  60s mtime zero-downtime certificate/settings reload, graceful `SIGTERM` drain,
-  and stdlib `AF_UNIX` systemd `READY=1`/`WATCHDOG=1` notifications.
+  and usage/alert CLI with dual-stack `::` (`IPV6_V6ONLY=0`, automatic IPv4
+  fallback), backward-compatible per-user `profiles` routing (coexisting with
+  legacy `token` + `clash_config_path`), optional multi-domain
+  `sni_certificates` SNI selection, off-thread TLS handshakes in a bounded
+  `ThreadPoolExecutor(max_workers=64)` (`request_queue_size=128`, 5s TLS
+  handshake timeout -> 15s HTTP timeout), async background stale-while-revalidate
+  (SWR) usage refresh (`150s` default + UTC month-rollover grace guard preventing
+  mislabeled pre-reset bytes + exponential backoff + non-fatal startup),
+  deduplicated proactive webhook alerting (`alerts_state.json` covering quota
+  milestones, 24h burn spikes, cert expiry, VPS `expires_at`, and stale poller
+  outages; Feishu + generic JSON; clean WARNING no-op when unset), HTTP/1.1
+  Keep-Alive (5s idle, `TCP_NODELAY`, `Connection: close` on 404/503 or >50%
+  active worker load), per-profile mtime-cached raw + pre-gzipped YAML with
+  last-known-good fallback, `SIGHUP` + 60s mtime zero-downtime
+  certificate/settings/route reload, graceful `SIGTERM` drain, and stdlib
+  `AF_UNIX` systemd `READY=1`/`WATCHDOG=1` notifications.
 - `assets/subscription-settings.json.template`: backward-compatible settings
-  template (`usage_refresh_interval` and `update_interval_hours` are optional
-  and default to `150` and `1`).
+  template (`usage_refresh_interval` defaults to `150`, `update_interval_hours`
+  defaults to **`24`**, plus optional `profiles`, `clash_config_path`,
+  `sni_certificates`, and `alert_*` keys).
 - `assets/racknerd-subscription.service`: hardened `Type=notify` systemd unit
   with `WatchdogSec=60s`, `Restart=always`, `User=racknerd-sub`,
   `Group=racknerd-sub`, `SupplementaryGroups=tls-cert`,
@@ -106,12 +114,58 @@ After placement, run `systemctl daemon-reload`, `systemctl enable --now racknerd
 and verify `systemctl status racknerd-subscription` reports `active (running)`
 with `ss -tlnp | grep 2087` showing dual-stack `*:2087` / `[::]:2087`.
 
-Query official counters from inside the VPS (using unique temp files + `fsync`,
-safe alongside the running daemon):
+Query official counters (or run a one-shot proactive alert check) from inside
+the VPS (using unique temp files + `fsync`, safe alongside the running daemon):
 
 ```bash
 sudo -u racknerd-sub python3 -B /usr/local/lib/racknerd-subscription/subscription_server.py --usage
+sudo -u racknerd-sub python3 -B /usr/local/lib/racknerd-subscription/subscription_server.py --check-alerts
 ```
+
+### Multi-user isolated subscriptions (`profiles`) and proactive alerting
+
+For multi-user VPSes, **never** distribute one shared `clash.yaml` containing
+all users' UUIDs and Hysteria2 passwords — shared multi-user subscriptions leak
+cross-user credentials and cause N× simultaneous HY2 probe storms on every
+client reload. Use the optional `profiles` mapping in `settings.json` (which
+coexists backward-compatibly with legacy `token` + `clash_config_path`, or can
+replace top-level `token` completely) to issue one random URL-safe token per
+user pointing at `/etc/racknerd-subscription/users/<user>.yaml`:
+
+```json
+{
+  "profiles": {
+    "<USER_A_TOKEN>": {
+      "path": "users/<user_a>.yaml",
+      "filename": "racknerd_<SERVER_IPV4>_<user_a>.yaml",
+      "title": "racknerd_<SERVER_IPV4>_<user_a>"
+    }
+  },
+  "alert_webhook_url": "https://<WEBHOOK_HOST>/<HOOK_PATH>",
+  "alert_webhook_format": "auto",
+  "alert_thresholds_pct": [50, 70, 80, 90, 95],
+  "alert_daily_gib": 100,
+  "alert_cert_days": 14,
+  "alert_expiry_days": 14
+}
+```
+
+- Every per-user token serves `/sub/<token>/clash.yaml` (and
+  `/sub/<token>/<filename>` when `filename` is set) using constant-time route
+  matching and per-file mtime-cached gzip/raw buffers; `systemctl reload
+  racknerd-subscription` (`SIGHUP`) adds or rotates user tokens with zero
+  downtime.
+- Optional `sni_certificates: {"<host>": {"certificate": "...", "private_key": "..."}}`
+  enables multi-domain SNI selection and automatic mtime reload on `:2087`.
+- **Proactive alerting (`alerts_state.json`, mode `0600`)**: On every usage
+  refresh cycle, `subscription_server.py` evaluates monthly quota thresholds
+  (`50/70/80/90/95%`), rolling 24h burn spikes (`>100 GiB`), TLS certificate
+  expiry (`<14d`, covering both default and `sni_certificates`), VPS
+  `expires_at` (`<14d`), and upstream poller outages (`>30m`). When
+  `alert_webhook_url` is unset/`null`, it logs structured `WARNING` entries
+  and deduplicates cleanly without outbound HTTP calls; when set, it delivers
+  Feishu (`msg_type: text`, auto-detected for `feishu.cn`/`larksuite.com`) or
+  generic JSON payloads without ever blocking HTTP subscription traffic.
 
 The script accepts `RACKNERD_SUB_CONFIG` and `RACKNERD_SUB_DATA` directory
 overrides. Those paths contain task-specific data, not skill resources.
@@ -155,16 +209,18 @@ Choose the certificate strategy matching the deployment's exposure:
      if a 3x-ui upgrade overwrites `Le_ReloadCmd`, `subscription_server.py` also
      auto-reloads changed cert/key files within 60 seconds (deferring cleanly if
      files are mid-write).
-  4. Schedules `systemd-run --on-active=1s systemctl restart x-ui` and restarts
+  4. Schedules `systemd-run --on-active=1s systemctl restart x-ui` (never
+     restarts `x-ui` synchronously in case SSH transits the proxy) and restarts
      `hysteria-server` when active.
-  5. Verifies the live TLS certificate serial on every listening HTTPS port
+  5. Verifies the live TLS certificate serial on every listening HTTPS/QUIC
+     service (`racknerd-subscription`, `x-ui`, and `hysteria-server`) matches
+     `/etc/tls-certs/racknerd-sub/fullchain.pem`.
 - **Alternative (100% Cloudflare-proxied HTTPS + Reality only, omitting Hysteria2)**:
   Issue a free **15-year Cloudflare Origin CA wildcard** covering `*.<NODE_DOMAIN>`
   and `<NODE_DOMAIN>` under SSL/TLS `Full (strict)`. Install to
   `/etc/tls-certs/racknerd-sub/{fullchain,privkey}.pem` (`0644`/`0640 root:tls-cert`).
   This eliminates 60-day ACME renewal risk and port-80 exposure. (Note: Origin CA
   certs are trusted only by Cloudflare edges, not direct Hysteria2 or non-CF HTTPS clients.)
-     matches `/etc/tls-certs/racknerd-sub/fullchain.pem`.
 
 ## Download semantics
 
@@ -177,8 +233,17 @@ upstream API during normal warm operation:
   while continuing to serve same-month cached usage up to one hour old, marked
   `stale` with `Warning: 110`. Startup is non-fatal if the provider API is
   temporarily down.
-- Never reuse a previous month's result after UTC month rollover; return `503`
-  with `Connection: close` if no usable same-month counters exist.
+- **UTC month-rollover guard (`rollover_grace_seconds`, default `3600`)**: At
+  `00:00 UTC` on the 1st of a new month, RackNerd's SolusVM billing counter may
+  lag several minutes before resetting to `0`. If the API still reports
+  `used >= prior_month_used` within the rollover grace window,
+  `subscription_server.py` keeps the prior month label with
+  `rollover_pending: true` (`X-RackNerd-Usage-Source: rollover-pending`,
+  `Warning: 110`), polls every `60s` until the counter resets, avoids false
+  `503`s at midnight, and never mislabels stale prior-month bytes as the new
+  month (or fires bogus new-month alerts). Outside the rollover grace window,
+  prior-month caches are never served and missing current-month counters return
+  `503` with `Connection: close`.
 - Always return HTTP `200` (not `304`) with `no-store` cache headers so Clash
   Verge Rev reliably refreshes `Subscription-Userinfo` and Cloudflare never
   caches private credentials. Negotiate `Content-Encoding: gzip` + `Vary: Accept-Encoding`
@@ -190,7 +255,7 @@ Send these response headers:
 Subscription-Userinfo: upload=0; download=<USED_BYTES>; total=<TOTAL_BYTES>
 Content-Disposition: attachment; filename=racknerd_<SERVER_IPV4>.yaml
 Profile-Title: racknerd_<SERVER_IPV4>
-Profile-Update-Interval: 1
+Profile-Update-Interval: 24
 Cache-Control: private, no-store, no-cache, max-age=0
 CDN-Cache-Control: no-store
 Cloudflare-CDN-Cache-Control: no-store
@@ -200,8 +265,8 @@ Vary: Accept-Encoding
 RackNerd exposes combined usage, so `download` carries the combined total and
 `upload=0` is not a claim that no upload occurred. All nodes share the same VPS
 quota, including its non-proxy traffic. Do not represent monthly reset as a
-subscription expiration date. The profile update interval is an hourly client
-hint; actual automatic behavior depends on the application.
+subscription expiration date. Keep `update_interval_hours` at `24` (not `1`) so
+clients do not trigger hourly profile reloads and connection bursts.
 
 ## Optional server expiry display
 
@@ -290,13 +355,21 @@ Key properties:
   `hysteria-server` stops, and tracks `MainPID:ExecMainStartTimestampMonotonic`
   so post-restart counters always add cleanly to both UTC monthly (`YYYY-MM`)
   and cumulative buckets without subtraction bugs or double-counting.
-- **Merged per-user visibility**: Opens `/etc/x-ui/x-ui.db` read-only
-  (`mode=ro`), normalizes multi-protocol client emails (`rn<id>-<user>`,
-  `rn<id>-<user>-reality`, `rn<id>-<user>-xhttp`, `racknerd<id>-*`, plus
-  optional `/etc/vps-traffic-stats/aliases.json`), and renders unified monthly
-  and cumulative tables with per-protocol breakdown (`HY2`, `VMess`, `XHTTP`,
-  `Reality`), user share `%`, live HY2 `/online` count, and the RackNerd
-  official monthly meter:
+- **Merged per-user visibility & amplification detection**: Opens
+  `/etc/x-ui/x-ui.db` read-only (`mode=ro`) keyed by `(inbound_id, email)` (so
+  shared emails across distinct inbounds never collide), normalizes
+  multi-protocol client emails (`rn<id>-<user>`, `rn<id>-<user>-reality`,
+  `rn<id>-<user>-xhttp`, `racknerd<id>-*`, plus optional
+  `/etc/vps-traffic-stats/aliases.json`), tracks `/proc/net/dev` WAN NIC
+  monthly deltas safely across reboots, validates `usage.json["month"] ==
+  target_month` (flagging `MONTH MISMATCH`, `ROLLOVER PENDING`, or `STALE >30m`
+  instead of printing wrong-month numbers), displays the official RackNerd
+  meter in GiB (`3000.00 GiB` rather than confusing `2.93 TiB`), clamps the
+  monthly rollover label to `max(created_at, month_start)`, and renders unified
+  tables with per-protocol breakdown (`HY2`, `HY2-TX`, `HY2-RX`, `VMess`,
+  `XHTTP`, `Reality`), `HY2 direction` TX/RX ratio, `NIC / 2x Proxy` overhead
+  ratio (immediately exposing Brutal/retransmit amplification), user share `%`,
+  and live HY2 `/online` count:
 
 ```bash
 systemctl daemon-reload
@@ -304,6 +377,7 @@ systemctl restart hysteria-server.service
 systemctl enable --now vps-traffic-stats.timer
 vps-traffic-report                  # Monthly (UTC) + Cumulative merged table
 vps-traffic-report --period month   # Current UTC month only
+vps-traffic-report --gib            # Display table totals in GiB (matching RackNerd)
 vps-traffic-report --month 2026-12  # Specific historical UTC month
 vps-traffic-report --json           # Machine-readable JSON
 ```
@@ -311,21 +385,31 @@ vps-traffic-report --json           # Machine-readable JSON
 ### Nightly SQLite online backup and config snapshot
 
 Run a daily `systemd.timer` writing to `/var/backups/vps-control/` (`0700 root:root`,
-14-day rolling retention). Use `sqlite3` CLI when installed, or Python's stdlib
-`sqlite3` online `.backup()` API on minimal Ubuntu/Debian hosts lacking the
-`sqlite3` package:
+14-day rolling retention). Prune stale `clash.yaml.bak.*` copies inside
+`/etc/racknerd-subscription/` (retain only live `clash.yaml` / `users/*.yaml`
+and `clash.yaml.prev` so backups do not clone redundant secret sprawl),
+checkpoint/truncate `x-ui.db-wal` (`PRAGMA wal_checkpoint(TRUNCATE);`), include
+`/etc/hysteria`, `/var/lib/vps-traffic-stats/state.json`, and `/etc/nftables*`
+(plus `/etc/nftables.d` and `/root/.acme.sh` when present), and sync encrypted
+archives off-box so backups remain recoverable if the provider suspends the VPS:
 
 ```bash
 STAMP=$(date -u +%Y%m%dT%H%M%SZ)
 DST="/var/backups/vps-control/${STAMP}"
 install -d -m 0700 "$DST"
 if command -v sqlite3 >/dev/null 2>&1; then
+  sqlite3 -cmd '.timeout 5000' /etc/x-ui/x-ui.db "PRAGMA wal_checkpoint(TRUNCATE);" >/dev/null
   sqlite3 -cmd '.timeout 5000' /etc/x-ui/x-ui.db ".backup '${DST}/x-ui.db'"
   sqlite3 "${DST}/x-ui.db" "PRAGMA integrity_check;" | grep -qx ok
 else
   python3 -B -c "
 import os, sqlite3, sys
 dst = sys.argv[1]
+w = sqlite3.connect('/etc/x-ui/x-ui.db', timeout=5.0)
+try:
+    w.execute('PRAGMA wal_checkpoint(TRUNCATE);')
+finally:
+    w.close()
 src = sqlite3.connect('file:/etc/x-ui/x-ui.db?mode=ro', uri=True, timeout=5.0)
 out = sqlite3.connect(dst)
 try:
@@ -340,18 +424,25 @@ assert rows == [('ok',)], f'integrity_check failed: {rows}'
 " "${DST}/x-ui.db"
 fi
 cp -a /etc/racknerd-subscription /usr/local/x-ui/bin/config.json /etc/netplan /etc/sysctl.d "$DST/"
-[ -f /etc/hysteria/config.yaml ] && cp -a /etc/hysteria/config.yaml "$DST/hysteria-config.yaml"
+[ -d /etc/hysteria ] && cp -a /etc/hysteria "$DST/hysteria"
 [ -f /var/lib/vps-traffic-stats/state.json ] && cp -a /var/lib/vps-traffic-stats/state.json "$DST/vps-traffic-state.json"
+[ -f /etc/nftables.conf ] && cp -a /etc/nftables.conf "$DST/"
+[ -d /etc/nftables.d ] && cp -a /etc/nftables.d "$DST/"
 find /var/backups/vps-control -mindepth 1 -maxdepth 1 -type d -mtime +14 -exec rm -rf {} +
 ```
 
 ### 5-minute self-health and drift detection timer
 
-Run a lightweight `systemd.timer` (`OnUnitActiveSec=5min`, bounded self-healing
-only — never auto-edit Netplan, firewall rules, or `x-ui.db`):
+Run a lightweight `systemd.timer` (`OnUnitActiveSec=5min`, with
+**`LogLevelMax=warning`** in `[Service]` and silent routine success — no
+`Health OK` stdout — bounded self-healing only; never auto-edit Netplan,
+firewall rules, or `x-ui.db`; **never** use `printf ... | grep -q` under
+`set -euo pipefail`, always use `grep -qx ... <<< ...` to prevent SIGPIPE
+false triggers!):
 
 - **Kernel & IPv6**: Assert `net.ipv4.tcp_congestion_control == bbr` and active
-  root qdisc is `fq` (auto-run `tc qdisc replace dev <PRIMARY_IFACE> root fq` if
+  root qdisc is `fq` with `flow_limit 2000p` (auto-run
+  `tc qdisc replace dev <PRIMARY_IFACE> root fq limit 20000 flow_limit 2000` if
   reverted). Verify all assigned global IPv6 addresses are present (non-tentative)
   and pass outbound IPv6 check.
 - **Listeners, HY2 & TLS**: Verify `x-ui`, child `xray`, and `racknerd-subscription`
@@ -361,17 +452,20 @@ only — never auto-edit Netplan, firewall rules, or `x-ui.db`):
   `vps-traffic-stats.timer` is active, and `nft list table inet hy2_redirect` is
   present (auto-restarting `hysteria-server` or `hysteria-port-redirect` if
   missing).
-  Probe each TLS listener locally to compare live served certificate serial
-  against `/etc/tls-certs/racknerd-sub/fullchain.pem` (auto-running
-  `systemctl reload racknerd-subscription` on mismatch) and alert if
-  `notAfter < 14 days`.
+  Probe **every** TLS listener locally (`racknerd-subscription`, `x-ui`, and
+  `hysteria-server`) to compare the live served certificate serial against
+  `/etc/tls-certs/racknerd-sub/fullchain.pem` — actually reloading/restarting
+  whichever service mismatched (`systemctl reload racknerd-subscription`,
+  `systemd-run --on-active=1s systemctl restart x-ui`, or
+  `systemctl restart hysteria-server`) — and alert if `notAfter < 14 days`.
 - **Xray & Profile drift**: Check `/usr/local/x-ui/bin/config.json` invariants
   (`flow: xtls-rprx-vision`, `minClientVer: "1.8.0"`, client `enable: true`,
-  per-user IPv6 outbound rules) and `/etc/racknerd-subscription/clash.yaml`
-  validity.
-- **Usage & Billing guard**: Inspect `/var/lib/racknerd-subscription/usage.json`
-  and `settings.json`; alert when `usage.json` age exceeds 30 minutes, monthly
-  usage crosses `80%` / `95%`, or `expires_at` is within 14 days.
+  per-user IPv6 outbound rules, non-loopback third-party Reality `target`) and
+  `/etc/racknerd-subscription/clash.yaml` (plus `users/*.yaml`) validity.
+- **Usage & Billing guard**: Proactive webhook alerting is built directly into
+  `subscription_server.py` (`alerts_state.json`); health scripts may also invoke
+  `subscription_server.py --check-alerts` or verify `usage.json` freshness
+  (`< 30 min`).
 
 ## Verify before delivery
 

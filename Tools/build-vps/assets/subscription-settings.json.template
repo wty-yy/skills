@@ -3,10 +3,18 @@
   "listen_host": "",
   "port": 2087,
   "expires_at": null,
-  "update_interval_hours": 1,
+  "update_interval_hours": 24,
   "usage_refresh_interval": 150,
   "token": "<GENERATE_RANDOM_SUBSCRIPTION_TOKEN>",
+  "clash_config_path": "clash.yaml",
+  "profiles": {},
   "api_credentials": "/etc/racknerd-subscription/api.json",
   "certificate": "<DOMAIN_CERTIFICATE_PATH>",
-  "private_key": "<DOMAIN_PRIVATE_KEY_PATH>"
+  "private_key": "<DOMAIN_PRIVATE_KEY_PATH>",
+  "alert_webhook_url": null,
+  "alert_webhook_format": "auto",
+  "alert_thresholds_pct": [50, 70, 80, 90, 95],
+  "alert_daily_gib": 100,
+  "alert_cert_days": 14,
+  "alert_expiry_days": 14
 }

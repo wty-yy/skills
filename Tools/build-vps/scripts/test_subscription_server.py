@@ -137,7 +137,7 @@ class SubscriptionTests(unittest.TestCase):
                     )
                     self.assertIn('no-store', response.headers['Cache-Control'])
                     self.assertEqual(response.headers['Vary'], 'Accept-Encoding')
-                    self.assertEqual(response.headers['Profile-Update-Interval'], '1')
+                    self.assertEqual(response.headers['Profile-Update-Interval'], '24')
                     self.assertIn(b'mixed-port: 7890', content)
                     self.assertNotIn(b'SECRET', content)
             request = provider.call_args.args[0]
@@ -619,6 +619,238 @@ class SubscriptionTests(unittest.TestCase):
         self.assertEqual(parsed['used'], 1200)
         self.assertEqual(parsed['source'], 'live')
         self.assertTrue((self.root / 'usage.json').exists())
+
+    def test_per_user_profiles_coexist_with_legacy_and_hot_reload(self):
+        users_dir = self.root / 'users'
+        users_dir.mkdir()
+        (users_dir / 'alice.yaml').write_text('proxies:\n  - name: alice-hy2\n', encoding='utf-8')
+        (users_dir / 'bob.yaml').write_text('proxies:\n  - name: bob-hy2\n', encoding='utf-8')
+        alice_tok = 'alice-token-0123456789abcdef'
+        bob_tok = 'bob-token-0123456789abcdef01'
+
+        # Path traversal in relative profile path must be rejected
+        with self.assertRaisesRegex(ValueError, 'traversal'):
+            self.module.validate_settings(dict(
+                self.settings_data,
+                profiles={alice_tok: {'path': '../escape.yaml'}},
+            ))
+
+        # Profiles-only settings (without top-level token) must be accepted
+        profiles_only = dict(self.settings_data)
+        profiles_only.pop('token')
+        profiles_only['profiles'] = {
+            alice_tok: {'path': 'users/alice.yaml', 'filename': 'vps1-alice.yaml', 'title': 'VPS1-Alice'},
+            bob_tok: 'users/bob.yaml',
+        }
+        validated = self.module.validate_settings(profiles_only)
+        self.assertEqual(validated['profiles'][alice_tok]['filename'], 'vps1-alice.yaml')
+        self.assertEqual(validated['profiles'][bob_tok]['path'], 'users/bob.yaml')
+
+        # Coexistence of legacy token + per-user profiles
+        combined = dict(
+            self.settings_data,
+            profiles={
+                alice_tok: {'path': 'users/alice.yaml', 'filename': 'vps1-alice.yaml', 'title': 'VPS1-Alice'},
+            },
+        )
+        (self.root / 'settings.json').write_text(json.dumps(combined), encoding='utf-8')
+
+        with patch.object(self.module, 'urlopen', return_value=self.api_result()):
+            with self.run_server(use_tls=False) as server:
+                base = f'http://127.0.0.1:{server.server_port}'
+                with urlopen(f'{base}/sub/{TEST_TOKEN}/clash.yaml', timeout=3) as r_leg:
+                    self.assertIn(b'mixed-port: 7890', r_leg.read())
+                    self.assertEqual(r_leg.headers['Profile-Title'], f'racknerd_{self.server_ip}')
+                with urlopen(f'{base}/sub/{alice_tok}/clash.yaml', timeout=3) as r_alice:
+                    self.assertIn(b'alice-hy2', r_alice.read())
+                    self.assertEqual(r_alice.headers['Profile-Title'], 'VPS1-Alice')
+                    self.assertEqual(r_alice.headers['Content-Disposition'], 'attachment; filename=vps1-alice.yaml')
+                with urlopen(f'{base}/sub/{alice_tok}/vps1-alice.yaml', timeout=3) as r_alice_alt:
+                    self.assertIn(b'alice-hy2', r_alice_alt.read())
+
+                # Hot-reload adding bob_tok via SIGHUP path
+                combined['profiles'][bob_tok] = 'users/bob.yaml'
+                (self.root / 'settings.json').write_text(json.dumps(combined), encoding='utf-8')
+                server.reload_config_and_tls()
+                with urlopen(f'{base}/sub/{bob_tok}/clash.yaml', timeout=3) as r_bob:
+                    self.assertIn(b'bob-hy2', r_bob.read())
+                    self.assertEqual(r_bob.headers['Profile-Title'], f'racknerd_{self.server_ip}_bob')
+
+    def test_utc_month_rollover_prevents_mislabeled_pre_reset_bytes(self):
+        dec_ts = int(dt.datetime(2026, 12, 31, 23, 59, 50, tzinfo=dt.timezone.utc).timestamp())
+        jan_pre_reset = int(dt.datetime(2027, 1, 1, 0, 2, 0, tzinfo=dt.timezone.utc).timestamp())
+        jan_post_reset = int(dt.datetime(2027, 1, 1, 0, 5, 0, tzinfo=dt.timezone.utc).timestamp())
+        clock_now = [dec_ts]
+
+        cfg = self.module.load_settings(self.root)
+        alerts = self.module.AlertManager(cfg, self.root, clock=lambda: clock_now[0])
+        tracker = self.module.UsageTracker(
+            cfg,
+            self.root,
+            alert_manager=alerts,
+            clock=lambda: clock_now[0],
+        )
+
+        # 1. Dec 31 23:59:50 UTC: 90% used in 2026-12
+        dec_bw = '10000000000,9000000000,1000000000,90'
+        with patch.object(self.module, 'urlopen', return_value=self.api_result(bw=dec_bw)):
+            usage_dec, src_dec = tracker.get_for_request()
+        self.assertEqual(src_dec, 'live')
+        self.assertEqual(usage_dec['month'], '2026-12')
+        self.assertFalse(usage_dec.get('rollover_pending', False))
+
+        # 2. Jan 1 00:02:00 UTC: provider has NOT reset counter yet (still 9.05 GB >= 9.00 GB)
+        clock_now[0] = jan_pre_reset
+        pre_reset_bw = '10000000000,9050000000,950000000,90'
+        with patch.object(self.module, 'urlopen', return_value=self.api_result(bw=pre_reset_bw)):
+            usage_roll, src_roll = tracker.get_for_request()
+        self.assertEqual(src_roll, 'rollover-pending')
+        self.assertEqual(usage_roll['month'], '2026-12')
+        self.assertTrue(usage_roll.get('rollover_pending'))
+        # Disk usage.json must NOT label pre-reset bytes as 2027-01
+        disk_usage = json.loads((self.root / 'usage.json').read_text(encoding='utf-8'))
+        self.assertEqual(disk_usage['month'], '2026-12')
+        self.assertTrue(disk_usage.get('rollover_pending'))
+        # Alerts state must NOT record a false 2027-01 quota alert
+        alert_state = json.loads((self.root / 'alerts_state.json').read_text(encoding='utf-8'))
+        self.assertFalse(any(k.startswith('quota:2027-01:') for k in alert_state['sent']))
+
+        # 3. Jan 1 00:05:00 UTC: provider counter resets to 100 MB (< 9.05 GB) -> flips cleanly to 2027-01
+        clock_now[0] = jan_post_reset
+        post_reset_bw = '10000000000,100000000,9900000000,1'
+        with patch.object(self.module, 'urlopen', return_value=self.api_result(bw=post_reset_bw)):
+            usage_jan, src_jan = tracker.get_sync(cache_ttl=0)
+        self.assertEqual(src_jan, 'live')
+        self.assertEqual(usage_jan['month'], '2027-01')
+        self.assertFalse(usage_jan.get('rollover_pending', False))
+        self.assertEqual(usage_jan['used'], 100000000)
+
+    def test_proactive_alerting_webhook_dedup_feishu_spike_cert_and_expiry(self):
+        received = []
+
+        class WebhookHandler(self.module.BaseHTTPRequestHandler):
+            def log_message(self, fmt, *args):
+                pass
+
+            def do_POST(self):
+                length = int(self.headers.get('Content-Length', '0'))
+                body = json.loads(self.rfile.read(length).decode('utf-8'))
+                received.append(body)
+                self.send_response(200)
+                self.send_header('Content-Length', '2')
+                self.end_headers()
+                self.wfile.write(b'ok')
+
+        webhook_srv = self.module.HTTPServer(('127.0.0.1', 0), WebhookHandler)
+        webhook_thread = threading.Thread(target=webhook_srv.serve_forever, daemon=True)
+        webhook_thread.start()
+        try:
+            webhook_url = f'http://127.0.0.1:{webhook_srv.server_port}/hook'
+            base_ts = int(dt.datetime(2026, 12, 29, 10, 0, 0, tzinfo=dt.timezone.utc).timestamp())
+            gib = 1024 ** 3
+            total_b = 1000 * gib
+
+            # 1. When alert_webhook_url is unset: cleanly no-op with WARNING log & persist dedup
+            cfg_noop = self.module.validate_settings(dict(
+                self.settings_data,
+                alert_webhook_url=None,
+                expires_at=base_ts + 5 * 86400,
+            ))
+            mgr_noop = self.module.AlertManager(cfg_noop, self.root, clock=lambda: base_ts)
+            with self.assertLogs(level='WARNING') as cm:
+                fired1 = mgr_noop.evaluate(
+                    usage={'total': total_b, 'used': 520 * gib, 'remaining': 480 * gib, 'checked_at': base_ts, 'month': '2026-12'},
+                    now_ts=base_ts,
+                )
+            self.assertEqual(len(fired1), 2)  # quota 50% + vps_expiry (5d <= 14d)
+            self.assertTrue(any('alert_webhook_url unset' in line for line in cm.output))
+            self.assertEqual(received, [])
+            self.assertEqual(os.stat(self.root / 'alerts_state.json').st_mode & 0o777, 0o600)
+
+            # Second identical evaluation must be deduplicated (0 alerts)
+            fired2 = mgr_noop.evaluate(
+                usage={'total': total_b, 'used': 530 * gib, 'remaining': 470 * gib, 'checked_at': base_ts + 300, 'month': '2026-12'},
+                now_ts=base_ts + 300,
+            )
+            self.assertEqual(fired2, [])
+
+            # 2. Generic JSON webhook: spike (+120 GiB within 24h) + quota jump to 82% (single highest alert 80%)
+            cert_path, key_path = generate_self_signed_cert(self.root, 'expiring.test', prefix='exp')
+            cfg_hook = self.module.validate_settings(dict(
+                self.settings_data,
+                certificate=str(cert_path),
+                private_key=str(key_path),
+                alert_webhook_url=webhook_url,
+                alert_webhook_format='generic',
+                alert_daily_gib=100,
+                alert_cert_days=14,
+            ))
+            mgr_hook = self.module.AlertManager(cfg_hook, self.root, clock=lambda: base_ts + 600)
+            fired3 = mgr_hook.evaluate(
+                usage={'total': total_b, 'used': 820 * gib, 'remaining': 180 * gib, 'checked_at': base_ts + 600, 'month': '2026-12'},
+                now_ts=base_ts + 600,
+            )
+            events = {a['event'] for a in fired3}
+            self.assertIn('quota_threshold', events)
+            self.assertIn('daily_spike', events)
+            self.assertIn('cert_expiry', events)  # self-signed cert is 2 days <= 14 days
+            quota_alert = next(a for a in fired3 if a['event'] == 'quota_threshold')
+            self.assertEqual(quota_alert['details']['threshold_pct'], 80)
+            self.assertEqual(len(received), 3)
+
+            # Reloading AlertManager from disk preserves dedup state
+            mgr_reloaded = self.module.AlertManager(cfg_hook, self.root, clock=lambda: base_ts + 900)
+            fired4 = mgr_reloaded.evaluate(
+                usage={'total': total_b, 'used': 830 * gib, 'remaining': 170 * gib, 'checked_at': base_ts + 900, 'month': '2026-12'},
+                now_ts=base_ts + 900,
+            )
+            self.assertEqual(fired4, [])
+
+            # 3. Feishu format sends msg_type=text on next threshold (90%)
+            cfg_feishu = self.module.validate_settings(dict(
+                cfg_hook,
+                alert_webhook_format='feishu',
+            ))
+            mgr_feishu = self.module.AlertManager(cfg_feishu, self.root, clock=lambda: base_ts + 1200)
+            fired5 = mgr_feishu.evaluate(
+                usage={'total': total_b, 'used': 910 * gib, 'remaining': 90 * gib, 'checked_at': base_ts + 1200, 'month': '2026-12'},
+                now_ts=base_ts + 1200,
+            )
+            self.assertEqual([a['event'] for a in fired5], ['quota_threshold'])
+            feishu_msg = received[-1]
+            self.assertEqual(feishu_msg['msg_type'], 'text')
+            self.assertIn('90%', feishu_msg['content']['text'])
+        finally:
+            webhook_srv.shutdown()
+            webhook_srv.server_close()
+            webhook_thread.join(timeout=3)
+
+    @unittest.skipUnless(shutil.which('openssl'), 'openssl CLI required for TLS tests')
+    def test_sni_certificates_multi_domain_selection_and_reload(self):
+        cert_def, key_def = generate_self_signed_cert(self.root, 'default.test', prefix='def')
+        cert_sni, key_sni = generate_self_signed_cert(self.root, 'alt.example.test', prefix='sni')
+        sni_overrides = {
+            'certificate': str(cert_def),
+            'private_key': str(key_def),
+            'sni_certificates': {
+                'Alt.Example.Test': {
+                    'certificate': str(cert_sni),
+                    'private_key': str(key_sni),
+                },
+            },
+        }
+        with patch.object(self.module, 'urlopen', return_value=self.api_result()):
+            with self.run_server(use_tls=True, settings_overrides=sni_overrides) as server:
+                def get_peer_cn(sni_name, ca_path):
+                    ctx = ssl.create_default_context(cafile=str(ca_path))
+                    ctx.check_hostname = False
+                    with socket.create_connection(('127.0.0.1', server.server_port), timeout=3) as raw:
+                        with ctx.wrap_socket(raw, server_hostname=sni_name) as tls_sock:
+                            peer = tls_sock.getpeercert()
+                            return dict(item[0] for item in peer['subject'])['commonName']
+
+                self.assertEqual(get_peer_cn('unknown.test', cert_def), 'default.test')
+                self.assertEqual(get_peer_cn('alt.example.test', cert_sni), 'alt.example.test')
 
 
 if __name__ == '__main__':
