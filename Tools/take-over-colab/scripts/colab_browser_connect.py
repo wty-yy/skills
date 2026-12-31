@@ -55,7 +55,7 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any
 
-# GPU tier ranking (higher = stronger). TPU tiers are ranked separately (-1).
+# GPU tier ranking (higher = stronger). TPU tiers are ranked separately.
 GPU_TIER_RANK: dict[str, int] = {
     "CPU": 0,
     "NONE": 0,
@@ -69,6 +69,23 @@ GPU_TIER_RANK: dict[str, int] = {
     "H100": 5,
 }
 
+TPU_TIER_RANK: dict[str, int] = {
+    "TPU": 1,
+    "V5E1": 2,
+    "V6E1": 3,
+}
+
+ALL_ACCELERATOR_CHOICES: list[str] = [
+    "H100",
+    "G4",
+    "A100",
+    "L4",
+    "T4",
+    "V6E1",
+    "V5E1",
+    "CPU",
+]
+
 GPU_RADIO_VALUE: dict[str, str] = {
     "CPU": "",
     "T4": "GPU,T4",
@@ -76,6 +93,8 @@ GPU_RADIO_VALUE: dict[str, str] = {
     "A100": "GPU,A100",
     "G4": "GPU,G4",
     "H100": "GPU,H100",
+    "V6E1": "TPU,V6E1",
+    "V5E1": "TPU,V5E1",
 }
 
 NO_GPU_DIALOG_RE = re.compile(
@@ -138,10 +157,11 @@ HUD_HOST_ID = "toc-grabber-hud-host"
 HUD_INJECT_JS = r"""
 () => {
   const HOST_ID = 'toc-grabber-hud-host';
-  if (document.getElementById(HOST_ID) && window.__TOC_HUD_RENDER__) {
+  const HUD_VERSION = '2';
+  const existing = document.getElementById(HOST_ID);
+  if (existing && existing.dataset.hudVersion === HUD_VERSION && window.__TOC_HUD_RENDER__) {
     return true;
   }
-  const existing = document.getElementById(HOST_ID);
   if (existing) existing.remove();
 
   const STORE_UI = 'toc_grabber_ui_v1';
@@ -174,6 +194,7 @@ HUD_INJECT_JS = r"""
 
   const host = document.createElement('div');
   host.id = HOST_ID;
+  host.dataset.hudVersion = HUD_VERSION;
   host.style.cssText = 'position:fixed;z-index:2147483000;top:0;left:0;pointer-events:none;';
   const shadow = host.attachShadow({ mode: 'open' });
 
@@ -415,17 +436,25 @@ HUD_INJECT_JS = r"""
           <div class="cfg-group">
             <span>目标</span>
             <select class="sel" id="targetSel">
-              <option value="G4">G4</option>
               <option value="H100">H100</option>
+              <option value="G4">G4</option>
               <option value="A100">A100</option>
               <option value="L4">L4</option>
+              <option value="T4">T4</option>
+              <option value="V6E1">v6e-1 TPU</option>
+              <option value="V5E1">v5e-1 TPU</option>
+              <option value="CPU">CPU</option>
             </select>
             <span>最低</span>
             <select class="sel" id="minSel">
-              <option value="A100">A100+</option>
-              <option value="G4">G4+</option>
               <option value="H100">H100</option>
+              <option value="G4">G4+</option>
+              <option value="A100">A100+</option>
               <option value="L4">L4+</option>
+              <option value="T4">T4+</option>
+              <option value="V6E1">v6e-1 TPU</option>
+              <option value="V5E1">v5e-1+ TPU</option>
+              <option value="CPU">CPU (不限)</option>
             </select>
             <span id="scaleLabel" style="color:#64748b">100%</span>
           </div>
@@ -872,7 +901,11 @@ def parse_gpu_tier(text: str) -> str | None:
     for tier in ("H100", "G4", "A100", "L4", "T4", "V100", "P100", "K80"):
         if re.search(rf"(?<![A-Z0-9]){tier}(?![A-Z0-9])", up):
             return tier
-    if "TPU" in up or "V6E" in up or "V5E" in up or "V2-8" in up:
+    if re.search(r"V6E[-_ ]?1", up):
+        return "V6E1"
+    if re.search(r"V5E[-_ ]?1", up):
+        return "V5E1"
+    if "TPU" in up or "V2-8" in up:
         return "TPU"
     if "PYTHON" in up or "CPU" in up or "NO ACCELERATOR" in up or "无加速器" in text:
         return "CPU"
@@ -887,8 +920,13 @@ def is_gpu_acceptable(
     g = gpu.upper()
     if accept_gpus is not None:
         return g in accept_gpus
+    mt = min_tier.upper()
+    if mt in ("CPU", "NONE"):
+        return True
+    if mt in TPU_TIER_RANK:
+        return TPU_TIER_RANK.get(g, -1) >= TPU_TIER_RANK[mt]
     rank = GPU_TIER_RANK.get(g, -1)
-    min_rank = GPU_TIER_RANK.get(min_tier.upper(), 3)
+    min_rank = GPU_TIER_RANK.get(mt, 3)
     return rank >= min_rank
 
 
@@ -2426,14 +2464,14 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     p.add_argument(
         "--target-gpu",
         default="G4",
-        choices=["G4", "H100", "A100", "L4", "T4"],
-        help="GPU accelerator to select in Change runtime type (default: G4).",
+        choices=ALL_ACCELERATOR_CHOICES,
+        help="Accelerator to select in Change runtime type (default: G4).",
     )
     p.add_argument(
         "--min-tier",
         default="A100",
-        choices=["T4", "L4", "A100", "G4", "H100"],
-        help="Minimum acceptable GPU tier; anything below is disconnected & retried (default: A100).",
+        choices=ALL_ACCELERATOR_CHOICES,
+        help="Minimum acceptable accelerator tier; anything below is disconnected & retried (default: A100).",
     )
     p.add_argument(
         "--accept-gpus",

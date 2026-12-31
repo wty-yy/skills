@@ -459,7 +459,8 @@ class TestBrowserConnectorHelpers(unittest.TestCase):
         self.assertEqual(m.parse_gpu_tier("dns L4 (Python 3)"), "L4")
         self.assertEqual(m.parse_gpu_tier("重新连接 A100 高 RAM"), "A100")
         self.assertEqual(m.parse_gpu_tier("dns Python 3"), "CPU")
-        self.assertEqual(m.parse_gpu_tier("v6e-1 TPU"), "TPU")
+        self.assertEqual(m.parse_gpu_tier("v6e-1 TPU"), "V6E1")
+        self.assertEqual(m.parse_gpu_tier("v5e-1 TPU"), "V5E1")
 
         self.assertTrue(m.is_gpu_acceptable("G4", min_tier="A100"))
         self.assertTrue(m.is_gpu_acceptable("H100", min_tier="A100"))
@@ -467,7 +468,11 @@ class TestBrowserConnectorHelpers(unittest.TestCase):
         self.assertFalse(m.is_gpu_acceptable("L4", min_tier="A100"))
         self.assertFalse(m.is_gpu_acceptable("T4", min_tier="A100"))
         self.assertFalse(m.is_gpu_acceptable("CPU", min_tier="A100"))
-        self.assertFalse(m.is_gpu_acceptable("TPU", min_tier="A100"))
+        self.assertFalse(m.is_gpu_acceptable("V6E1", min_tier="A100"))
+        self.assertTrue(m.is_gpu_acceptable("V6E1", min_tier="V5E1"))
+        self.assertFalse(m.is_gpu_acceptable("V5E1", min_tier="V6E1"))
+        self.assertTrue(m.is_gpu_acceptable("CPU", min_tier="CPU"))
+        self.assertTrue(m.is_gpu_acceptable("T4", min_tier="T4"))
 
     def test_dialog_regex_classification(self) -> None:
         m = self._load_mod()
@@ -529,6 +534,8 @@ class TestBrowserConnectorHelpers(unittest.TestCase):
         self.assertIn("zoomOutBtn", m.HUD_INJECT_JS)
         self.assertIn("zoomInBtn", m.HUD_INJECT_JS)
         self.assertIn("toggleBtn", m.HUD_INJECT_JS)
+        for acc in ("H100", "G4", "A100", "L4", "T4", "V6E1", "V5E1", "CPU"):
+            self.assertIn(f'value="{acc}"', m.HUD_INJECT_JS)
         ns = m.parse_args(
             ["--url", "https://colab.research.google.com/", "--start-paused", "--exit-on-success"]
         )
