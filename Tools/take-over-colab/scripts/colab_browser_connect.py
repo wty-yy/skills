@@ -154,6 +154,53 @@ DISCONNECTED_PHASE_RE = re.compile(
 
 HUD_HOST_ID = "toc-grabber-hud-host"
 
+# Pure-DOM synthetic click helper injected into page.evaluate() calls.
+# Avoids CDP Input.dispatchMouseEvent / Input.dispatchKeyEvent / locator.click(),
+# which Chromium on Linux X11 treats as user input and can steal OS window focus
+# or switch tabs in multi-tab Chrome windows.
+DOM_CLICK_JS_HELPER = r"""
+function __tocFireClick(el) {
+  if (!el) return false;
+  let target = el;
+  if (el.shadowRoot) {
+    const inner = el.shadowRoot.querySelector(
+      'button, input, a[href], [role="menuitem"], [role="button"]'
+    );
+    if (inner) target = inner;
+  }
+  const r = target.getBoundingClientRect();
+  const cx = r.left + r.width / 2;
+  const cy = r.top + r.height / 2;
+  const base = {
+    bubbles: true,
+    cancelable: true,
+    composed: true,
+    view: window,
+    button: 0,
+    clientX: cx,
+    clientY: cy,
+  };
+  try {
+    target.dispatchEvent(new PointerEvent('pointerdown', Object.assign({
+      buttons: 1, pointerId: 1, pointerType: 'mouse', isPrimary: true,
+    }, base)));
+  } catch (_) {}
+  target.dispatchEvent(new MouseEvent('mousedown', Object.assign({ buttons: 1 }, base)));
+  try {
+    target.dispatchEvent(new PointerEvent('pointerup', Object.assign({
+      buttons: 0, pointerId: 1, pointerType: 'mouse', isPrimary: true,
+    }, base)));
+  } catch (_) {}
+  target.dispatchEvent(new MouseEvent('mouseup', Object.assign({ buttons: 0 }, base)));
+  if (typeof target.click === 'function') {
+    target.click();
+  } else {
+    target.dispatchEvent(new MouseEvent('click', Object.assign({ buttons: 0 }, base)));
+  }
+  return true;
+}
+"""
+
 HUD_INJECT_JS = r"""
 () => {
   const HOST_ID = 'toc-grabber-hud-host';
@@ -2164,9 +2211,127 @@ class ColabBrowserController:
         except Exception:
             return []
 
-    def _dom_click_or_mouse(self, x: int, y: int) -> None:
-        """Click via coordinate in the isolated window without calling bring_to_front."""
-        self.page.mouse.click(x, y)
+    def _dismiss_dom_popups(self, *, close_dialogs: bool = False) -> None:
+        """Dismiss open Colab menus (and optionally dialogs) via pure DOM JS (zero focus steal)."""
+        try:
+            self.page.evaluate(
+                """(closeDialogs) => {
+                    const escInit = {
+                        key: 'Escape',
+                        code: 'Escape',
+                        keyCode: 27,
+                        which: 27,
+                        bubbles: true,
+                        cancelable: true,
+                        composed: true,
+                    };
+                    const openMenus = Array.from(
+                        document.querySelectorAll('[role="menu"], .goog-menu, md-menu[open]')
+                    ).filter((m) => {
+                        const r = m.getBoundingClientRect();
+                        return r.width > 10 && r.height > 10;
+                    });
+                    for (const m of openMenus) {
+                        if (typeof m.close === 'function') {
+                            try { m.close(); } catch (_) {}
+                        }
+                        m.dispatchEvent(new KeyboardEvent('keydown', escInit));
+                        m.dispatchEvent(new KeyboardEvent('keyup', escInit));
+                    }
+                    if (openMenus.length > 0) {
+                        document.dispatchEvent(new KeyboardEvent('keydown', escInit));
+                        const ev = { bubbles: true, cancelable: true, composed: true, view: window, button: 0 };
+                        document.documentElement.dispatchEvent(new MouseEvent('mousedown', ev));
+                        document.documentElement.dispatchEvent(new MouseEvent('mouseup', ev));
+                    }
+                    if (closeDialogs) {
+                        function closeWalk(root, depth) {
+                            if (!root || depth > 8) return;
+                            for (const d of root.querySelectorAll('dialog[open]')) {
+                                const host = d.getRootNode().host || d;
+                                const aria = (host.getAttribute && host.getAttribute('aria-label')) || d.getAttribute('aria-label') || '';
+                                if (aria === 'Comments') continue;
+                                if (typeof host.close === 'function') {
+                                    try { host.close('cancel'); continue; } catch (_) {}
+                                }
+                                if (typeof d.close === 'function') {
+                                    try { d.close('cancel'); continue; } catch (_) {}
+                                }
+                                d.dispatchEvent(new KeyboardEvent('keydown', escInit));
+                            }
+                            for (const el of root.querySelectorAll('*')) {
+                                if (el.id === 'toc-grabber-hud-host') continue;
+                                if (el.shadowRoot) closeWalk(el.shadowRoot, depth + 1);
+                            }
+                        }
+                        closeWalk(document, 0);
+                    }
+                }""",
+                close_dialogs,
+            )
+        except Exception:
+            pass
+
+    def _click_dialog_button(
+        self,
+        dialog_txt_prefix: str,
+        *,
+        val_match: str | None = None,
+        text_pattern: str = "",
+    ) -> bool:
+        """Click a matching button inside an open modal dialog via pure DOM JS (zero focus steal)."""
+        return bool(
+            self.page.evaluate(
+                f"""(args) => {{
+                    {DOM_CLICK_JS_HELPER}
+                    const rx = args.textPattern ? new RegExp(args.textPattern, 'i') : null;
+                    const seen = new Set();
+                    function findAndClickBtn(r2, d2) {{
+                        if (!r2 || d2 > 6) return false;
+                        for (const b of r2.querySelectorAll('md-filled-button, md-text-button, md-outlined-button, mwc-button, button')) {{
+                            const br = b.getBoundingClientRect();
+                            if (br.width > 10 && br.height > 10) {{
+                                const bt = (b.innerText || b.textContent || '').trim().replace(/\\s+/g, ' ');
+                                const bv = b.getAttribute('value') || '';
+                                if ((args.valMatch && bv === args.valMatch) || (rx && bt && rx.test(bt))) {{
+                                    return __tocFireClick(b);
+                                }}
+                            }}
+                            if (b.shadowRoot && findAndClickBtn(b.shadowRoot, d2 + 1)) return true;
+                        }}
+                        return false;
+                    }}
+                    function walk(root, depth) {{
+                        if (!root || depth > 8) return false;
+                        const dlgs = Array.from(root.querySelectorAll('dialog[open]')).reverse();
+                        for (const d of dlgs) {{
+                            const r = d.getBoundingClientRect();
+                            if (r.width < 30 || r.height < 30) continue;
+                            const host = d.getRootNode().host || d;
+                            if (seen.has(host)) continue;
+                            seen.add(host);
+                            const aria = (host.getAttribute && host.getAttribute('aria-label')) || d.getAttribute('aria-label') || '';
+                            if (aria === 'Comments') continue;
+                            const txt = (host.innerText || d.innerText || '').trim().replace(/\\s+/g, ' ');
+                            if (args.prefix && !txt.startsWith(args.prefix)) continue;
+                            if (findAndClickBtn(host, 0)) return true;
+                            if (host.shadowRoot && findAndClickBtn(host.shadowRoot, 1)) return true;
+                        }}
+                        for (const el of root.querySelectorAll('*')) {{
+                            if (el.id === 'toc-grabber-hud-host') continue;
+                            if (el.shadowRoot && walk(el.shadowRoot, depth + 1)) return true;
+                        }}
+                        return false;
+                    }}
+                    return walk(document, 0);
+                }}""",
+                {
+                    "prefix": dialog_txt_prefix[:120],
+                    "valMatch": val_match or "",
+                    "textPattern": text_pattern,
+                },
+            )
+        )
 
     def pause_for_unknown_dialog(self, txt: str) -> None:
         """Hand any unrecognized modal dialog to the human operator and wait until dismissed."""
@@ -2210,32 +2375,31 @@ class ColabBrowserController:
                 return "captcha_cleared"
             if NO_GPU_DIALOG_RE.search(txt):
                 log(f"[dialog:no-gpu] Detected GPU unavailable dialog: {txt[:180]}")
-                clicked = False
-                for b in d["buttons"]:
-                    if re.search(r"^(close|cancel|dismiss|关闭|取消)$", b["txt"], re.I):
-                        self._dom_click_or_mouse(b["x"], b["y"])
-                        clicked = True
-                        break
+                clicked = self._click_dialog_button(
+                    txt, text_pattern=r"^(close|cancel|dismiss|关闭|取消)$"
+                )
                 if not clicked:
-                    self.page.keyboard.press("Escape")
+                    self._dismiss_dom_popups(close_dialogs=True)
                 time.sleep(0.5)
                 return "no_gpu"
             if TOO_MANY_SESSIONS_RE.search(txt):
                 log(f"[dialog:sessions] Too many active sessions: {txt[:180]}")
-                self.page.keyboard.press("Escape")
+                clicked = self._click_dialog_button(
+                    txt, text_pattern=r"^(close|cancel|dismiss|关闭|取消)$"
+                )
+                if not clicked:
+                    self._dismiss_dom_popups(close_dialogs=True)
                 time.sleep(0.4)
                 return "too_many_sessions"
             if CONFIRM_DIALOG_RE.search(txt):
                 log(f"[dialog:confirm] Confirming runtime change/disconnect: {txt[:140]}")
-                for b in d["buttons"]:
-                    if b["val"] == "ok" or re.search(
-                        r"^(yes|ok|confirm|save|delete|terminate|是|确定|确认|保存)$",
-                        b["txt"],
-                        re.I,
-                    ):
-                        self._dom_click_or_mouse(b["x"], b["y"])
-                        time.sleep(0.6)
-                        return "confirmed"
+                if self._click_dialog_button(
+                    txt,
+                    val_match="ok",
+                    text_pattern=r"^(yes|ok|confirm|save|delete|terminate|是|确定|确认|保存)$",
+                ):
+                    time.sleep(0.6)
+                    return "confirmed"
             if not BENIGN_DIALOG_RE.search(txt):
                 self.pause_for_unknown_dialog(txt)
                 return "user_reviewed"
@@ -2335,66 +2499,128 @@ class ColabBrowserController:
             "gpu": gpu,
         }
 
-    def _open_connect_dropdown(self) -> list[dict[str, Any]]:
-        self.page.keyboard.press("Escape")
+    def _open_connect_dropdown(self) -> bool:
+        """Open the top-right connect dropdown menu via pure DOM JS (zero focus steal)."""
+        self._dismiss_dom_popups(close_dialogs=False)
         time.sleep(0.2)
-        clicked = self.page.evaluate(
-            """() => {
-                const cb = document.querySelector('colab-connect-button');
-                if (!cb || !cb.shadowRoot) return false;
-                const dd = cb.shadowRoot.querySelector('#connect-dropdown');
-                if (!dd) return false;
-                dd.click();
-                return true;
-            }"""
+        clicked = bool(
+            self.page.evaluate(
+                f"""() => {{
+                    {DOM_CLICK_JS_HELPER}
+                    const cb = document.querySelector('colab-connect-button');
+                    if (!cb || !cb.shadowRoot) return false;
+                    const dd = cb.shadowRoot.querySelector('#connect-dropdown');
+                    if (!dd) return false;
+                    return __tocFireClick(dd);
+                }}"""
+            )
         )
         if not clicked:
-            self.page.locator("colab-connect-button #connect-dropdown").click()
+            return False
         time.sleep(0.6)
-        return self.page.evaluate(
-            """() => {
-                const items = [];
-                for (const el of document.querySelectorAll('[role="menuitem"]')) {
-                    const r = el.getBoundingClientRect();
-                    if (r.width > 20 && r.height > 10 && r.x > window.innerWidth * 0.4) {
-                        items.push({
-                            txt: (el.innerText || '').trim().replace(/\\s+/g, ' '),
-                            disabled: el.getAttribute('aria-disabled') === 'true',
-                            x: Math.round(r.x + r.width / 2),
-                            y: Math.round(r.y + r.height / 2),
-                        });
-                    }
-                }
-                return items;
-            }"""
-        )
+        return True
 
-    def _click_dropdown_item(self, pattern: str) -> bool:
-        items = self._open_connect_dropdown()
-        rx = re.compile(pattern, re.I)
-        for it in items:
-            if not it["disabled"] and rx.search(it["txt"]):
-                self.page.mouse.click(it["x"], it["y"])
-                time.sleep(0.6)
-                return True
-        self.page.keyboard.press("Escape")
+    def _click_dropdown_item(self, pattern: str, *, command: str | None = None) -> bool:
+        """Open the connect dropdown and click a matching enabled menuitem via pure DOM JS."""
+        if not self._open_connect_dropdown():
+            return False
+        clicked = bool(
+            self.page.evaluate(
+                f"""(args) => {{
+                    {DOM_CLICK_JS_HELPER}
+                    const rx = new RegExp(args.pattern, 'i');
+                    function findAndClick(root, depth) {{
+                        if (!root || depth > 6) return false;
+                        for (const el of root.querySelectorAll('[role="menuitem"], md-menu-item')) {{
+                            const r = el.getBoundingClientRect();
+                            if (r.width <= 20 || r.height <= 10 || r.x <= window.innerWidth * 0.4) continue;
+                            const disabled = (
+                                el.getAttribute('aria-disabled') === 'true' ||
+                                el.disabled === true ||
+                                (el.className && /disabled/i.test(String(el.className)))
+                            );
+                            if (disabled) continue;
+                            const cmd = el.getAttribute('command') || '';
+                            const txt = (el.innerText || el.textContent || '').trim().replace(/\\s+/g, ' ');
+                            if ((args.command && cmd === args.command) || rx.test(txt)) {{
+                                return __tocFireClick(el);
+                            }}
+                        }}
+                        for (const el of root.querySelectorAll('*')) {{
+                            if (el.id === 'toc-grabber-hud-host') continue;
+                            if (el.shadowRoot && findAndClick(el.shadowRoot, depth + 1)) return true;
+                        }}
+                        return false;
+                    }}
+                    return findAndClick(document, 0);
+                }}""",
+                {"pattern": pattern, "command": command or ""},
+            )
+        )
+        if clicked:
+            time.sleep(0.6)
+            return True
+        self._dismiss_dom_popups(close_dialogs=False)
+        return False
+
+    def _click_runtime_menu_item(self, pattern: str, *, command: str | None = None) -> bool:
+        """Fallback: open top-bar Runtime menu and click a matching item via pure DOM JS."""
+        self._dismiss_dom_popups(close_dialogs=False)
+        time.sleep(0.15)
+        opened = bool(
+            self.page.evaluate(
+                f"""() => {{
+                    {DOM_CLICK_JS_HELPER}
+                    const rt = document.querySelector('#runtime-menu-button');
+                    if (!rt) return false;
+                    return __tocFireClick(rt);
+                }}"""
+            )
+        )
+        if not opened:
+            return False
+        time.sleep(0.4)
+        clicked = bool(
+            self.page.evaluate(
+                f"""(args) => {{
+                    {DOM_CLICK_JS_HELPER}
+                    const rx = new RegExp(args.pattern, 'i');
+                    const scope = document.querySelector('#runtime-menu') || document;
+                    for (const el of scope.querySelectorAll('[role="menuitem"]')) {{
+                        const r = el.getBoundingClientRect();
+                        if (r.width <= 10 || r.height <= 10) continue;
+                        const disabled = (
+                            el.getAttribute('aria-disabled') === 'true' ||
+                            (el.className && /disabled/i.test(String(el.className)))
+                        );
+                        if (disabled) continue;
+                        const cmd = el.getAttribute('command') || '';
+                        const txt = (el.innerText || el.textContent || '').trim().replace(/\\s+/g, ' ');
+                        if ((args.command && cmd === args.command) || rx.test(txt)) {{
+                            return __tocFireClick(el);
+                        }}
+                    }}
+                    return false;
+                }}""",
+                {"pattern": pattern, "command": command or ""},
+            )
+        )
+        if clicked:
+            time.sleep(0.6)
+            return True
+        self._dismiss_dom_popups(close_dialogs=False)
         return False
 
     def inspect_and_clean_sessions(self, *, keep_current: bool) -> dict[str, Any]:
         """Open Manage sessions, inspect all active sessions, and close extras."""
         log(f"[sessions] Checking Manage sessions (keep_current={keep_current})...")
-        opened = self._click_dropdown_item(r"(Manage sessions|管理会话)")
+        opened = self._click_dropdown_item(
+            r"(Manage sessions|管理会话)", command="manage-sessions"
+        )
         if not opened:
-            self.page.locator("#runtime-menu-button").click()
-            time.sleep(0.4)
-            loc = self.page.locator('[role="menuitem"]').filter(
-                has_text=re.compile(r"(Manage sessions|管理会话)", re.I)
+            opened = self._click_runtime_menu_item(
+                r"(Manage sessions|管理会话)", command="manage-sessions"
             )
-            if loc.count() > 0:
-                loc.first.click()
-                opened = True
-            else:
-                self.page.keyboard.press("Escape")
         if not opened:
             log("[sessions-warn] Could not open Manage sessions dialog.")
             return {"opened": False, "sessions": [], "terminated": 0}
@@ -2422,12 +2648,12 @@ class ColabBrowserController:
                         }
                         const accelEl = row.querySelector('.accel-column');
                         const accel = accelEl ? (accelEl.innerText || '').trim() : '';
-                        const termBtn = row.querySelector('md-icon-button');
-                        let tx = 0, ty = 0;
+                        const termBtn = row.querySelector('md-icon-button, mwc-icon-button, button');
+                        let hasTermBtn = false;
                         if (termBtn) {
-                            const br = termBtn.getBoundingClientRect();
-                            tx = Math.round(br.x + br.width / 2);
-                            ty = Math.round(br.y + br.height / 2);
+                            const inner = termBtn.shadowRoot ? termBtn.shadowRoot.querySelector('button') : null;
+                            const br = (inner || termBtn).getBoundingClientRect();
+                            hasTermBtn = br.width > 0 && br.height > 0;
                         }
                         rows.push({
                             idx,
@@ -2435,8 +2661,7 @@ class ColabBrowserController:
                             meta,
                             is_current: /current session|当前会话/i.test(meta),
                             accel,
-                            term_x: tx,
-                            term_y: ty,
+                            has_term_btn: hasTermBtn,
                         });
                     });
                     return rows;
@@ -2464,7 +2689,7 @@ class ColabBrowserController:
             for r in rows:
                 if keep_current and r["is_current"]:
                     continue
-                if r["term_x"] > 0 and r["term_y"] > 0:
+                if r["has_term_btn"]:
                     target_row = r
                     break
             if target_row is None:
@@ -2473,31 +2698,49 @@ class ColabBrowserController:
                 f"[sessions] Terminating session: {target_row['title']!r} "
                 f"(accel={target_row['accel']}, current={target_row['is_current']})"
             )
-            self.page.mouse.click(target_row["term_x"], target_row["term_y"])
+            clicked_term = bool(
+                self.page.evaluate(
+                    f"""(targetIdx) => {{
+                        {DOM_CLICK_JS_HELPER}
+                        const host = document.querySelector('colab-sessions-dialog');
+                        if (!host || !host.shadowRoot) return false;
+                        const sessions = host.shadowRoot.querySelectorAll('colab-session');
+                        const row = sessions[targetIdx];
+                        if (!row) return false;
+                        const termBtn = row.querySelector('md-icon-button, mwc-icon-button, button');
+                        return __tocFireClick(termBtn);
+                    }}""",
+                    target_row["idx"],
+                )
+            )
+            if not clicked_term:
+                break
             terminated += 1
             time.sleep(0.8)
             self.handle_blocking_dialogs()
             time.sleep(0.7)
 
         remaining = _read_rows()
-        close_clicked = self.page.evaluate(
-            """() => {
-                for (const d of document.querySelectorAll('md-dialog, mwc-dialog')) {
-                    if (!d.querySelector('colab-sessions-dialog')) continue;
-                    const btns = d.querySelectorAll('md-filled-button, md-text-button');
-                    for (const b of btns) {
-                        const t = (b.innerText || '').trim();
-                        if (/^(close|关闭)$/i.test(t)) {
-                            b.click();
-                            return true;
-                        }
-                    }
-                }
-                return false;
-            }"""
+        close_clicked = bool(
+            self.page.evaluate(
+                f"""() => {{
+                    {DOM_CLICK_JS_HELPER}
+                    for (const d of document.querySelectorAll('md-dialog, mwc-dialog')) {{
+                        if (!d.querySelector('colab-sessions-dialog')) continue;
+                        const btns = d.querySelectorAll('md-filled-button, md-text-button, md-outlined-button, mwc-button, button');
+                        for (const b of btns) {{
+                            const t = (b.innerText || '').trim();
+                            if (/^(close|关闭)$/i.test(t)) {{
+                                return __tocFireClick(b);
+                            }}
+                        }}
+                    }}
+                    return false;
+                }}"""
+            )
         )
         if not close_clicked:
-            self.page.keyboard.press("Escape")
+            self._dismiss_dom_popups(close_dialogs=True)
         time.sleep(0.5)
         log(f"[sessions] Cleanup done: terminated={terminated}, remaining={len(remaining)}")
         return {"opened": True, "sessions": remaining, "terminated": terminated}
@@ -2506,8 +2749,14 @@ class ColabBrowserController:
         """Click Disconnect and delete runtime and confirm if prompted."""
         log("[action] Disconnecting and deleting current runtime...")
         ok = self._click_dropdown_item(
-            r"(Disconnect and delete runtime|断开连接并删除运行时)"
+            r"(Disconnect and delete runtime|断开连接并删除运行时)",
+            command="powerwash-current-vm",
         )
+        if not ok:
+            ok = self._click_runtime_menu_item(
+                r"(Disconnect and delete runtime|断开连接并删除运行时)",
+                command="powerwash-current-vm",
+            )
         if not ok:
             log("[action] Disconnect menu item not active/present (already disconnected).")
             return
@@ -2524,81 +2773,95 @@ class ColabBrowserController:
         log("[action-warn] Runtime did not show disconnected within 12s after disconnect click.")
 
     def select_gpu_in_runtime_dialog(self, gpu: str) -> bool:
-        """Open Change runtime type, pick target GPU (e.g. G4), and click Save."""
+        """Open Change runtime type, pick target GPU (e.g. G4), and click Save via pure DOM JS."""
         gpu_up = gpu.upper()
         radio_val = GPU_RADIO_VALUE.get(gpu_up)
         if radio_val is None:
             raise ValueError(f"Unsupported target GPU: {gpu}")
 
         log(f"[action] Selecting accelerator '{gpu_up}' (value='{radio_val}') in Change runtime type...")
-        opened = self._click_dropdown_item(r"(Change runtime type|更改运行时类型)")
+        opened = self._click_dropdown_item(
+            r"(Change runtime type|更改运行时类型)", command="change-runtime-type"
+        )
         if not opened:
-            self.page.locator("#runtime-menu-button").click()
-            time.sleep(0.4)
-            loc = self.page.locator('[role="menuitem"]').filter(
-                has_text=re.compile(r"(Change runtime type|更改运行时类型)", re.I)
+            opened = self._click_runtime_menu_item(
+                r"(Change runtime type|更改运行时类型)", command="change-runtime-type"
             )
-            if loc.count() == 0:
-                self.page.keyboard.press("Escape")
-                log("[action-err] Could not find Change runtime type menu item.")
-                return False
-            loc.first.click()
-            time.sleep(0.8)
+        if not opened:
+            log("[action-err] Could not find Change runtime type menu item.")
+            return False
+        time.sleep(0.4)
 
         res = self.page.evaluate(
-            """(targetVal) => {
-                function deepQueryAll(root, sel, acc = []) {
+            f"""(targetVal) => {{
+                {DOM_CLICK_JS_HELPER}
+                function deepQueryAll(root, sel, acc = []) {{
                     if (!root) return acc;
                     for (const el of root.querySelectorAll(sel)) acc.push(el);
-                    for (const el of root.querySelectorAll('*')) {
+                    for (const el of root.querySelectorAll('*')) {{
+                        if (el.id === 'toc-grabber-hud-host') continue;
                         if (el.shadowRoot) deepQueryAll(el.shadowRoot, sel, acc);
-                    }
+                    }}
                     return acc;
-                }
+                }}
                 const radios = deepQueryAll(document, 'mwc-radio[name="accelerator"]');
-                let target = radios.find(r => (r.value || r.getAttribute('value') || '') === targetVal);
-                if (!target) {
-                    return {ok: false, reason: 'radio not found', available: radios.map(r => r.value || r.getAttribute('value'))};
-                }
-                if (target.disabled || target.getAttribute('aria-disabled') === 'true') {
-                    return {ok: false, reason: 'radio disabled (GPU tier unavailable on this account)'};
-                }
+                const target = radios.find(r => (r.value || r.getAttribute('value') || '') === targetVal);
+                if (!target) {{
+                    return {{ok: false, reason: 'radio not found', available: radios.map(r => r.value || r.getAttribute('value'))}};
+                }}
+                if (target.disabled || target.getAttribute('aria-disabled') === 'true') {{
+                    return {{ok: false, reason: 'radio disabled (GPU tier unavailable on this account)'}};
+                }}
                 const wasChecked = Boolean(target.checked);
-                const rr = target.getBoundingClientRect();
-                let saveRect = null;
-                for (const b of deepQueryAll(document, 'md-filled-button, mwc-button')) {
-                    const br = b.getBoundingClientRect();
-                    const txt = (b.innerText || '').trim();
-                    if (br.width > 10 && br.height > 10 && (b.getAttribute('value') === 'ok' || /^(save|保存)$/i.test(txt))) {
-                        saveRect = [Math.round(br.x + br.width / 2), Math.round(br.y + br.height / 2)];
-                        break;
-                    }
-                }
-                return {
-                    ok: true,
-                    wasChecked,
-                    radioXY: [Math.round(rr.x + rr.width / 2), Math.round(rr.y + rr.height / 2)],
-                    saveXY: saveRect,
-                };
-            }""",
+                if (!wasChecked) {{
+                    __tocFireClick(target);
+                    if (!target.checked) {{
+                        target.checked = true;
+                        target.dispatchEvent(new Event('input', {{ bubbles: true, composed: true }}));
+                        target.dispatchEvent(new Event('change', {{ bubbles: true, composed: true }}));
+                    }}
+                }}
+                return {{ ok: true, wasChecked, nowChecked: Boolean(target.checked) }};
+            }}""",
             radio_val,
         )
         if not res.get("ok"):
             log(f"[action-err] Cannot select {gpu_up}: {res}")
-            self.page.keyboard.press("Escape")
+            self._dismiss_dom_popups(close_dialogs=True)
             return False
 
-        rx, ry = res["radioXY"]
-        if not res["wasChecked"]:
-            self.page.mouse.click(rx, ry)
+        if not res.get("wasChecked"):
             time.sleep(0.4)
-        if res["saveXY"]:
-            sx, sy = res["saveXY"]
-            self.page.mouse.click(sx, sy)
+
+        saved = bool(
+            self.page.evaluate(
+                f"""() => {{
+                    {DOM_CLICK_JS_HELPER}
+                    function deepQueryAll(root, sel, acc = []) {{
+                        if (!root) return acc;
+                        for (const el of root.querySelectorAll(sel)) acc.push(el);
+                        for (const el of root.querySelectorAll('*')) {{
+                            if (el.id === 'toc-grabber-hud-host') continue;
+                            if (el.shadowRoot) deepQueryAll(el.shadowRoot, sel, acc);
+                        }}
+                        return acc;
+                    }}
+                    for (const b of deepQueryAll(document, 'md-filled-button, mwc-button')) {{
+                        const br = b.getBoundingClientRect();
+                        const txt = (b.innerText || '').trim();
+                        if (br.width > 10 && br.height > 10 && (b.getAttribute('value') === 'ok' || /^(save|保存)$/i.test(txt))) {{
+                            return __tocFireClick(b);
+                        }}
+                    }}
+                    return false;
+                }}"""
+            )
+        )
+        if saved:
             time.sleep(0.8)
             self.handle_blocking_dialogs()
         else:
-            self.page.keyboard.press("Escape")
+            self._dismiss_dom_popups(close_dialogs=True)
             log("[action-err] Save button not found in Change runtime type dialog.")
             return False
         log(f"[action] Saved runtime type '{gpu_up}'.")

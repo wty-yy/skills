@@ -561,6 +561,14 @@ class TestBrowserConnectorHelpers(unittest.TestCase):
         self.assertFalse(ns.no_hud)
         self.assertEqual(ns.stuck_timeout, 0.0)
 
+        # Ensure zero focus-stealing CDP input calls remain in colab_browser_connect.py
+        src = CONNECT_PY.read_text(encoding="utf-8")
+        self.assertNotIn("page.mouse.", src)
+        self.assertNotIn("page.keyboard.", src)
+        self.assertNotIn("page.locator(", src)
+        self.assertIn("__tocFireClick", src)
+        self.assertIn("_dismiss_dom_popups", src)
+
 
 if __name__ == "__main__":
     unittest.main()
