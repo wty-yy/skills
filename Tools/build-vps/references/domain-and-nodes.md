@@ -256,8 +256,9 @@ trigger global TCP memory pressure (`PruneCalled` / `TCPOFODrop` /
 - **`≥4 GB` RAM**: `rmem/wmem_max` & `tcp_rmem/wmem` max = `33554432` (32 MB), let kernel auto-scale `tcp_mem`
 
 ```bash
-echo tcp_bbr > /etc/modules-load.d/bbr.conf
+printf 'tcp_bbr\nnf_conntrack\n' > /etc/modules-load.d/bbr.conf
 modprobe tcp_bbr || true
+modprobe nf_conntrack || true
 
 cat <<'EOF' > /etc/sysctl.d/99-proxy-tuning.conf
 # Congestion control & pacing (keep mainline BBRv1; do not use BBRv3 on >2% loss paths)
@@ -322,13 +323,17 @@ RemainAfterExit=yes
 WantedBy=multi-user.target
 ```
 
-If `nf_conntrack` is loaded (`lsmod | grep nf_conntrack`, which is automatic
-whenever `nftables` NAT such as `hy2_redirect` or `ufw` is active), always raise
-`nf_conntrack_max` from the tiny low-RAM kernel defaults (`4096` on 512 MB /
+If `nf_conntrack` is used (automatic whenever `nftables` NAT such as
+`hy2_redirect` or `ufw` is active), **persist `nf_conntrack` in
+`/etc/modules-load.d/`** (shown above alongside `tcp_bbr`) — otherwise
+`systemd-sysctl.service` runs at boot before `nftables` loads `nf_conntrack`,
+silently skipping `net.netfilter.nf_conntrack_*` and reverting
+`nf_conntrack_max` to the tiny low-RAM kernel defaults (`4096` on 512 MB /
 `8192` on 1 GB, which easily overflow under multi-user traffic or UDP port
-hopping) using RAM-tiered caps: **`32768`** on `512 MB` RAM, **`65536`** on
-`1–2 GB` RAM, or **`131072`** on `≥4 GB` RAM (avoid setting `262144` on ≤1 GB
-KVM, which can consume ~84 MiB of unswappable slab RAM), paired with
+hopping). Always raise `nf_conntrack_max` using RAM-tiered caps: **`32768`** on
+`512 MB` RAM, **`65536`** on `1–2 GB` RAM, or **`131072`** on `≥4 GB` RAM
+(avoid setting `262144` on ≤1 GB KVM, which can consume ~84 MiB of unswappable
+slab RAM), paired with
 `net.netfilter.nf_conntrack_tcp_timeout_established = 3600`,
 `net.netfilter.nf_conntrack_udp_timeout = 30`, and
 **`net.netfilter.nf_conntrack_udp_timeout_stream = 120`** (aligned with
@@ -336,8 +341,9 @@ Hysteria2's `maxIdleTimeout: 120s`; `60` prematurely drops idle QUIC NAT
 mappings!). Setting `net.core.default_qdisc = fq` alone does not replace
 `pfifo_fast` on an already-up interface (and defaults to `flow_limit 100p`!),
 so apply `tc qdisc replace ... fq limit 20000 flow_limit 2000` immediately,
-enable `vps-fq-tuning.service`, and verify with `sysctl net.core.default_qdisc net.ipv4.tcp_congestion_control net.ipv4.tcp_fastopen net.ipv4.tcp_mtu_probing`,
-`lsmod | grep bbr`, and `tc -s qdisc show dev <PRIMARY_IFACE>` (confirm
+enable `vps-fq-tuning.service`, and verify with
+`sysctl net.core.default_qdisc net.ipv4.tcp_congestion_control net.ipv4.tcp_fastopen net.ipv4.tcp_mtu_probing net.netfilter.nf_conntrack_max net.netfilter.nf_conntrack_udp_timeout_stream`,
+`lsmod | grep -E 'bbr|nf_conntrack'`, and `tc -s qdisc show dev <PRIMARY_IFACE>` (confirm
 `limit 20000p flow_limit 2000p` and `flows_plimit 0`).
 
 Note on dead-socket timeouts: `tcp_retries2 = 8` bounds kernel TCP retransmission
@@ -491,9 +497,16 @@ inbound per protocol** (`8443` WS, `2053` XHTTP, `443` Reality) across users
 using distinct UUIDs and `email` identities routed by `user: ["<EMAIL>"]`.
 
 Configure a distinct Freedom outbound for each node, with `sendThrough` set to
-that node's assigned IPv6 and `streamSettings.sockopt.domainStrategy: "ForceIPv6"`
-(plus the `sockopt` timeouts above). Bind traffic to the intended outbound
-through its `user: ["<EMAIL>"]` (or unique `inboundTag`). Preserve existing API,
+that node's assigned IPv6 and `domainStrategy: "ForceIPv6"` (and `ForceIPv4` on
+the shared AI/Google override outbound, plus the `sockopt` timeouts above).
+**Xray version compatibility trap**: older `Xray 26.7.x` builds silently ignore
+`streamSettings.sockopt.domainStrategy` on Freedom outbounds and only honor
+`settings.domainStrategy` (which otherwise lets `ForceIPv4` bypass over IPv6!),
+whereas `Xray 26.12+` auto-migrates `settings.domainStrategy` into
+`streamSettings.sockopt.domainStrategy`. Set **both** `settings.domainStrategy`
+and `streamSettings.sockopt.domainStrategy` on mixed-version fleets (or verify
+`Xray 26.12+`). Bind traffic to the intended outbound through its
+`user: ["<EMAIL>"]` (or unique `inboundTag`). Preserve existing API,
 private-address blocking, and other unrelated rules.
 
 On 3x-ui v3, observe these operational details when sharing a listener:
@@ -549,6 +562,9 @@ destination (or IPv4 fallback) requires a non-IPv6-bound outbound.
 
 For every node, test an IPv6-only HTTPS endpoint, a dual-stack endpoint, and an
 IPv4-only endpoint through the isolated client, plus
+`https://www.google.com/generate_204` (`204`), AAAA-only
+`https://ipv6.google.com/generate_204` (must fail/block as `000` — proving
+`ForceIPv4` is genuinely enforced rather than silently ignored), and
 `https://policies.google.com/terms?hl=en` to check datacenter IPv6 geolocation.
 Require the first two to report the assigned IPv6 and the IPv4-only / override
 sites to report the intended shared IPv4. Document that IPv4-only sites see the

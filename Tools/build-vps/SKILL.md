@@ -164,7 +164,9 @@ continue within the authorized scope using
 
 - **VPS kernel & Xray runtime**: Stop **and** mask unused KVM bloat (`fwupd`,
   `fwupd-refresh.timer`, `multipathd`; verify zero PIDs remain — frees ~200 MiB
-  on 1 GB Ubuntu 24.04 KVM), persist `tcp_bbr` (keep mainline BBRv1) +
+  on 1 GB Ubuntu 24.04 KVM), persist `tcp_bbr` and `nf_conntrack` in
+  `/etc/modules-load.d/` (keep mainline BBRv1; preloading `nf_conntrack`
+  ensures `systemd-sysctl` applies `nf_conntrack_max` on reboot) +
   `tc qdisc replace dev <IFACE> root fq limit 20000 flow_limit 2000` via a
   systemd oneshot unit (`vps-fq-tuning.service` — never bare `root fq`, whose
   `flow_limit 100p` drops single-socket HY2 bursts!), and deploy RAM-tiered
@@ -268,7 +270,8 @@ the downloaded filename or imported profile name.
   active, and `nftables` enforces ICMPv6 NDP/PTB, SYN `rt mtu` MSS clamping,
   global `:443` Reality, and Cloudflare-CIDR-locked origin ports.
 - RAM-tiered `/etc/sysctl.d/99-proxy-tuning.conf` (`tcp_fastopen=0`,
-  `nf_conntrack_udp_timeout_stream=120`), `/etc/modules-load.d/bbr.conf`, and
+  `nf_conntrack_max`, `nf_conntrack_udp_timeout_stream=120`),
+  `/etc/modules-load.d/bbr.conf` (`tcp_bbr` + `nf_conntrack`), and
   active `BBR + fq limit 20000 flow_limit 2000` (persisted via
   `vps-fq-tuning.service`, `flows_plimit 0`) are verified; `fwupd` and
   `multipathd` are stopped and masked; IPv6 cloud-init lock,
@@ -299,7 +302,9 @@ the downloaded filename or imported profile name.
   and lean flat `VPS-Auto` failover (`interval: 900`, `lazy: true`,
   `http://cp.cloudflare.com/generate_204`) + manual `VPS-XHTTP`. Select and
   test each retained tier in an isolated local core, confirming outbound IPv4,
-  per-user IPv6, and Google/Gemini/OpenAI/Claude `ForceIPv4` exits. Verify
+  per-user IPv6, and Google/Gemini/OpenAI/Claude `ForceIPv4` exits (verifying
+  `https://www.google.com/generate_204` returns `204` while AAAA-only
+  `https://ipv6.google.com/generate_204` is blocked/`000`). Verify
   Hysteria2 (`:34443`, `:443` redirect, IPv4 `35000-44999` hopping, BBR /
   `NIC / 2x Proxy`, `hysteria acl test` incl. `0.0.0.0`, `[::]`, and self-IP
   reject), Reality (`:443`, third-party `dest`, `xtls-rprx-vision`,
